@@ -290,9 +290,9 @@ class ChatHandler
         bool HandlePartyBotKiterPullHelper();
         bool HandlePartyBotHunterPullCommand(char * args);
         bool HandlePartyBotTankPullCommand(char * args);
-        bool HandlePartyBotSpotPullHelper(bool tank);
+        bool HandlePartyBotSpotPullHelper(bool tank, char* args);
         void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
-            std::string& paused, std::string& healerCC);
+            std::string& paused, std::string& healerCC, bool toRoleSpots = false, Unit* pBoss = nullptr);
         bool HandlePartyBotSpotCommand(char * args);
         bool HandlePartyBotDevicesCommand(char * args);
         bool HandlePartyBotSweepCommand(char * args);

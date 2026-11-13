@@ -188,6 +188,10 @@ enum PartyBotSpells
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
 #define PB_FOLLOW_ORDER_NO_SIT_MS 10000
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
+#define PB_HEAL_REACH 40.0f          // 20b: healer in a pull wait heals allies this close (no move)
+#define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
+#define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
+#define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_URGENT_HEAL_PCT 50.0f   // healers heal before crowd control below this (19d)
 #define PB_STEP_BACK_TRIGGER 8.0f         // B7: hunter dead zone (no Auto Shot closer than this)
 #define PB_STEP_BACK_DISTANCE 15.0f       // B7: spot this far from the target (~12 yd walk)
@@ -1453,7 +1457,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     {
         // Being hit does not end the wait (the tank grabs loose enemies; survival runs above).
         if (WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration)
+        {
+            bool const toRoleSpot = m_pullWaitToRoleSpot;
             EndPullWait("pull timer over");
+            if (toRoleSpot)
+                GoToRoleSpot();
+        }
         else
         {
             UpdatePullWait();
@@ -1469,8 +1478,29 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // "toggle": stay stacked on the leader at all times, also in combat.
     bool const stackedFollow = mayFollow && m_followMode == PB_FOLLOW_STACKED;
 
+    // 20b: an off-tank holding its role spot takes over the main tank spot once it has a boss's aggro.
+    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt")
+        for (auto const pAttacker : me->GetAttackers())
+            if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
+            {
+                std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+                auto const mt = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == "mt"; });
+                if (mt != spots.end())
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: has the aggro of %s, moves from spot %s to spot mt (%.1f yd)",
+                        me->GetName(), GetLogName(pAttacker).c_str(), m_roleSpotName.c_str(),
+                        me->GetDistance(mt->x, mt->y, mt->z, SizeFactor::None));
+                    m_holdX = mt->x; m_holdY = mt->y; m_holdZ = mt->z;
+                    m_roleSpotName = "mt";
+                }
+                break;
+            }
+
     // Holding position: getting back to the spot comes before role duty.
     if (m_holdPosition && ReturnToHoldSpot())
+        return;
+    UpdateMeleeLeash();
+    if (UpdateOffTankDelay())
         return;
 
     // The group is fighting (a member within 50 yd is attacked) but this bot is not hit yet:
@@ -1871,10 +1901,11 @@ void PartyBotAI::EndRangedPull(char const* why)
         AttackStart(pTarget);
 }
 
-void PartyBotAI::StartPullWait(uint32 duration)
+void PartyBotAI::StartPullWait(uint32 duration, bool toRoleSpot)
 {
     m_pullWaitStart = WorldTimer::getMSTime();
     m_pullWaitDuration = duration;
+    m_pullWaitToRoleSpot = toRoleSpot;
     m_approachGuid.Clear();
     EndForcedAoE("pull order");
     BreakCurrentActions();
@@ -1890,15 +1921,21 @@ void PartyBotAI::EndPullWait(char const* why)
         return;
 
     m_pullWaitDuration = 0;
+    m_pullWaitToRoleSpot = false;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: stops waiting (%s)", me->GetName(), why);
 }
 
 // While the pull timer runs: crowd-control this bot's CC marks (walking there first), otherwise
-// stand still.
+// stand still. Healers (20b: they wait on a tank pull) heal anyone in reach without moving.
 void PartyBotAI::UpdatePullWait()
 {
     if (CrowdControlMarkedTargets())
         return;
+
+    if (m_role == ROLE_HEALER)
+        if (Unit* pInjured = SelectHealTarget())
+            if (me->IsWithinDistInMap(pInjured, PB_HEAL_REACH) && me->IsWithinLOSInMap(pInjured) && HealInjuredTarget(pInjured))
+                return;
 
     // Stay / move here during the wait: walk to the spot (B11).
     if (m_holdPosition && ReturnToHoldSpot())
@@ -2076,7 +2113,13 @@ void PartyBotAI::LogBossVictims()
         if (!pBoss)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] fight with %s ends after %.1f s (boss gone)", itr->first.GetString().c_str(), seconds);
         else if (!pBoss->IsAlive())
+        {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s dies after %.1f s", GetLogName(pBoss).c_str(), seconds);
+            for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+                if (Player* pMember = ref->getSource())
+                    if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                        pAI->LeaveRoleSpot("boss died");
+        }
         else
         {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s resets after %.1f s (%s, at %.1f %.1f %.1f)", GetLogName(pBoss).c_str(), seconds,
@@ -2543,6 +2586,7 @@ void PartyBotAI::OrderFollow()
     m_followOrderTime = WorldTimer::getMSTime();
     ClearOrderedTarget();
     EndPullWait("follow order");
+    LeaveRoleSpot("follow order");
     SetHoldPosition(false);
     SetFollowMode(PB_FOLLOW_ARRIVE);
     BreakActionsAndFollowNow();
@@ -3048,6 +3092,11 @@ void PartyBotAI::SetHoldPosition(bool hold)
 {
     m_holdPosition = hold;
     m_returningToHoldSpot = false;
+    // Any new stay / move order or release replaces a 20b role spot (GoToRoleSpot sets it afterwards).
+    m_roleSpotName.clear();
+    m_roleSpotLeash = false;
+    m_leashSteppedOut = false;
+    m_otDelayBossGuid.Clear();
 
     if (hold)
     {
@@ -3089,13 +3138,24 @@ bool PartyBotAI::ReturnToHoldSpot()
     }
 
     float const distance = me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None);
+    // 20b melee leash: off the spot while its target stays near the spot (UpdateMeleeLeash steps out).
+    if (distance > PB_HOLD_SPOT_TOLERANCE && IsLeashTargetNear())
+    {
+        m_returningToHoldSpot = false;
+        return false;
+    }
     if (distance <= PB_HOLD_SPOT_TOLERANCE)
     {
         m_moveOrderTime = 0;
         if (m_returningToHoldSpot)
         {
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: back on spot", me->GetName());
+            if (m_roleSpotName.empty())
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: back on spot", me->GetName());
+            else
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: on spot %s (%.1f yd off)", me->GetName(),
+                    m_roleSpotName.c_str(), distance);
             m_returningToHoldSpot = false;
+            m_leashSteppedOut = false;
         }
         return false;
     }
@@ -5634,6 +5694,124 @@ void PartyBotAI::OnBossReset(Unit const* pBoss)
     if (HasSpotPull() && m_spotPullBossGuid == pBoss->GetObjectGuid())
         EndSpotPull("boss reset", true);
     EndPullWait("boss reset");
+    LeaveRoleSpot("boss reset");
+}
+
+// 20b: tank pull timer over: walk to the saved spot of the own role (melee, ranged, healer; tanks:
+// their slot mt, ot1, ...), stack exactly on it and hold it like stay. Melee get a short leash.
+void PartyBotAI::GoToRoleSpot()
+{
+    std::string name;
+    switch (m_role)
+    {
+        case ROLE_MELEE_DPS: name = "melee"; break;
+        case ROLE_RANGE_DPS: name = "ranged"; break;
+        case ROLE_HEALER:    name = "healer"; break;
+        case ROLE_TANK:
+            name = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
+            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+            break;
+        default: break;
+    }
+    std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+    PartyBotSpot const* pSpot = name.empty() ? nullptr : FindSpot(spots, name.c_str());
+    if (!pSpot)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: no spot \"%s\" saved on this map, follows as before", me->GetName(),
+            name.empty() ? "?" : name.c_str());
+        return;
+    }
+    OrderHoldSpot(me->GetMapId(), pSpot->x, pSpot->y, pSpot->z);
+    m_roleSpotName = name;
+    m_roleSpotLeash = m_role == ROLE_MELEE_DPS;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s (%.1f yd)%s", me->GetName(), name.c_str(),
+        me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None), m_roleSpotLeash ? ", melee leash" : "");
+}
+
+void PartyBotAI::LeaveRoleSpot(char const* why)
+{
+    if (m_roleSpotName.empty())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: leaves spot %s (%s), follows", me->GetName(), m_roleSpotName.c_str(), why);
+    SetHoldPosition(false); // also clears the role spot
+}
+
+bool PartyBotAI::IsLeashTargetNear() const
+{
+    if (!m_roleSpotLeash || !m_holdPosition)
+        return false;
+    Unit const* pVictim = me->GetVictim();
+    return pVictim && pVictim->IsAlive() && pVictim->GetMapId() == m_holdMapId &&
+        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= PB_MELEE_LEASH;
+}
+
+void PartyBotAI::StartOffTankDelay(Unit* pBoss)
+{
+    m_otDelayBossGuid = pBoss->GetObjectGuid();
+    m_otDelayStart = WorldTimer::getMSTime();
+    m_otDelayOnTankSince = 0;
+    if (me->GetVictim())
+        me->AttackStop(true);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank waits until %s is on the main tank for %.0f s", me->GetName(),
+        GetLogName(pBoss).c_str(), PB_OT_THREAT_DELAY / 1000.0f);
+}
+
+// Off-tank on a tank pull: no attacks (stands on its spot) until the boss has been in melee of
+// another tank for PB_OT_THREAT_DELAY, unless something attacks the off-tank first.
+bool PartyBotAI::UpdateOffTankDelay()
+{
+    if (m_otDelayBossGuid.IsEmpty())
+        return false;
+    Unit* pBoss = me->GetMap()->GetUnit(m_otDelayBossGuid);
+    std::string end;
+    if (!pBoss || !pBoss->IsAlive())
+        end = "boss gone";
+    else if (!me->GetAttackers().empty())
+        end = std::string("attacked by ") + GetLogName(*me->GetAttackers().begin());
+    else if (WorldTimer::getMSTimeDiffToNow(m_otDelayStart) > PB_OT_DELAY_TIMEOUT)
+        end = "timeout, boss never stayed on another tank";
+    else
+    {
+        Unit const* pVictim = pBoss->GetVictim();
+        if (pVictim && pVictim != me && pBoss->CanReachWithMeleeAutoAttack(pVictim))
+        {
+            if (!m_otDelayOnTankSince)
+                m_otDelayOnTankSince = WorldTimer::getMSTime();
+            else if (WorldTimer::getMSTimeDiffToNow(m_otDelayOnTankSince) >= PB_OT_THREAT_DELAY)
+                end = std::string("boss on ") + pVictim->GetName() + " for " + std::to_string(PB_OT_THREAT_DELAY / 1000) + " s";
+        }
+        else
+            m_otDelayOnTankSince = 0;
+    }
+    if (!end.empty())
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank starts (%s, +%.1f s)", me->GetName(), end.c_str(),
+            WorldTimer::getMSTimeDiffToNow(m_otDelayStart) / 1000.0f);
+        m_otDelayBossGuid.Clear();
+        return false;
+    }
+    if (me->GetVictim())
+        me->AttackStop(true);
+    SetActiveLayer(PB_LAYER_ENCOUNTER);
+    return true;
+}
+
+// Melee on its role spot: a target near the spot (PB_MELEE_LEASH) but out of melee reach is
+// chased; once it leaves that area ReturnToHoldSpot walks the bot back.
+void PartyBotAI::UpdateMeleeLeash()
+{
+    if (!IsLeashTargetNear())
+        return;
+    Unit* pVictim = me->GetVictim();
+    if (me->CanReachWithMeleeAutoAttack(pVictim) || me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        return;
+    me->GetMotionMaster()->MoveChase(pVictim, 1.0f, M_PI_F);
+    if (!m_leashSteppedOut)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: steps out of spot %s to hit %s (%.1f yd from the spot)", me->GetName(),
+            m_roleSpotName.c_str(), GetLogName(pVictim).c_str(), pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+        m_leashSteppedOut = true;
+    }
 }
 
 // Walks to x y z (point movement, started once); true when there.
@@ -5784,6 +5962,8 @@ bool PartyBotAI::UpdateSpotPull()
                     SetHoldPosition(true); // sets the spot here; then exactly the saved spot
                     m_holdMapId = me->GetMapId();
                     m_holdX = m_spotPullBackX; m_holdY = m_spotPullBackY; m_holdZ = m_spotPullBackZ;
+                    if (m_spotPullBackName.rfind("spot ", 0) == 0) // 20b: released on boss death / reset / follow
+                        m_roleSpotName = m_spotPullBackName.substr(5);
                     me->SetFacingToObject(pBoss);
                     bool const attacking = me->Attack(pBoss, true);
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: holds %s, faces %s (%.1f yd away), attack %s", me->GetName(),

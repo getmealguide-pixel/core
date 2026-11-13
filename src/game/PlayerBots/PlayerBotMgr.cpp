@@ -1654,9 +1654,11 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 }
 
 // Kiter pull / hunter pull: damage dealer bots wait (pull timer), healers with a CC mark CC it.
-// pSkip (the kiter) gets no wait; names go to paused / healerCC for the log.
+// pSkip (the kiter / pulling tank) gets no wait; names go to paused / healerCC for the log.
+// toRoleSpots (20b tank pull): off-tanks walk to their slot spot (ot1, ot2, ...) at once (no wait);
+// healers without a CC mark wait too, and every waiting bot walks to its role spot when the timer is over.
 void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
-    std::string& paused, std::string& healerCC)
+    std::string& paused, std::string& healerCC, bool toRoleSpots, Unit* pBoss)
 {
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -1666,9 +1668,17 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
         PartyBotAI* pAI = GetCommandedPartyBotAI(pMember);
         if (!pAI)
             continue;
-        if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS)
+        if (toRoleSpots && pAI->m_role == ROLE_TANK)
         {
-            pAI->StartPullWait(duration);
+            pAI->GoToRoleSpot();
+            if (pBoss)
+                pAI->StartOffTankDelay(pBoss);
+            continue;
+        }
+        if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
+           (toRoleSpots && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark()))
+        {
+            pAI->StartPullWait(duration, toRoleSpots);
             paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
         }
         else if (pAI->m_role == ROLE_HEALER && pAI->HasPendingCCMark())
@@ -1684,18 +1694,31 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
 // back to its own spot; the boss follows. Damage dealers (the hunter too) wait 10 s plus the walk.
 bool ChatHandler::HandlePartyBotHunterPullCommand(char* /*args*/)
 {
-    return HandlePartyBotSpotPullHelper(false);
+    return HandlePartyBotSpotPullHelper(false, nullptr);
 }
 
-bool ChatHandler::HandlePartyBotTankPullCommand(char* /*args*/)
+// .partybot tankpull [seconds] (20b): the others wait that long (default: 10 s + the tank's walk),
+// then walk to their saved role spots.
+bool ChatHandler::HandlePartyBotTankPullCommand(char* args)
 {
-    return HandlePartyBotSpotPullHelper(true);
+    return HandlePartyBotSpotPullHelper(true, args);
 }
 
-bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank)
+bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
 {
     char const* const kind = tank ? "tank" : "hunter";
     Player* pPlayer = GetSession()->GetPlayer();
+    uint32 waitSeconds = 0;
+    if (args && *args)
+    {
+        waitSeconds = uint32(atoi(args));
+        if (waitSeconds < 1 || waitSeconds > 120)
+        {
+            SendSysMessage("Wait time: a number of seconds from 1 to 120, e.g. .partybot tankpull 12");
+            SetSentErrorMessage(true);
+            return false;
+        }
+    }
     Unit* pBoss = GetSelectedUnit();
     Group* pGroup = pPlayer->GetGroup();
     if (!pBoss || pBoss == pPlayer || !pPlayer->IsValidAttackTarget(pBoss, true) || !pGroup)
@@ -1742,15 +1765,20 @@ bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank)
     std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetMapId());
     auto const pull = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_PULL_SPOT; });
     float const walk = pull != spots.end() ? 2.0f * pPuller->GetDistance(pull->x, pull->y, pull->z, SizeFactor::None) : 0.0f;
-    uint32 const duration = 10 * IN_MILLISECONDS + uint32(walk / 7.0f * IN_MILLISECONDS);
+    uint32 const duration = waitSeconds ? waitSeconds * IN_MILLISECONDS : 10 * IN_MILLISECONDS + uint32(walk / 7.0f * IN_MILLISECONDS);
     std::string paused, healerCC;
-    PausePartyBotsForPull(pGroup, pPlayer, nullptr, duration, paused, healerCC);
+    PausePartyBotsForPull(pGroup, pPlayer, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss);
 
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull %s by %s, DPS paused %.1f s: %s, healer CC: %s",
-        pPlayer->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(), duration / 1000.0f,
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull %s by %s, %s paused %.1f s (%s): %s, healer CC: %s",
+        pPlayer->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(),
+        tank ? "others" : "DPS", duration / 1000.0f, waitSeconds ? "set" : "auto",
         paused.empty() ? "none" : paused.c_str(), healerCC.empty() ? "none" : healerCC.c_str());
-    PSendSysMessage("%s pulls %s from the pull spot. Damage dealers wait %.0f s.", pPuller->GetName(), pBoss->GetName(),
-        duration / 1000.0f);
+    if (tank)
+        PSendSysMessage("%s pulls %s from the pull spot. Everyone else waits %.0f s, then walks to their spot.",
+            pPuller->GetName(), pBoss->GetName(), duration / 1000.0f);
+    else
+        PSendSysMessage("%s pulls %s from the pull spot. Damage dealers wait %.0f s.", pPuller->GetName(), pBoss->GetName(),
+            duration / 1000.0f);
     return true;
 }
 

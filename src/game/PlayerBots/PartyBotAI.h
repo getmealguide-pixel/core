@@ -185,7 +185,7 @@ public:
     void ClearOrderedTarget();
     // Pull timer for damage dealers: they hold still until it ends; a bot with a CC mark first
     // walks into range of the marked enemy and crowd-controls it. Any new order ends the wait.
-    void StartPullWait(uint32 duration);
+    void StartPullWait(uint32 duration, bool toRoleSpot = false); // toRoleSpot: tank pull, walk to the role spot when over
     void EndPullWait(char const* why);
     bool IsPullWaiting() const { return m_pullWaitDuration != 0; }
     void UpdatePullWait();
@@ -302,6 +302,14 @@ public:
     bool UpdateSpotPull();                        // true while the job runs (encounter layer)
     void TrackSpotPull();                         // every tick: real run speed, walked distance, tank pickup
     void OnBossReset(Unit const* pBoss);          // boss evaded: drop the pull job and the pull wait
+    // 20b: after a tank pull timer each bot holds its saved role spot (melee, ranged, healer, mt/ot1..).
+    void GoToRoleSpot();
+    void LeaveRoleSpot(char const* why);          // logged; back to following
+    bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
+    void UpdateMeleeLeash();
+    // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
+    void StartOffTankDelay(Unit* pBoss);
+    bool UpdateOffTankDelay();                    // true while waiting (no role duty)
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -442,6 +450,13 @@ public:
     uint32 m_bandageSpellId = 0;                 // spell of the bandage being channeled, 0 = none
     ObjectGuid m_bandageTargetGuid;              // enemy attacked before bandaging (re-attacked after)
     bool m_returningToHoldSpot = false;
+    bool m_pullWaitToRoleSpot = false;           // 20b: the running pull wait ends with GoToRoleSpot
+    std::string m_roleSpotName;                  // 20b: role spot held (empty = none)
+    bool m_roleSpotLeash = false;                // 20b: melee may step out of the role spot to hit
+    bool m_leashSteppedOut = false;              // 20b: logged step-out (reset on return)
+    ObjectGuid m_otDelayBossGuid;                // 20b: off-tank waits for the main tank's threat (empty = no)
+    uint32 m_otDelayStart = 0;                   // 20b: wait start (ms)
+    uint32 m_otDelayOnTankSince = 0;             // 20b: boss in melee of another tank since (ms), 0 = not
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;
