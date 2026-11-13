@@ -5684,6 +5684,10 @@ void PartyBotAI::EndSpotPull(char const* why, bool failed)
         return;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, failed ? "[Pull] %s: %s pull FAILED: %s (+%.1f s)" : "[Pull] %s: %s pull ends: %s (+%.1f s)",
         me->GetName(), m_spotPullTank ? "tank" : "hunter", why, WorldTimer::getMSTimeDiffToNow(m_spotPullStart) / 1000.0f);
+    Unit* pBoss = me->GetMap()->GetUnit(m_spotPullBossGuid);
+    bool const fightOn = pBoss && pBoss->IsAlive() && pBoss->IsInCombat() &&
+        !(pBoss->ToCreature() && pBoss->ToCreature()->IsInEvadeMode());
+    bool const tank = m_spotPullTank;
     m_spotPullBossGuid.Clear();
     if (me->IsMoving())
     {
@@ -5691,13 +5695,23 @@ void PartyBotAI::EndSpotPull(char const* why, bool failed)
         me->GetMotionMaster()->Clear(false, true);
         me->GetMotionMaster()->MoveIdle();
     }
-    // A failed pull: nobody waits for a fight that did not start.
+    // A failed pull: nobody waits any longer. 20b: a tank pull whose boss fights anyway (he went for
+    // someone else) still sends the tank and the waiting bots to their role spots.
     if (failed)
+    {
         if (Group* pGroup = me->GetGroup())
             for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                 if (Player* pMember = itr->getSource())
                     if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
-                        pAI->EndPullWait("hunter pull failed");
+                    {
+                        bool const toRoleSpot = pAI->m_pullWaitToRoleSpot;
+                        pAI->EndPullWait(tank ? "tank pull failed" : "hunter pull failed");
+                        if (toRoleSpot && fightOn)
+                            pAI->GoToRoleSpot();
+                    }
+        if (tank && fightOn)
+            GoToRoleSpot();
+    }
 }
 
 void PartyBotAI::OnBossReset(Unit const* pBoss)

@@ -1774,6 +1774,19 @@ bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
         return false;
     }
 
+    // 20b: no pull while rogues still sweep devices (the boss would go for a rogue near him).
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                if (pMember->IsAlive() && pAI->HasDeviceJob())
+                {
+                    PSendSysMessage("Sweep still running (%s). Pull when the rogues are back at staging.", pMember->GetName());
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull refused, sweep still running (%s)",
+                        pPlayer->GetName(), kind, pMember->GetName());
+                    SetSentErrorMessage(true);
+                    return false;
+                }
+
     // Candidates: hunter bots in group order, or tank bots by tank slot (MT, OT1, ...; unslotted last).
     std::vector<std::pair<uint8, Player*>> candidates;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
