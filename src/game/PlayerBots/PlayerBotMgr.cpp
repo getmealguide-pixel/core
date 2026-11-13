@@ -18,6 +18,8 @@
 #include "Language.h"
 #include "Utilities/Random.h"
 #include "Spell.h"
+#include "CellImpl.h"
+#include "GridNotifiersImpl.h"
 
 #include <algorithm>
 #include <sstream>
@@ -1692,6 +1694,50 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
 // .partybot hunterpull / tankpull (20a), boss selected: a hunter bot (hunterpull) or the group's
 // highest tank bot (tankpull: MT first) walks to the saved "pull" spot, pulls the boss and walks
 // back to its own spot; the boss follows. Damage dealers (the hunter too) wait 10 s plus the walk.
+// .partybot slay [yards] (GM helper, default 30, max 60): instantly kills enemies around the player
+// on the same floor (height within 5 yd) and in line of sight; never world bosses (rank 3).
+bool ChatHandler::HandlePartyBotSlayCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    float range = 30.0f;
+    if (args && *args)
+        range = float(atoi(args));
+    if (range < 1.0f || range > 60.0f)
+    {
+        SendSysMessage("Range: 1 to 60 yards, e.g. .partybot slay 30");
+        SetSentErrorMessage(true);
+        return false;
+    }
+
+    std::list<Unit*> units;
+    MaNGOS::AnyUnitInObjectRangeCheck check(pPlayer, range);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+    Cell::VisitAllObjects(pPlayer, searcher, range);
+
+    uint32 killed = 0, skipped = 0;
+    std::string names;
+    for (Unit* pUnit : units)
+    {
+        Creature* pCreature = pUnit->ToCreature();
+        if (!pCreature || !pCreature->IsAlive() || !pPlayer->IsValidAttackTarget(pCreature, true))
+            continue;
+        if (pCreature->IsWorldBoss() || std::fabs(pCreature->GetPositionZ() - pPlayer->GetPositionZ()) > 5.0f ||
+            !pPlayer->IsWithinLOSInMap(pCreature))
+        {
+            ++skipped;
+            continue;
+        }
+        pPlayer->DealDamage(pCreature, pCreature->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+        ++killed;
+        if (names.size() < 300)
+            names += (names.empty() ? "" : ", ") + CombatBotBaseAI::GetLogName(pCreature);
+    }
+    PSendSysMessage("Slay: %u enemies killed within %.0f yd (%u skipped: boss, other floor or no sight).", killed, range, skipped);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: slay %.0f yd: %u killed (%s), %u skipped", pPlayer->GetName(), range,
+        killed, names.empty() ? "none" : names.c_str(), skipped);
+    return true;
+}
+
 bool ChatHandler::HandlePartyBotHunterPullCommand(char* /*args*/)
 {
     return HandlePartyBotSpotPullHelper(false, nullptr);
