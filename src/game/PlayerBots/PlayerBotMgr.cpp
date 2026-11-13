@@ -1669,7 +1669,7 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
         if (!pMember || pMember == pLeader || pMember == pSkip)
             continue;
         PartyBotAI* pAI = GetCommandedPartyBotAI(pMember);
-        if (!pAI)
+        if (!pAI || pAI->IsCamping()) // a camping rogue stays at its device
             continue;
         if (toRoleSpots && pAI->m_role == ROLE_TANK)
         {

@@ -188,10 +188,11 @@ enum PartyBotSpells
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
 #define PB_FOLLOW_ORDER_NO_SIT_MS 10000
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
-#define PB_HEAL_REACH 40.0f          // 20b: healer in a pull wait heals allies this close (no move)
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
+#define PB_GRAB_THREAT_LEAD 1.5f     // 20b: grabbing tank walks the boss back at this threat lead ...
+#define PB_GRAB_MAX_BUILD 8000       // 20b: ... or after the boss was on it this long (ms)
 #define PB_URGENT_HEAL_PCT 50.0f   // healers heal before crowd control below this (19d)
 #define PB_STEP_BACK_TRIGGER 8.0f         // B7: hunter dead zone (no Auto Shot closer than this)
 #define PB_STEP_BACK_DISTANCE 15.0f       // B7: spot this far from the target (~12 yd walk)
@@ -1467,6 +1468,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 20a encounter layer: a rogue with devices to disarm (beats ranged pull, pull wait, stay, role duty).
     if (UpdateDeviceJob())
         return;
+    // 20b: a rogue camping a device (after the sweep) stays there and disarms it again.
+    if (UpdateCampJob())
+        return;
 
     if (!m_rangedPullGuid.IsEmpty() && UpdateRangedPull())
         return;
@@ -1495,6 +1499,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     bool const mayFollow = !m_holdPosition;
     // "toggle": stay stacked on the leader at all times, also in combat.
     bool const stackedFollow = mayFollow && m_followMode == PB_FOLLOW_STACKED;
+
+    // 20b: the top live tank runs out for a boss on a non-tank (taunt reach is melee) and brings it back.
+    if (UpdateSpotGrab())
+        return;
 
     // 20b: an off-tank holding its role spot takes over the main tank spot once it has a boss's aggro.
     if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt")
@@ -1944,16 +1952,12 @@ void PartyBotAI::EndPullWait(char const* why)
 }
 
 // While the pull timer runs: crowd-control this bot's CC marks (walking there first), otherwise
-// stand still. Healers (20b: they wait on a tank pull) heal anyone in reach without moving.
+// stand still. Healers wait too on a tank pull and do not heal: a boss in zone combat takes heal
+// threat, and the main tank has almost none yet (20b test 00:34: boss left the tank for a healer).
 void PartyBotAI::UpdatePullWait()
 {
     if (CrowdControlMarkedTargets())
         return;
-
-    if (m_role == ROLE_HEALER)
-        if (Unit* pInjured = SelectHealTarget())
-            if (me->IsWithinDistInMap(pInjured, PB_HEAL_REACH) && me->IsWithinLOSInMap(pInjured) && HealInjuredTarget(pInjured))
-                return;
 
     // Stay / move here during the wait: walk to the spot (B11).
     if (m_holdPosition && ReturnToHoldSpot())
@@ -2136,7 +2140,10 @@ void PartyBotAI::LogBossVictims()
             for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
                 if (Player* pMember = ref->getSource())
                     if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    {
                         pAI->LeaveRoleSpot("boss died");
+                        pAI->EndCamp("boss died");
+                    }
         }
         else
         {
@@ -2605,6 +2612,7 @@ void PartyBotAI::OrderFollow()
     ClearOrderedTarget();
     EndPullWait("follow order");
     LeaveRoleSpot("follow order");
+    EndCamp("follow order");
     SetHoldPosition(false);
     SetFollowMode(PB_FOLLOW_ARRIVE);
     BreakActionsAndFollowNow();
@@ -3115,6 +3123,7 @@ void PartyBotAI::SetHoldPosition(bool hold)
     m_roleSpotLeash = false;
     m_leashSteppedOut = false;
     m_otDelayBossGuid.Clear();
+    m_grabBossGuid.Clear();
 
     if (hold)
     {
@@ -5313,7 +5322,7 @@ std::string PartyBotAI::StartSweep(Player* pLeader)
     if (armed.empty())
         return "!No armed device reaches a saved spot or a walk from staging.";
 
-    StopSweep(pLeader);
+    StopSweep(pLeader, false);
 
     // Fixed order (user 2026-11-13): devices are numbered nearest to staging first (trap 1, 2, 3...)
     // and rogues in group order (rogue1, rogue2...): trap N goes to rogue N; with fewer rogues the
@@ -5332,6 +5341,17 @@ std::string PartyBotAI::StartSweep(Player* pLeader)
         ends[i] = { device.x, device.y, device.z };
         rogues[i].second->AddDeviceToSweep(device.guid, device.dbGuid);
         parts[i] += (parts[i].empty() ? "" : " ") + std::to_string(device.dbGuid);
+        // 20b: a device that reaches a role spot itself (not only a walk from staging) is camped by
+        // the rogue that disarms it (user: rogue3 camps trap 3 near the tanks and melee).
+        bool const reachesRoleSpot = std::any_of(device.reaches.begin(), device.reaches.end(),
+            [](std::string const& name) { return name != PB_STAGING_SPOT && name.find('>') == std::string::npos; });
+        bool const alreadyCamped = std::any_of(rogues.begin(), rogues.end(),
+            [&device](std::pair<Player*, PartyBotAI*> const& r) { return r.second->m_campGuid == device.guid; });
+        if (reachesRoleSpot && !alreadyCamped && !rogues[i].second->IsCamping())
+        {
+            rogues[i].second->SetCampDevice(device.guid, device.dbGuid);
+            parts[i] += " (camps it)";
+        }
     }
 
     std::string text;
@@ -5357,10 +5377,14 @@ std::string PartyBotAI::StartSweep(Player* pLeader)
     return text;
 }
 
-void PartyBotAI::StopSweep(Player* pLeader)
+void PartyBotAI::StopSweep(Player* pLeader, bool endCamps)
 {
     for (auto const& rogue : GetSweepRogues(pLeader))
+    {
         rogue.second->ClearDeviceJob("sweep stopped");
+        if (endCamps)
+            rogue.second->EndCamp("sweep stopped");
+    }
     std::lock_guard<std::mutex> lock(s_sweepMutex);
     s_sweeps.erase(pLeader->GetObjectGuid());
 }
@@ -5493,6 +5517,19 @@ bool PartyBotAI::UpdateDeviceJob()
         return true;
     }
 
+    // 20b: a camping rogue stays at its device instead (the sweep part counts as done once).
+    if (IsCamping())
+    {
+        m_deviceReturning = false;
+        if (!m_campReported)
+        {
+            m_campReported = true;
+            std::string const why = "camps device " + std::to_string(m_campDbGuid);
+            FinishSweepPart(m_leaderGuid, me, why.c_str(), m_deviceDisarmed, false);
+        }
+        return UpdateCampJob();
+    }
+
     // Own devices done: back to the staging spot, then the sweep part is over.
     if (!m_deviceReturning)
     {
@@ -5513,6 +5550,67 @@ bool PartyBotAI::UpdateDeviceJob()
     return true;
 }
 
+void PartyBotAI::SetCampDevice(ObjectGuid guid, uint32 dbGuid)
+{
+    m_campGuid = guid;
+    m_campDbGuid = dbGuid;
+    m_campReported = false;
+}
+
+void PartyBotAI::EndCamp(char const* why)
+{
+    if (!IsCamping())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: stops camping %u (%s)", me->GetName(), m_campDbGuid, why);
+    m_campGuid.Clear();
+    m_campDbGuid = 0;
+    m_campReported = false;
+}
+
+// Encounter layer after the sweep: the camper stands stealthed beside its device (no fighting, no
+// pull wait, no role spot) and disarms it again as soon as it re-arms (normal device queue).
+bool PartyBotAI::UpdateCampJob()
+{
+    if (!IsCamping() || HasDeviceJob() || !me->IsAlive())
+        return false;
+    GameObject* pGo = me->GetMap()->GetGameObject(m_campGuid);
+    if (!pGo)
+    {
+        EndCamp("device gone");
+        return false;
+    }
+    SetActiveLayer(PB_LAYER_ENCOUNTER);
+    if (IsDeviceUp(pGo))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: camped device %u re-armed, disarms it", me->GetName(), m_campDbGuid);
+        AddDeviceToSweep(m_campGuid, m_campDbGuid);
+        return true;
+    }
+    if (me->GetVictim())
+        me->AttackStop(true);
+    SpellEntry const* pStealth = m_spells.rogue.pStealth;
+    if (pStealth && !me->HasAura(pStealth->Id) && !me->IsInCombat() && CanTryToCastSpell(me, pStealth) &&
+        DoCastSpell(me, pStealth) == SPELL_CAST_OK)
+        return true;
+    if (me->GetDistance(pGo->GetPositionX(), pGo->GetPositionY(), pGo->GetPositionZ(), SizeFactor::None) > PB_DEVICE_CAST_RANGE)
+    {
+        if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+        {
+            float const angle = pGo->GetAngle(me);
+            me->GetMotionMaster()->MovePoint(0, pGo->GetPositionX() + PB_DEVICE_STAND_DIST * std::cos(angle),
+                pGo->GetPositionY() + PB_DEVICE_STAND_DIST * std::sin(angle), pGo->GetPositionZ(), MOVE_PATHFINDING | MOVE_RUN_MODE);
+        }
+        return true;
+    }
+    if (me->IsMoving())
+    {
+        me->StopMoving();
+        me->GetMotionMaster()->Clear(false, true);
+        me->GetMotionMaster()->MoveIdle();
+    }
+    return true;
+}
+
 // Every update: a dead rogue leaves its sweep; devices this bot disarmed are watched until they
 // re-arm (logged with the group members then in range).
 void PartyBotAI::UpdateDeviceMonitor()
@@ -5522,6 +5620,8 @@ void PartyBotAI::UpdateDeviceMonitor()
         FinishSweepPart(m_leaderGuid, me, "ended: died", m_deviceDisarmed, true);
         ClearDeviceJob("died");
     }
+    if (IsCamping() && me->IsDead())
+        EndCamp("died");
 
     for (auto itr = m_deviceWatch.begin(); itr != m_deviceWatch.end();)
     {
@@ -5745,6 +5845,8 @@ void PartyBotAI::ReleaseOffTankHold(char const* why)
 // their slot mt, ot1, ...), stack exactly on it and hold it like stay. Melee get a short leash.
 void PartyBotAI::GoToRoleSpot()
 {
+    if (IsCamping())
+        return; // the camp beats the role spot
     std::string name;
     switch (m_role)
     {
@@ -5791,6 +5893,115 @@ bool PartyBotAI::IsLeashTargetNear() const
 
 // Off-tank on a tank pull: holds where it stands (walking in early could aggro the boss before the
 // main tank's pull), walks to its slot spot once the boss fights, attacks after PB_OT_THREAT_DELAY.
+bool PartyBotAI::UpdateSpotGrab()
+{
+    if (m_role != ROLE_TANK || !me->GetGroup())
+        return false;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+
+    if (m_grabBossGuid.IsEmpty())
+    {
+        if (!m_holdPosition || m_roleSpotName.empty() || !me->IsInCombat())
+            return false;
+        uint8 const mySlot = GetSlotOf(slots, me);
+        if (mySlot == PB_TANK_SLOT_NONE)
+            return false;
+        // Only the top live slotted tank (MT, else the lowest OT) runs out.
+        Unit* pBoss = nullptr;
+        for (GroupReference* itr = me->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* pMember = itr->getSource();
+            if (!pMember || !pMember->IsAlive() || !pMember->IsInMap(me))
+                continue;
+            uint8 const slot = GetSlotOf(slots, pMember);
+            if (slot != PB_TANK_SLOT_NONE && slot < mySlot)
+                return false;
+            if (!pBoss && slot == PB_TANK_SLOT_NONE)
+                for (auto const pAttacker : pMember->GetAttackers())
+                    if (pAttacker->GetVictim() == pMember && IsBossTarget(pAttacker) && IsValidHostileTarget(pAttacker))
+                    {
+                        pBoss = pAttacker;
+                        break;
+                    }
+        }
+        if (!pBoss)
+            return false;
+
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: leaves spot %s to grab %s from %s (%.1f yd away)", me->GetName(),
+            m_roleSpotName.c_str(), GetLogName(pBoss).c_str(), GetLogName(pBoss->GetVictim()).c_str(),
+            me->GetDistance(pBoss, SizeFactor::None));
+        m_grabSpotName = m_roleSpotName;
+        m_grabSpotX = m_holdX; m_grabSpotY = m_holdY; m_grabSpotZ = m_holdZ;
+        m_grabStart = WorldTimer::getMSTime();
+        m_grabOnMeSince = 0;
+        m_otDelayBossGuid.Clear(); // an off-tank waiting for threat: the boss needs it now
+        m_otAttackFree = true;
+        m_holdPosition = false;    // direct: the role spot stays remembered
+        m_returningToHoldSpot = false;
+        m_grabBossGuid = pBoss->GetObjectGuid();
+        me->Attack(pBoss, true);
+    }
+
+    Unit* pBoss = me->GetMap()->GetUnit(m_grabBossGuid);
+    if (!pBoss || !pBoss->IsAlive() || !pBoss->IsInCombat())
+    {
+        EndSpotGrab("boss gone or out of combat", true);
+        return false;
+    }
+    Unit* pVictim = pBoss->GetVictim();
+    if (pVictim && pVictim != me && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+    {
+        EndSpotGrab("boss on another tank", true);
+        return false;
+    }
+    if (pVictim == me)
+    {
+        // A taunt only lends the aggro: build real threat with the tank rotation first (role duty),
+        // then walk the boss back (ReturnToHoldSpot; the boss follows).
+        if (!m_grabOnMeSince)
+            m_grabOnMeSince = WorldTimer::getMSTime();
+        float const lead = GetThreatLead(pBoss, true);
+        uint32 const onMe = WorldTimer::getMSTimeDiffToNow(m_grabOnMeSince);
+        if (lead >= PB_GRAB_THREAT_LEAD || onMe >= PB_GRAB_MAX_BUILD)
+        {
+            char why[96];
+            snprintf(why, sizeof(why), "boss on me, threat lead %.1fx after %.1f s", lead, onMe / 1000.0f);
+            EndSpotGrab(why, true);
+        }
+        return false; // role duty: threat rotation
+    }
+    m_grabOnMeSince = 0;
+
+    SetActiveLayer(PB_LAYER_ENCOUNTER);
+    if (me->GetVictim() != pBoss)
+        me->Attack(pBoss, true);
+    if (!me->CanReachWithMeleeAutoAttack(pBoss))
+    {
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
+        return true;
+    }
+    // In reach: taunt; if no taunt is ready, the tank rotation builds threat (role duty).
+    return TauntIfAllowed(pBoss, slots, false);
+}
+
+void PartyBotAI::EndSpotGrab(char const* why, bool backToSpot)
+{
+    if (m_grabBossGuid.IsEmpty())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: grab ends (%s, +%.1f s)%s", me->GetName(), why,
+        WorldTimer::getMSTimeDiffToNow(m_grabStart) / 1000.0f, backToSpot ? (", back to spot " + m_grabSpotName).c_str() : "");
+    m_grabBossGuid.Clear();
+    if (backToSpot)
+    {
+        m_holdPosition = true; // direct: keeps the role spot (SetHoldPosition would clear it)
+        m_holdMapId = me->GetMapId();
+        m_holdX = m_grabSpotX; m_holdY = m_grabSpotY; m_holdZ = m_grabSpotZ;
+        m_roleSpotName = m_grabSpotName;
+        m_returningToHoldSpot = false;
+    }
+}
+
 void PartyBotAI::StartOffTankDelay(Unit* pBoss)
 {
     SetFollowMode(PB_FOLLOW_LOOSE);
@@ -6059,6 +6270,14 @@ bool PartyBotAI::UpdateSpotPull()
             if (m_spotPullBackDone && (m_spotPullTank ? m_spotPullReached : m_spotPullPickedUp))
             {
                 EndSpotPull(m_spotPullTank ? "boss on the tank, tank holds its spot" : "boss taken, hunter back", false);
+                return false;
+            }
+            // 20b: tank back on its spot, boss on a non-tank: end the job, the spot grab takes over.
+            if (m_spotPullTank && m_spotPullBackDone && pBoss->GetVictim() && pBoss->GetVictim() != me &&
+                GetSlotOf(GetTankSlots(), pBoss->GetVictim()) == PB_TANK_SLOT_NONE)
+            {
+                std::string const why = std::string("boss on ") + pBoss->GetVictim()->GetName() + ", tank goes to grab it";
+                EndSpotPull(why.c_str(), false);
                 return false;
             }
             if (WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) > PB_SPOTPULL_AFTER_SHOT)

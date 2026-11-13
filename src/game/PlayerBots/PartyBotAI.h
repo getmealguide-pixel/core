@@ -285,7 +285,7 @@ public:
     // Hands the armed devices to the group's rogue bots that know Disarm Trap; returns the
     // assignment text for the leader, or an error text starting with '!'.
     static std::string StartSweep(Player* pLeader);
-    static void StopSweep(Player* pLeader);
+    static void StopSweep(Player* pLeader, bool endCamps = true); // a new sweep keeps device camps
     bool HasDeviceJob() const { return !m_deviceQueue.empty() || m_deviceReturning; }
     void AddDeviceToSweep(ObjectGuid guid, uint32 dbGuid);
     void ClearDeviceJob(char const* why);
@@ -311,6 +311,14 @@ public:
     void StartOffTankDelay(Unit* pBoss);
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
     void ReleaseOffTankHold(char const* why);
+    // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.
+    bool UpdateSpotGrab();                        // true while running out / chasing
+    void EndSpotGrab(char const* why, bool backToSpot);
+    // 20b: a sweep rogue camps the device that reaches a role spot and disarms it whenever it re-arms.
+    void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
+    bool IsCamping() const { return !m_campGuid.IsEmpty(); }
+    bool UpdateCampJob();                         // true while camping (encounter layer)
+    void EndCamp(char const* why);
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -460,6 +468,14 @@ public:
     uint32 m_otDelayOnTankSince = 0;             // 20b: boss in melee of another tank since (ms), 0 = not
     bool m_otWalked = false;                     // 20b: off-tank left for its spot (after the boss was pulled)
     bool m_otAttackFree = false;                 // 20b: off-tank's attack wait is over
+    ObjectGuid m_grabBossGuid;                   // 20b: boss this tank runs out to grab (empty = none)
+    std::string m_grabSpotName;                  // 20b: role spot to bring it back to
+    float m_grabSpotX = 0.0f, m_grabSpotY = 0.0f, m_grabSpotZ = 0.0f;
+    uint32 m_grabStart = 0;
+    uint32 m_grabOnMeSince = 0;                  // 20b: boss on this grabbing tank since (ms)
+    ObjectGuid m_campGuid;                       // 20b: device this rogue camps (empty = none)
+    uint32 m_campDbGuid = 0;
+    bool m_campReported = false;                 // sweep part reported as "camps"
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;
