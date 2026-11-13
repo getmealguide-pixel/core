@@ -197,6 +197,7 @@ public:
     // replaced: a new CC cast already started (judged at once, not when casting stops).
     void UpdateCCCastOutcome(bool replaced = false);
     void UpdateDiagnostics();
+    void LogBossVictims();                        // every tick: boss victim changes (first live bot logs)
     void LogUnhealableAllies();                  // healer: hurt allies out of reach or sight
     void CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers) const;
     PartyBotGroundDanger const* GetGroundDangerAt(std::vector<PartyBotGroundDanger> const& dangers,
@@ -289,6 +290,7 @@ public:
     bool UpdateDeviceJob();                       // true while the bot works on its devices
     void UpdateDeviceMonitor();                   // re-arm log for devices this bot disarmed
     void LogDeviceAura();                         // every tick: hit by a device's trap spell
+    void LogSweepRogueThreats();                  // every tick: sweep rogue loses stealth / is attacked
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -484,7 +486,8 @@ public:
     uint32 m_deviceDisarmed = 0;                 // devices disarmed in this sweep part
     ObjectGuid m_deviceCastGuid;                 // device of the Disarm Trap cast to judge (empty = none)
     uint8 m_deviceTries = 0;                     // failed tries on the queue front
-    bool m_deviceStealthLostLogged = false;      // "lost stealth" logged this job
+    bool m_deviceWasStealthed = false;           // stealth state last tick (log: stealth lost)
+    std::set<ObjectGuid> m_deviceAttackersLogged; // enemies logged attacking this rogue this job
     struct DeviceWatch { uint32 dbGuid; uint32 disarmTime; float radius; };
     std::map<ObjectGuid, DeviceWatch> m_deviceWatch; // disarmed devices waiting for their re-arm (log)
     ObjectGuid m_deviceAuraLoggedGuid;           // aura holder caster (device) logged while the aura lasts

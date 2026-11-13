@@ -1170,9 +1170,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         UpdateDiagnostics();
 
+        LogBossVictims();
+
         LogGroundFireAura();
 
         LogDeviceAura();
+
+        LogSweepRogueThreats();
 
         UpdateKiteMovement();
 
@@ -1963,8 +1967,7 @@ void PartyBotAI::OnCastStarted(Unit* pTarget, SpellEntry const* pSpellEntry)
 
 // B12 diagnostics, every tick (also while the bot is crowd-controlled or dead):
 // - every bot: death, with the enemy last targeting it (area damage is not traced);
-// - tanks: loss of control (the auras doing it, time left, caster) and regain;
-// - the first live slotted tank: each change of a boss's victim.
+// - tanks: loss of control (the auras doing it, time left, caster) and regain.
 void PartyBotAI::UpdateDiagnostics()
 {
     bool const alive = me->IsAlive();
@@ -2021,26 +2024,31 @@ void PartyBotAI::UpdateDiagnostics()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: back in control after %.1f s", me->GetName(),
                 WorldTimer::getMSTimeDiffToNow(m_diagLostControlTime) / 1000.0f);
     }
+}
 
-    // Boss victims: logged by the first live slotted tank only (one line per change).
-    if (!me->IsInCombat())
+// Every tick: each change of a boss's victim among the group members, with or without tanks.
+// Logged by the first live bot of the group only (one line per change).
+void PartyBotAI::LogBossVictims()
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup || !me->IsAlive())
     {
         m_diagBossVictims.clear();
         return;
     }
-    Group* pGroup = me->GetGroup();
-    if (!pGroup)
-        return;
-    PartyBotTankSlotMap const& slots = GetTankSlots();
-    uint8 const mySlot = GetSlotOf(slots, me);
-    if (mySlot == PB_TANK_SLOT_NONE || !alive)
-        return;
-    for (auto const& itr : slots)
-        if (itr.second < mySlot)
-            if (Player const* pTank = ObjectAccessor::FindPlayer(itr.first))
-                if (pTank->IsAlive() && pTank->IsInMap(me))
-                    return;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (pMember == me)
+            break;
+        if (pMember && pMember->IsAlive() && pMember->IsInMap(me) && dynamic_cast<PartyBotAI*>(pMember->AI()))
+        {
+            m_diagBossVictims.clear(); // an earlier bot logs
+            return;
+        }
+    }
 
+    bool bossFighting = false;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* pMember = itr->getSource();
@@ -2050,18 +2058,25 @@ void PartyBotAI::UpdateDiagnostics()
         {
             if (!pAttacker->IsAlive() || !IsBossTarget(pAttacker))
                 continue;
+            bossFighting = true;
             Unit const* pBossVictim = pAttacker->GetVictim();
             ObjectGuid const victimGuid = pBossVictim ? pBossVictim->GetObjectGuid() : ObjectGuid();
             auto found = m_diagBossVictims.find(pAttacker->GetObjectGuid());
             if (found != m_diagBossVictims.end() && found->second == victimGuid)
                 continue;
             Unit const* pOld = found != m_diagBossVictims.end() ? me->GetMap()->GetUnit(found->second) : nullptr;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] boss %s now attacks %s (was %s)",
-                GetLogName(pAttacker).c_str(), pBossVictim ? pBossVictim->GetName() : "nobody",
-                pOld ? pOld->GetName() : "nobody");
+            if (pBossVictim)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s; was %s)",
+                    GetLogName(pAttacker).c_str(), pBossVictim->GetName(), pAttacker->GetDistance(pBossVictim, SizeFactor::None),
+                    pBossVictim->HasAuraType(SPELL_AURA_MOD_STEALTH) ? "yes" : "no", pOld ? pOld->GetName() : "nobody");
+            else
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks nobody (was %s)",
+                    GetLogName(pAttacker).c_str(), pOld ? pOld->GetName() : "nobody");
             m_diagBossVictims[pAttacker->GetObjectGuid()] = victimGuid;
         }
     }
+    if (!bossFighting)
+        m_diagBossVictims.clear();
 }
 
 // Healer diagnostics: a hurt group member this healer cannot heal (out of reach of the bot heal
@@ -4933,6 +4948,7 @@ bool PartyBotAI::IsSafeStepBackSpot(Unit const* pVictim, float x, float y, float
 #define PB_DEVICE_SEARCH_MARGIN 30.0f         // device search radius beyond the farthest spot
 #define PB_DEVICE_RUN_SPEED 7.0f              // yd/s, sweep split estimate only
 #define PB_DEVICE_CAST_SECONDS 2.5f           // Disarm Trap cast + reaction, sweep split estimate only
+#define PB_DEVICE_ENEMY_LOG_RANGE 10.0f       // "stealth lost" log lists enemies this close
 #define PB_STAGING_REACHED 3.0f
 
 static std::mutex s_spotMutex;
@@ -5235,7 +5251,8 @@ void PartyBotAI::AddDeviceToSweep(ObjectGuid guid, uint32 dbGuid)
     {
         m_deviceJobStart = WorldTimer::getMSTime();
         m_deviceDisarmed = 0;
-        m_deviceStealthLostLogged = false;
+        m_deviceWasStealthed = false;
+        m_deviceAttackersLogged.clear();
     }
     m_deviceQueue.push_back({ guid, dbGuid });
     m_deviceReturning = false;
@@ -5294,12 +5311,6 @@ bool PartyBotAI::UpdateDeviceJob()
 
     if (!m_deviceQueue.empty())
     {
-        if (pStealth && !stealthed && me->IsInCombat() && !m_deviceStealthLostLogged)
-        {
-            m_deviceStealthLostLogged = true;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: in combat without stealth (+%.1f s), keeps disarming",
-                me->GetName(), elapsed);
-        }
         // Stealth hold: stealthed before walking among the devices (out of combat only).
         if (pStealth && !stealthed && !me->IsInCombat() && CanTryToCastSpell(me, pStealth) &&
             DoCastSpell(me, pStealth) == SPELL_CAST_OK)
@@ -5417,6 +5428,45 @@ void PartyBotAI::UpdateDeviceMonitor()
         }
         else
             ++itr;
+    }
+}
+
+// Every tick while this rogue has a device job: stealth lost (with combat state, current cast and the
+// enemies within 10 yd) and each new enemy attacking it.
+void PartyBotAI::LogSweepRogueThreats()
+{
+    if (!HasDeviceJob() || !me->IsAlive())
+        return;
+    float const elapsed = WorldTimer::getMSTimeDiffToNow(m_deviceJobStart) / 1000.0f;
+    bool const stealthed = me->HasAuraType(SPELL_AURA_MOD_STEALTH);
+    if (m_deviceWasStealthed && !stealthed)
+    {
+        std::string nearby;
+        std::list<Unit*> enemies;
+        me->GetEnemyListInRadiusAround(me, PB_DEVICE_ENEMY_LOG_RANGE, enemies);
+        for (auto const pEnemy : enemies)
+        {
+            char buffer[120];
+            snprintf(buffer, sizeof(buffer), "%s%s %.1f yd%s", nearby.empty() ? "" : ", ", GetLogName(pEnemy).c_str(),
+                me->GetDistance(pEnemy, SizeFactor::None), pEnemy->IsInCombat() ? " (fighting)" : "");
+            nearby += buffer;
+        }
+        Spell const* pCast = me->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: stealth lost (+%.1f s, in combat %s, casting %s, at %.1f %.1f); "
+            "enemies within %.0f yd: %s", me->GetName(), elapsed, me->IsInCombat() ? "yes" : "no",
+            pCast ? pCast->m_spellInfo->SpellName[0].c_str() : "nothing", me->GetPositionX(), me->GetPositionY(),
+            PB_DEVICE_ENEMY_LOG_RANGE, nearby.empty() ? "none" : nearby.c_str());
+    }
+    m_deviceWasStealthed = stealthed;
+
+    for (auto const pAttacker : me->GetAttackers())
+    {
+        if (pAttacker->GetVictim() != me || m_deviceAttackersLogged.count(pAttacker->GetObjectGuid()))
+            continue;
+        m_deviceAttackersLogged.insert(pAttacker->GetObjectGuid());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: attacked by %s (+%.1f s, %.1f yd, stealth %s, hp %.0f%%)",
+            me->GetName(), GetLogName(pAttacker).c_str(), elapsed, me->GetDistance(pAttacker, SizeFactor::None), stealthed ? "yes" : "no",
+            me->GetHealthPercent());
     }
 }
 
