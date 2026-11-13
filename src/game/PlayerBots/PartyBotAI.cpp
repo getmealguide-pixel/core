@@ -1100,7 +1100,14 @@ void PartyBotAI::AddToPlayerGroup()
         if (me->GetGroup())
             me->RemoveFromGroup();
 
-        group->AddMember(me->GetObjectGuid(), me->GetName());
+        // A full party becomes a raid (several bots added at once all pass the add check first).
+        if (!group->isRaidGroup() && group->IsFull())
+        {
+            group->ConvertToRaid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: party full, converted to a raid", pPlayer->GetName());
+        }
+        if (!group->AddMember(me->GetObjectGuid(), me->GetName()))
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: could not join %s's group (full?)", me->GetName(), pPlayer->GetName());
     }
 }
 

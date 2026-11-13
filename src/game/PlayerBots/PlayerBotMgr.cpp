@@ -799,7 +799,8 @@ bool ChatHandler::PartyBotAddRequirementCheck(Player const* pPlayer, Player cons
         return false;
     }
 
-    if (pPlayer->GetGroup() && (pPlayer->GetGroup()->IsFull() || sWorld.getConfig(CONFIG_UINT32_PARTY_BOT_MAX_BOTS) &&
+    // A full party is no limit: the bot's group join converts it to a raid.
+    if (pPlayer->GetGroup() && ((pPlayer->GetGroup()->isRaidGroup() && pPlayer->GetGroup()->IsFull()) || sWorld.getConfig(CONFIG_UINT32_PARTY_BOT_MAX_BOTS) &&
         (pPlayer->GetGroup()->GetMembersCount() - 1 >= sWorld.getConfig(CONFIG_UINT32_PARTY_BOT_MAX_BOTS))))
     {
         SendSysMessage("Cannot add more bots. Group is full.");
