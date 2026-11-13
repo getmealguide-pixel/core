@@ -86,6 +86,8 @@ enum PartyBotKitePhase : uint8
 // where the raid waits; every other spot is a place the raid walks to from staging.
 #define PB_SPELL_DISARM_TRAP 1842
 #define PB_STAGING_SPOT "staging"
+#define PB_PULL_SPOT "pull"                      // hunter pull spot (.partybot hunterpull)
+#define PB_SPOT_FLOOR_TOLERANCE 3.0f             // spot ground this far above/below staging = other floor
 
 struct PartyBotSpot
 {
@@ -102,7 +104,7 @@ struct PartyBotDevice
     float x, y, z, radius;
     bool up;                  // spawned and armed
     std::vector<std::string> reaches; // spot names and "staging>spot" walks it reaches
-    float stagingDistance;    // sweep order: farthest from staging first
+    float stagingDistance;    // sweep order: nearest to staging first (trap 1)
 };
 
 struct PlayerPremadeSpecTemplate;
@@ -276,7 +278,7 @@ public:
     static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z); // false = file error
     static bool ClearSpot(uint32 mapId, std::string const& name);       // "all" clears every spot of the map
     static std::vector<PartyBotSpot> GetSpots(uint32 mapId);
-    static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: farthest from staging first
+    static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: nearest to staging first
     static bool IsDisarmableDevice(GameObject const* pGo);
     static bool IsDeviceUp(GameObject const* pGo);
     static float GetDeviceRadius(GameObject const* pGo);
@@ -291,6 +293,15 @@ public:
     void UpdateDeviceMonitor();                   // re-arm log for devices this bot disarmed
     void LogDeviceAura();                         // every tick: hit by a device's trap spell
     void LogSweepRogueThreats();                  // every tick: sweep rogue loses stealth / is attacked
+    // 20a pull from the saved "pull" spot (.partybot hunterpull / tankpull): walk there, pull (hunter:
+    // one instant shot; tank: being seen, else a ranged shot or steps closer), walk back to the own
+    // spot; the boss follows. A tank then holds its spot.
+    char const* StartSpotPull(Unit* pBoss);       // nullptr = started, else why not
+    bool HasSpotPull() const { return !m_spotPullBossGuid.IsEmpty(); }
+    void EndSpotPull(char const* why, bool failed);
+    bool UpdateSpotPull();                        // true while the job runs (encounter layer)
+    void TrackSpotPull();                         // every tick: real run speed, walked distance, tank pickup
+    void OnBossReset(Unit const* pBoss);          // boss evaded: drop the pull job and the pull wait
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -418,7 +429,8 @@ public:
     bool m_diagInControl = true;                 // B12: tank last seen in control
     uint32 m_diagLostControlTime = 0;            // B12: when the tank lost control (ms)
     ObjectGuid m_diagLastAttackerGuid;           // B12: enemy last hitting this bot
-    std::map<ObjectGuid, ObjectGuid> m_diagBossVictims; // B12: boss -> victim last logged
+    struct BossFightDiag { ObjectGuid victim; uint32 start; };
+    std::map<ObjectGuid, BossFightDiag> m_diagBossVictims; // boss -> victim last logged, fight start (ms)
     std::map<ObjectGuid, uint8> m_healSkipLogged; // hurt ally -> 1 out of reach, 2 out of sight (logged)
     bool m_fireDodging = false;                  // F6: walking out of ground fire
     uint32 m_fireDodgeTime = 0;                  // F6: when the step out began (ms)
@@ -491,6 +503,25 @@ public:
     struct DeviceWatch { uint32 dbGuid; uint32 disarmTime; float radius; };
     std::map<ObjectGuid, DeviceWatch> m_deviceWatch; // disarmed devices waiting for their re-arm (log)
     ObjectGuid m_deviceAuraLoggedGuid;           // aura holder caster (device) logged while the aura lasts
+    // 20a hunter pull job.
+    enum SpotPullPhase : uint8 { PB_SPOTPULL_WALK, PB_SPOTPULL_SHOOT, PB_SPOTPULL_BACK };
+    ObjectGuid m_spotPullBossGuid;               // boss to pull (empty = no job)
+    SpotPullPhase m_spotPullPhase = PB_SPOTPULL_WALK;
+    uint32 m_spotPullStart = 0;                  // job start (ms)
+    uint32 m_spotPullShotTime = 0;               // shot cast (ms), 0 = not yet
+    uint8 m_spotPullSteps = 0;                   // 3 yd steps closer (out of range / sight)
+    SpellCastResult m_spotPullLastResult = SPELL_CAST_OK; // last shot attempt (timeout log)
+    float m_spotPullX = 0.0f, m_spotPullY = 0.0f, m_spotPullZ = 0.0f; // pull spot
+    float m_spotPullBackX = 0.0f, m_spotPullBackY = 0.0f, m_spotPullBackZ = 0.0f; // own spot after the shot
+    std::string m_spotPullBackName;              // name of that spot (log)
+    float m_spotPullLastX = 0.0f, m_spotPullLastY = 0.0f; // last tick position (walked distance)
+    float m_spotPullWalked = 0.0f;               // yd walked since the shot
+    float m_spotPullSpeedLogged = 0.0f;          // run speed last logged (yd/s)
+    bool m_spotPullPickedUp = false;             // hunter: boss left it for someone else; tank: boss on someone else (logged)
+    bool m_spotPullBackDone = false;             // back on the own spot
+    bool m_spotPullTank = false;                 // a tank pulls (pulled by being seen; takes the boss on its spot)
+    uint32 m_spotPullArriveTime = 0;             // reached the pull spot (ms)
+    bool m_spotPullReached = false;              // tank: the boss reached it in melee (logged)
     ObjectGuid m_stepBackFailGuid;               // B7: "no safe spot" logged once for this target
     ObjectGuid m_ccIdleLoggedGuid;               // CC mark not fighting yet, no pull order (logged once)
     ObjectGuid m_ccFailGuid;                     // last failed CC cast: target and result (logged once)

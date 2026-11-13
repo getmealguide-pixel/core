@@ -39,6 +39,7 @@ class ChatHandler;
 class WorldSession;
 class WorldPacket;
 class MailDraft;
+class Group;
 class Object;
 class GameObject;
 class Creature;
@@ -287,6 +288,11 @@ class ChatHandler
         bool HandlePartyBotKitePathCommand(char * args);
         bool HandlePartyBotKiterCommand(char * args);
         bool HandlePartyBotKiterPullHelper();
+        bool HandlePartyBotHunterPullCommand(char * args);
+        bool HandlePartyBotTankPullCommand(char * args);
+        bool HandlePartyBotSpotPullHelper(bool tank);
+        void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
+            std::string& paused, std::string& healerCC);
         bool HandlePartyBotSpotCommand(char * args);
         bool HandlePartyBotDevicesCommand(char * args);
         bool HandlePartyBotSweepCommand(char * args);

@@ -1497,6 +1497,8 @@ bool ChatHandler::HandlePartyBotKitePathCommand(char* args)
 // 20a: "234875 up" list of the devices that reach one spot or walk name.
 static std::string DescribeDevicesReaching(std::vector<PartyBotDevice> const& devices, std::string const& name)
 {
+    if (name == PB_PULL_SPOT || name == std::string(PB_STAGING_SPOT) + ">" + PB_PULL_SPOT)
+        return "not checked (hunter pull spot, never swept)";
     std::string text;
     for (auto const& device : devices)
         if (std::find(device.reaches.begin(), device.reaches.end(), name) != device.reaches.end())
@@ -1529,6 +1531,22 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
                 SetSentErrorMessage(true);
                 return false;
             }
+        }
+        // Floor check: a gap in the floor finds the ground of a lower room. Spots must be on the
+        // staging floor (or, for staging itself and without staging, on the leader's floor).
+        std::vector<PartyBotSpot> const known = PartyBotAI::GetSpots(pPlayer->GetMapId());
+        auto const staging = std::find_if(known.begin(), known.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
+        bool const vsStaging = staging != known.end() && name != PB_STAGING_SPOT;
+        float const floorZ = vsStaging ? staging->z : pPlayer->GetPositionZ();
+        if (std::fabs(z - floorZ) > PB_SPOT_FLOOR_TOLERANCE)
+        {
+            char line[256];
+            snprintf(line, sizeof(line), "Spot %s not saved: ground at %.1f %.1f is %.1f, %.1f yd %s %s (%.1f). A gap in the floor?",
+                name.c_str(), x, y, z, std::fabs(z - floorZ), z < floorZ ? "below" : "above", vsStaging ? "staging" : "you", floorZ);
+            SendSysMessage(line);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %s", pPlayer->GetName(), line);
+            SetSentErrorMessage(true);
+            return false;
         }
         if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z))
         {
@@ -1579,8 +1597,8 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
     return false;
 }
 
-// .partybot devices (20a): every device that reaches a saved spot or a walk from staging, farthest
-// from staging first (the sweep order), and the group's rogue bots that can disarm them.
+// .partybot devices (20a): every device that reaches a saved spot or a walk from staging, nearest
+// to staging first (trap 1, 2... = the sweep order), and the group's rogue bots that can disarm them.
 bool ChatHandler::HandlePartyBotDevicesCommand(char* /*args*/)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1614,7 +1632,7 @@ bool ChatHandler::HandlePartyBotDevicesCommand(char* /*args*/)
 }
 
 // .partybot sweep [stop] (20a): the group's rogue bots disarm every armed device of the list,
-// farthest from staging first, then walk back to staging. Logs "[Device] sweep done in N s".
+// trap N to rogue N (nearest to staging = trap 1), then walk back to staging. Logs "[Device] sweep done in N s".
 bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1632,6 +1650,107 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
         return false;
     }
     PSendSysMessage("Sweep starts: %s", text.c_str());
+    return true;
+}
+
+// Kiter pull / hunter pull: damage dealer bots wait (pull timer), healers with a CC mark CC it.
+// pSkip (the kiter) gets no wait; names go to paused / healerCC for the log.
+void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
+    std::string& paused, std::string& healerCC)
+{
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == pLeader || pMember == pSkip)
+            continue;
+        PartyBotAI* pAI = GetCommandedPartyBotAI(pMember);
+        if (!pAI)
+            continue;
+        if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS)
+        {
+            pAI->StartPullWait(duration);
+            paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
+        }
+        else if (pAI->m_role == ROLE_HEALER && pAI->HasPendingCCMark())
+        {
+            pAI->StartHealerPullCC(duration);
+            healerCC += healerCC.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
+        }
+    }
+}
+
+// .partybot hunterpull / tankpull (20a), boss selected: a hunter bot (hunterpull) or the group's
+// highest tank bot (tankpull: MT first) walks to the saved "pull" spot, pulls the boss and walks
+// back to its own spot; the boss follows. Damage dealers (the hunter too) wait 10 s plus the walk.
+bool ChatHandler::HandlePartyBotHunterPullCommand(char* /*args*/)
+{
+    return HandlePartyBotSpotPullHelper(false);
+}
+
+bool ChatHandler::HandlePartyBotTankPullCommand(char* /*args*/)
+{
+    return HandlePartyBotSpotPullHelper(true);
+}
+
+bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank)
+{
+    char const* const kind = tank ? "tank" : "hunter";
+    Player* pPlayer = GetSession()->GetPlayer();
+    Unit* pBoss = GetSelectedUnit();
+    Group* pGroup = pPlayer->GetGroup();
+    if (!pBoss || pBoss == pPlayer || !pPlayer->IsValidAttackTarget(pBoss, true) || !pGroup)
+    {
+        PSendSysMessage("Select the boss (and be in a group with a %s bot).", kind);
+        SetSentErrorMessage(true);
+        return false;
+    }
+
+    // Candidates: hunter bots in group order, or tank bots by tank slot (MT, OT1, ...; unslotted last).
+    std::vector<std::pair<uint8, Player*>> candidates;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                if (pMember->IsAlive() && (tank ? pAI->m_role == ROLE_TANK : pMember->GetClass() == CLASS_HUNTER))
+                {
+                    uint8 const slot = tank ? PartyBotAI::GetSlotOf(pAI->GetTankSlots(), pMember) : 0;
+                    candidates.push_back({ slot == PB_TANK_SLOT_NONE && tank ? uint8(PB_TANK_SLOT_MAX) : slot, pMember });
+                }
+    std::stable_sort(candidates.begin(), candidates.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+
+    Player* pPuller = nullptr;
+    std::string refusals;
+    for (auto const& candidate : candidates)
+    {
+        if (char const* why = dynamic_cast<PartyBotAI*>(candidate.second->AI())->StartSpotPull(pBoss))
+            refusals += (refusals.empty() ? "" : "; ") + std::string(candidate.second->GetName()) + ": " + why;
+        else
+        {
+            pPuller = candidate.second;
+            break;
+        }
+    }
+    if (!pPuller)
+    {
+        std::string const text = refusals.empty() ? std::string("No live ") + kind + " bot in your group." :
+            std::string("No ") + kind + " can pull: " + refusals;
+        SendSysMessage(text.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull refused: %s", pPlayer->GetName(), kind, text.c_str());
+        SetSentErrorMessage(true);
+        return false;
+    }
+
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetMapId());
+    auto const pull = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_PULL_SPOT; });
+    float const walk = pull != spots.end() ? 2.0f * pPuller->GetDistance(pull->x, pull->y, pull->z, SizeFactor::None) : 0.0f;
+    uint32 const duration = 10 * IN_MILLISECONDS + uint32(walk / 7.0f * IN_MILLISECONDS);
+    std::string paused, healerCC;
+    PausePartyBotsForPull(pGroup, pPlayer, nullptr, duration, paused, healerCC);
+
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull %s by %s, DPS paused %.1f s: %s, healer CC: %s",
+        pPlayer->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(), duration / 1000.0f,
+        paused.empty() ? "none" : paused.c_str(), healerCC.empty() ? "none" : healerCC.c_str());
+    PSendSysMessage("%s pulls %s from the pull spot. Damage dealers wait %.0f s.", pPuller->GetName(), pBoss->GetName(),
+        duration / 1000.0f);
     return true;
 }
 
@@ -1680,27 +1799,8 @@ bool ChatHandler::HandlePartyBotKiterPullHelper()
         return false;
     }
 
-    uint32 const duration = 10 * IN_MILLISECONDS;
     std::string paused, healerCC;
-    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-    {
-        Player* pMember = itr->getSource();
-        if (!pMember || pMember == pPlayer || pMember == pKiter)
-            continue;
-        PartyBotAI* pAI = GetCommandedPartyBotAI(pMember);
-        if (!pAI)
-            continue;
-        if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS)
-        {
-            pAI->StartPullWait(duration);
-            paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
-        }
-        else if (pAI->m_role == ROLE_HEALER && pAI->HasPendingCCMark())
-        {
-            pAI->StartHealerPullCC(duration);
-            healerCC += healerCC.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
-        }
-    }
+    PausePartyBotsForPull(pGroup, pPlayer, pKiter, 10 * IN_MILLISECONDS, paused, healerCC);
 
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: kiter pull %s, kiter %s, DPS paused 10 s: %s, healer CC: %s",
         pPlayer->GetName(), CombatBotBaseAI::GetLogName(pBoss).c_str(), pKiter->GetName(),

@@ -577,7 +577,15 @@ Unit* PartyBotAI::SelectAttackTarget(Player* pLeader, char const*& reason) const
         }
     }
 
-    // Who is attacking me.
+    // Who is attacking me. A tank takes a boss first (20a: whelps hitting the tank never pull it
+    // off Broodlord).
+    if (m_role == ROLE_TANK)
+        for (const auto pAttacker : me->GetAttackers())
+            if (IsBossTarget(pAttacker) && IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker))
+            {
+                reason = "boss attacks me";
+                return pAttacker;
+            }
     for (const auto pAttacker : me->GetAttackers())
     {
         if (IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker))
@@ -1178,6 +1186,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         LogSweepRogueThreats();
 
+        TrackSpotPull();
+
         UpdateKiteMovement();
 
         // Entering combat (attacked, or the group pulled): think on the next tick, not after
@@ -1391,6 +1401,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // F3: a kiter with a boss runs its path (beats casts in progress, orders and stay).
     if (UpdateKite())
+        return;
+
+    // 20a encounter layer: hunter pull from the pull spot (beats auto shot, pull wait, stay, role duty).
+    if (UpdateSpotPull())
         return;
 
     if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
@@ -2048,7 +2062,34 @@ void PartyBotAI::LogBossVictims()
         }
     }
 
-    bool bossFighting = false;
+    // Bosses already seen fighting the group: dead, or reset (evading / out of combat). A reset
+    // clears every group bot's pull job and pull wait (OnBossReset); stay bots walk back by themselves.
+    for (auto itr = m_diagBossVictims.begin(); itr != m_diagBossVictims.end();)
+    {
+        Unit* pBoss = me->GetMap()->GetUnit(itr->first);
+        float const seconds = WorldTimer::getMSTimeDiffToNow(itr->second.start) / 1000.0f;
+        if (pBoss && pBoss->IsAlive() && pBoss->IsInCombat() && !(pBoss->ToCreature() && pBoss->ToCreature()->IsInEvadeMode()))
+        {
+            ++itr;
+            continue;
+        }
+        if (!pBoss)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] fight with %s ends after %.1f s (boss gone)", itr->first.GetString().c_str(), seconds);
+        else if (!pBoss->IsAlive())
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s dies after %.1f s", GetLogName(pBoss).c_str(), seconds);
+        else
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s resets after %.1f s (%s, at %.1f %.1f %.1f)", GetLogName(pBoss).c_str(), seconds,
+                pBoss->ToCreature() && pBoss->ToCreature()->IsInEvadeMode() ? "evading" : "out of combat",
+                pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ());
+            for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+                if (Player* pMember = ref->getSource())
+                    if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                        pAI->OnBossReset(pBoss);
+        }
+        itr = m_diagBossVictims.erase(itr);
+    }
+
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* pMember = itr->getSource();
@@ -2058,13 +2099,12 @@ void PartyBotAI::LogBossVictims()
         {
             if (!pAttacker->IsAlive() || !IsBossTarget(pAttacker))
                 continue;
-            bossFighting = true;
             Unit const* pBossVictim = pAttacker->GetVictim();
             ObjectGuid const victimGuid = pBossVictim ? pBossVictim->GetObjectGuid() : ObjectGuid();
             auto found = m_diagBossVictims.find(pAttacker->GetObjectGuid());
-            if (found != m_diagBossVictims.end() && found->second == victimGuid)
+            if (found != m_diagBossVictims.end() && found->second.victim == victimGuid)
                 continue;
-            Unit const* pOld = found != m_diagBossVictims.end() ? me->GetMap()->GetUnit(found->second) : nullptr;
+            Unit const* pOld = found != m_diagBossVictims.end() ? me->GetMap()->GetUnit(found->second.victim) : nullptr;
             if (pBossVictim)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s; was %s)",
                     GetLogName(pAttacker).c_str(), pBossVictim->GetName(), pAttacker->GetDistance(pBossVictim, SizeFactor::None),
@@ -2072,11 +2112,10 @@ void PartyBotAI::LogBossVictims()
             else
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks nobody (was %s)",
                     GetLogName(pAttacker).c_str(), pOld ? pOld->GetName() : "nobody");
-            m_diagBossVictims[pAttacker->GetObjectGuid()] = victimGuid;
+            uint32 const start = found != m_diagBossVictims.end() ? found->second.start : WorldTimer::getMSTime();
+            m_diagBossVictims[pAttacker->GetObjectGuid()] = { victimGuid, start };
         }
     }
-    if (!bossFighting)
-        m_diagBossVictims.clear();
 }
 
 // Healer diagnostics: a hurt group member this healer cannot heal (out of reach of the bot heal
@@ -2649,9 +2688,10 @@ void PartyBotAI::ReactToLeaderMovement()
 
     // Not while paused (an active pause keeps the update timer longer than one interval) or
     // waiting for a pull timer.
-    // Not while disarming devices either (the leader moving must not cancel a Disarm Trap cast).
+    // Not while disarming devices or pulling from the pull spot either (the leader moving must not
+    // cancel a Disarm Trap cast or the hunter's walk).
     if (!startedMoving || !me->IsAlive() || m_updateTimer.GetExpiry() > GetUpdateInterval() || IsPullWaiting() ||
-        !m_rangedPullGuid.IsEmpty() || HasDeviceJob())
+        !m_rangedPullGuid.IsEmpty() || HasDeviceJob() || HasSpotPull())
         return;
 
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
@@ -4937,7 +4977,7 @@ bool PartyBotAI::IsSafeStepBackSpot(Unit const* pVictim, float x, float y, float
 // 20a saved spots and devices. Spots: .partybot spot save <name> stores the leader's position per
 // map in spots_map<id>.txt. Devices: disarmable traps (lock needs Disarm Trap, trap spell) whose
 // spell radius reaches a saved spot or the straight walk from "staging" to a spot. A sweep hands
-// the armed ones to the group's rogue bots: each walks (stealthed) to its devices, farthest from
+// the armed ones to the group's rogue bots: each walks (stealthed) to its devices, nearest to
 // staging first, casts Disarm Trap only on an armed device, then walks back to staging. Every
 // disarm, failure, re-arm (with the group members in range) and device aura on a bot is logged.
 // ---------------------------------------------------------------------------------------------
@@ -5084,10 +5124,13 @@ struct PartyBotDeviceCheck
     bool operator()(GameObject* pGo) const { return PartyBotAI::IsDisarmableDevice(pGo); }
 };
 
+// The hunter pull spot is left out: the hunter stands there only for its shot, and the devices
+// reaching it may lie inside the boss's aggro range (no rogue is sent there).
 std::vector<PartyBotDevice> PartyBotAI::CollectDevices(Player* pLeader)
 {
     std::vector<PartyBotDevice> devices;
-    std::vector<PartyBotSpot> const spots = GetSpots(pLeader->GetMapId());
+    std::vector<PartyBotSpot> spots = GetSpots(pLeader->GetMapId());
+    spots.erase(std::remove_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_PULL_SPOT; }), spots.end());
     if (spots.empty())
         return devices;
 
@@ -5123,7 +5166,7 @@ std::vector<PartyBotDevice> PartyBotAI::CollectDevices(Player* pLeader)
 
     std::sort(devices.begin(), devices.end(), [](PartyBotDevice const& a, PartyBotDevice const& b)
     {
-        return a.stagingDistance > b.stagingDistance;
+        return a.stagingDistance < b.stagingDistance;
     });
     return devices;
 }
@@ -5133,23 +5176,30 @@ struct PartyBotSweep
 {
     uint32 start = 0;
     uint32 devices = 0;
+    uint32 disarmed = 0;
+    std::string died;                                                  // rogues that died during the sweep
     std::set<ObjectGuid> pending;
 };
 static std::mutex s_sweepMutex;
 static std::map<ObjectGuid, PartyBotSweep> s_sweeps;                   // leader -> sweep
 
-static void FinishSweepPart(ObjectGuid leaderGuid, Player const* pRogue, char const* how)
+static void FinishSweepPart(ObjectGuid leaderGuid, Player const* pRogue, char const* how, uint32 disarmed, bool died)
 {
     std::lock_guard<std::mutex> lock(s_sweepMutex);
     auto const itr = s_sweeps.find(leaderGuid);
     if (itr == s_sweeps.end() || !itr->second.pending.erase(pRogue->GetObjectGuid()))
         return;
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: sweep part %s (+%.1f s)", pRogue->GetName(), how,
-        WorldTimer::getMSTimeDiffToNow(itr->second.start) / 1000.0f);
-    if (itr->second.pending.empty())
+    PartyBotSweep& sweep = itr->second;
+    sweep.disarmed += disarmed;
+    if (died)
+        sweep.died += (sweep.died.empty() ? "" : ", ") + std::string(pRogue->GetName());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: sweep part %s (%u disarmed, +%.1f s)", pRogue->GetName(), how,
+        disarmed, WorldTimer::getMSTimeDiffToNow(sweep.start) / 1000.0f);
+    if (sweep.pending.empty())
     {
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] sweep done in %.1f s (%u devices)",
-            WorldTimer::getMSTimeDiffToNow(itr->second.start) / 1000.0f, itr->second.devices);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] sweep done in %.1f s: %u of %u disarmed, %u not; rogues died: %s",
+            WorldTimer::getMSTimeDiffToNow(sweep.start) / 1000.0f, std::min(sweep.disarmed, sweep.devices), sweep.devices,
+            sweep.devices > sweep.disarmed ? sweep.devices - sweep.disarmed : 0, sweep.died.empty() ? "none" : sweep.died.c_str());
         s_sweeps.erase(itr);
     }
 }
@@ -5187,31 +5237,23 @@ std::string PartyBotAI::StartSweep(Player* pLeader)
 
     StopSweep(pLeader);
 
-    // Farthest from staging first; each device goes to the rogue that would finish it first
-    // (walk from its last device + cast), so the parts end about together.
+    // Fixed order (user 2026-11-13): devices are numbered nearest to staging first (trap 1, 2, 3...)
+    // and rogues in group order (rogue1, rogue2...): trap N goes to rogue N; with fewer rogues the
+    // rest wrap around (rogue1 also takes trap N+1). The finish estimate is for the log only.
     std::vector<float> finish(rogues.size(), 0.0f);
     std::vector<std::array<float, 3>> ends;
     std::vector<std::string> parts(rogues.size());
     for (auto const& rogue : rogues)
         ends.push_back({ rogue.first->GetPositionX(), rogue.first->GetPositionY(), rogue.first->GetPositionZ() });
-    for (auto const& device : armed)
+    for (size_t n = 0; n < armed.size(); ++n)
     {
-        size_t best = 0;
-        float bestFinish = 0.0f;
-        for (size_t i = 0; i < rogues.size(); ++i)
-        {
-            float const walk = GetPointDistance(ends[i][0], ends[i][1], ends[i][2], device.x, device.y, device.z);
-            float const done = finish[i] + walk / PB_DEVICE_RUN_SPEED + PB_DEVICE_CAST_SECONDS;
-            if (i == 0 || done < bestFinish)
-            {
-                best = i;
-                bestFinish = done;
-            }
-        }
-        finish[best] = bestFinish;
-        ends[best] = { device.x, device.y, device.z };
-        rogues[best].second->AddDeviceToSweep(device.guid, device.dbGuid);
-        parts[best] += (parts[best].empty() ? "" : " ") + std::to_string(device.dbGuid);
+        PartyBotDevice const& device = armed[n];
+        size_t const i = n % rogues.size();
+        finish[i] += GetPointDistance(ends[i][0], ends[i][1], ends[i][2], device.x, device.y, device.z) / PB_DEVICE_RUN_SPEED +
+            PB_DEVICE_CAST_SECONDS;
+        ends[i] = { device.x, device.y, device.z };
+        rogues[i].second->AddDeviceToSweep(device.guid, device.dbGuid);
+        parts[i] += (parts[i].empty() ? "" : " ") + std::to_string(device.dbGuid);
     }
 
     std::string text;
@@ -5227,8 +5269,8 @@ std::string PartyBotAI::StartSweep(Player* pLeader)
                 continue;
             sweep.pending.insert(rogues[i].first->GetObjectGuid());
             char line[256];
-            snprintf(line, sizeof(line), "%s%s: %s (est. %.0f s)", text.empty() ? "" : "; ", rogues[i].first->GetName(),
-                parts[i].c_str(), finish[i]);
+            snprintf(line, sizeof(line), "%srogue%u %s: %s (est. %.0f s)", text.empty() ? "" : "; ", uint32(i + 1),
+                rogues[i].first->GetName(), parts[i].c_str(), finish[i]);
             text += line;
         }
     }
@@ -5385,7 +5427,7 @@ bool PartyBotAI::UpdateDeviceJob()
     if (!pStaging || me->GetDistance(pStaging->x, pStaging->y, pStaging->z, SizeFactor::None) <= PB_STAGING_REACHED)
     {
         m_deviceReturning = false;
-        FinishSweepPart(m_leaderGuid, me, pStaging ? "back at staging" : "done (no staging spot)");
+        FinishSweepPart(m_leaderGuid, me, pStaging ? "back at staging" : "done (no staging spot)", m_deviceDisarmed, false);
         return false;
     }
     if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
@@ -5399,7 +5441,7 @@ void PartyBotAI::UpdateDeviceMonitor()
 {
     if (HasDeviceJob() && me->IsDead())
     {
-        FinishSweepPart(m_leaderGuid, me, "ended: died");
+        FinishSweepPart(m_leaderGuid, me, "ended: died", m_deviceDisarmed, true);
         ClearDeviceJob("died");
     }
 
@@ -5470,12 +5512,392 @@ void PartyBotAI::LogSweepRogueThreats()
     }
 }
 
-// Every tick: an aura from a device's trap spell (caster = game object) on this bot, once per exposure.
+// ---------------------------------------------------------------------------------------------
+// 20a hunter pull (option E): the boss comes to the raid. WALK to the saved "pull" spot, SHOOT one
+// instant shot (Arcane Shot, else the ranged weapon shot; out of range or sight: up to 2 steps of
+// 3 yd closer), BACK to the own spot (stay spot, else "ranged", else staging) while the boss
+// follows; the job ends when someone else took the boss and the hunter is back. The pet gets no
+// order (hunter pets are always passive). Logged: run speed changes, walked distance, pickup.
+#define PB_SPOTPULL_TIMEOUT 20000           // no pull within 20 s (walk + shot) = failed
+#define PB_SPOTPULL_AFTER_SHOT 20000        // after the shot: pickup + walk back within 20 s
+#define PB_SPOTPULL_SHOT_WAIT 3000          // shot cast, boss not fighting after 3 s: shoot again
+#define PB_SPOTPULL_STEP 3.0f               // yd closer when out of range or sight
+#define PB_SPOTPULL_MAX_STEPS 2
+#define PB_SPOTPULL_REACHED 1.5f            // yd: on a spot
+#define PB_SPOTPULL_SEEN_WAIT 2000          // tank on the pull spot: 2 s for the boss to see it before shooting / stepping closer
+
+char const* PartyBotAI::StartSpotPull(Unit* pBoss)
+{
+    bool const tank = m_role == ROLE_TANK;
+    if ((me->GetClass() != CLASS_HUNTER && !tank) || !me->IsAlive())
+        return "not a live hunter or tank";
+    if (m_kitePhase != PB_KITE_NONE || HasDeviceJob())
+        return "busy (kiting or disarming)";
+    if (!pBoss->IsAlive() || !pBoss->IsInMap(me))
+        return "boss not here";
+    if (pBoss->IsInCombat())
+        return "the boss is already fighting";
+    std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+    PartyBotSpot const* pPull = FindSpot(spots, PB_PULL_SPOT);
+    if (!pPull)
+        return "no \"pull\" spot on this map (.partybot spot save pull)";
+    if (!tank && !m_spells.hunter.pArcaneShot && !m_spells.hunter.pAimedShot)
+        return "no Arcane Shot or Aimed Shot";
+
+    // Own spot after the pull. Tank: the spot named after its tank slot (mt, ot1, ...), else the stay
+    // spot, else staging. Hunter: the stay spot, else the saved ranged spot, else staging. Else here.
+    std::string slotSpot;
+    if (tank)
+    {
+        slotSpot = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
+        std::transform(slotSpot.begin(), slotSpot.end(), slotSpot.begin(), ::tolower);
+    }
+    PartyBotSpot const* pSlotSpot = tank ? FindSpot(spots, slotSpot.c_str()) : nullptr;
+    PartyBotSpot const* pBack = FindSpot(spots, "ranged");
+    if (!pBack || tank)
+        pBack = FindSpot(spots, PB_STAGING_SPOT);
+    if (pSlotSpot)
+    {
+        m_spotPullBackX = pSlotSpot->x; m_spotPullBackY = pSlotSpot->y; m_spotPullBackZ = pSlotSpot->z;
+        m_spotPullBackName = "spot " + pSlotSpot->name;
+    }
+    else if (m_holdPosition)
+    {
+        m_spotPullBackX = m_holdX; m_spotPullBackY = m_holdY; m_spotPullBackZ = m_holdZ;
+        m_spotPullBackName = "stay spot";
+    }
+    else if (pBack)
+    {
+        m_spotPullBackX = pBack->x; m_spotPullBackY = pBack->y; m_spotPullBackZ = pBack->z;
+        m_spotPullBackName = "spot " + pBack->name;
+    }
+    else
+    {
+        m_spotPullBackX = me->GetPositionX(); m_spotPullBackY = me->GetPositionY(); m_spotPullBackZ = me->GetPositionZ();
+        m_spotPullBackName = "start position";
+    }
+
+    m_spotPullBossGuid = pBoss->GetObjectGuid();
+    m_spotPullPhase = PB_SPOTPULL_WALK;
+    m_spotPullStart = WorldTimer::getMSTime();
+    m_spotPullShotTime = 0;
+    m_spotPullSteps = 0;
+    m_spotPullLastResult = SPELL_CAST_OK;
+    m_spotPullX = pPull->x; m_spotPullY = pPull->y; m_spotPullZ = pPull->z;
+    m_spotPullLastX = me->GetPositionX(); m_spotPullLastY = me->GetPositionY();
+    m_spotPullWalked = 0.0f;
+    m_spotPullSpeedLogged = me->GetSpeed(MOVE_RUN);
+    m_spotPullPickedUp = false;
+    m_spotPullBackDone = false;
+    m_spotPullTank = tank;
+    m_spotPullArriveTime = 0;
+    m_spotPullReached = false;
+
+    if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
+    me->AttackStop();
+    Pet const* pPet = me->GetPet();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull on %s: walks to spot pull (%.1f yd; spot %.1f yd from the boss), "
+        "back to %s; run speed %.1f yd/s; pet: %s", me->GetName(), tank ? "tank" : "hunter", GetLogName(pBoss).c_str(),
+        me->GetDistance(pPull->x, pPull->y, pPull->z, SizeFactor::None),
+        pBoss->GetDistance(pPull->x, pPull->y, pPull->z, SizeFactor::None), m_spotPullBackName.c_str(), m_spotPullSpeedLogged,
+        !pPet ? "none" : pPet->HasReactState(REACT_PASSIVE) ? "passive" : "NOT passive");
+    SayInParty(std::string("Pulling ") + pBoss->GetName() + (tank ? " to my spot." : " to the raid."));
+    WakeUp();
+    return nullptr;
+}
+
+void PartyBotAI::EndSpotPull(char const* why, bool failed)
+{
+    if (!HasSpotPull())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, failed ? "[Pull] %s: %s pull FAILED: %s (+%.1f s)" : "[Pull] %s: %s pull ends: %s (+%.1f s)",
+        me->GetName(), m_spotPullTank ? "tank" : "hunter", why, WorldTimer::getMSTimeDiffToNow(m_spotPullStart) / 1000.0f);
+    m_spotPullBossGuid.Clear();
+    if (me->IsMoving())
+    {
+        me->StopMoving();
+        me->GetMotionMaster()->Clear(false, true);
+        me->GetMotionMaster()->MoveIdle();
+    }
+    // A failed pull: nobody waits for a fight that did not start.
+    if (failed)
+        if (Group* pGroup = me->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                        pAI->EndPullWait("hunter pull failed");
+}
+
+void PartyBotAI::OnBossReset(Unit const* pBoss)
+{
+    if (HasSpotPull() && m_spotPullBossGuid == pBoss->GetObjectGuid())
+        EndSpotPull("boss reset", true);
+    EndPullWait("boss reset");
+}
+
+// Walks to x y z (point movement, started once); true when there.
+static bool WalkToPoint(Player* pBot, float x, float y, float z)
+{
+    if (pBot->GetDistance(x, y, z, SizeFactor::None) <= PB_SPOTPULL_REACHED)
+    {
+        if (pBot->IsMoving())
+        {
+            pBot->StopMoving();
+            pBot->GetMotionMaster()->Clear(false, true);
+            pBot->GetMotionMaster()->MoveIdle();
+        }
+        return true;
+    }
+    if (!pBot->IsMoving() || pBot->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+        pBot->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    return false;
+}
+
+bool PartyBotAI::UpdateSpotPull()
+{
+    if (!HasSpotPull())
+        return false;
+    Unit* pBoss = me->GetMap()->GetUnit(m_spotPullBossGuid);
+    if (!pBoss || !pBoss->IsAlive())
+    {
+        EndSpotPull("boss gone or dead", !m_spotPullShotTime);
+        return false;
+    }
+    // A tank back on its spot already fights (role duty, holding the spot); the job only waits
+    // for the arrival log.
+    bool const tankOnSpot = m_spotPullTank && m_spotPullBackDone;
+    if (!tankOnSpot)
+        SetActiveLayer(PB_LAYER_ENCOUNTER);
+    float const sinceStart = WorldTimer::getMSTimeDiffToNow(m_spotPullStart) / 1000.0f;
+
+    if (m_spotPullPhase != PB_SPOTPULL_BACK)
+    {
+        if (pBoss->IsInCombat())
+        {
+            Unit const* pVictim = pBoss->GetVictim();
+            if (!m_spotPullShotTime && (!m_spotPullTank || pVictim != me))
+            {
+                // A tank is pulled by being seen (no shot); anyone else pulling first is a failed pull.
+                std::string const why = std::string("the boss started fighting before the pull (attacks ") +
+                    (pVictim ? pVictim->GetName() : "nobody") + ")";
+                EndSpotPull(why.c_str(), true);
+                return false;
+            }
+            if (!m_spotPullShotTime)
+            {
+                m_spotPullShotTime = WorldTimer::getMSTime();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: seen by %s (+%.1f s, %.1f yd, no shot needed)", me->GetName(),
+                    GetLogName(pBoss).c_str(), sinceStart, me->GetDistance(pBoss, SizeFactor::None));
+            }
+            m_spotPullPhase = PB_SPOTPULL_BACK;
+            m_spotPullLastX = me->GetPositionX();
+            m_spotPullLastY = me->GetPositionY();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pulled %.1f s after the pull, attacks %s; walks back to %s (%.1f yd)",
+                me->GetName(), GetLogName(pBoss).c_str(), WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f,
+                pVictim ? pVictim->GetName() : "nobody", m_spotPullBackName.c_str(),
+                me->GetDistance(m_spotPullBackX, m_spotPullBackY, m_spotPullBackZ, SizeFactor::None));
+        }
+        else if (WorldTimer::getMSTimeDiffToNow(m_spotPullStart) > PB_SPOTPULL_TIMEOUT)
+        {
+            char why[128];
+            snprintf(why, sizeof(why), "no pull within %u s (%s, last cast result %u)", PB_SPOTPULL_TIMEOUT / IN_MILLISECONDS,
+                m_spotPullPhase == PB_SPOTPULL_WALK ? "walking to the pull spot" : "shooting", uint32(m_spotPullLastResult));
+            EndSpotPull(why, true);
+            return false;
+        }
+    }
+
+    switch (m_spotPullPhase)
+    {
+        case PB_SPOTPULL_WALK:
+        {
+            if (!WalkToPoint(me, m_spotPullX, m_spotPullY, m_spotPullZ))
+                return true;
+            m_spotPullPhase = PB_SPOTPULL_SHOOT;
+            m_spotPullArriveTime = WorldTimer::getMSTime();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: on the pull spot (+%.1f s, %.1f yd from %s, sight %s)", me->GetName(),
+                sinceStart, me->GetDistance(pBoss, SizeFactor::None), GetLogName(pBoss).c_str(), me->IsWithinLOSInMap(pBoss) ? "yes" : "no");
+            return true;
+        }
+        case PB_SPOTPULL_SHOOT:
+        {
+            if ((m_spotPullShotTime && WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) < PB_SPOTPULL_SHOT_WAIT) ||
+                me->IsNonMeleeSpellCasted(false, false, true))
+                return true; // shot on its way, or another cast still running
+            // A tank first gives the boss 2 s to see it on the pull spot.
+            if (m_spotPullTank && WorldTimer::getMSTimeDiffToNow(m_spotPullArriveTime) < PB_SPOTPULL_SEEN_WAIT)
+                return true;
+            me->SetFacingToObject(pBoss);
+            // Hunter: Arcane Shot (instant), else Aimed Shot; tank: its ranged weapon shot, if any.
+            SpellEntry const* pShot = m_spotPullTank ? GetRangedWeaponSpell() :
+                m_spells.hunter.pArcaneShot && me->IsSpellReady(m_spells.hunter.pArcaneShot) ? m_spells.hunter.pArcaneShot :
+                m_spells.hunter.pAimedShot && me->IsSpellReady(m_spells.hunter.pAimedShot) ? m_spells.hunter.pAimedShot : nullptr;
+            if (!pShot && !m_spotPullTank)
+                return true; // both on cooldown: wait (the timeout ends a stuck pull)
+            // No ranged weapon (tank): step closer as if out of range.
+            SpellCastResult const result = pShot ? DoCastSpell(pBoss, pShot) : SPELL_FAILED_OUT_OF_RANGE;
+            m_spotPullLastResult = result;
+            if (result == SPELL_CAST_OK)
+            {
+                if (m_spotPullShotTime)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: boss not fighting 3 s after the shot, shoots again", me->GetName());
+                m_spotPullShotTime = WorldTimer::getMSTime();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: shoots %s at %s (+%.1f s, %.1f yd, run speed %.1f yd/s)", me->GetName(),
+                    pShot->SpellName[0].c_str(), GetLogName(pBoss).c_str(), sinceStart, me->GetDistance(pBoss, SizeFactor::None),
+                    me->GetSpeed(MOVE_RUN));
+                return true;
+            }
+            if (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT)
+            {
+                if (m_spotPullSteps >= PB_SPOTPULL_MAX_STEPS)
+                {
+                    EndSpotPull(result == SPELL_FAILED_OUT_OF_RANGE ? "out of range after 2 steps closer" :
+                        "no line of sight after 2 steps closer", true);
+                    return false;
+                }
+                ++m_spotPullSteps;
+                float const angle = me->GetAngle(pBoss);
+                m_spotPullX = me->GetPositionX() + PB_SPOTPULL_STEP * std::cos(angle);
+                m_spotPullY = me->GetPositionY() + PB_SPOTPULL_STEP * std::sin(angle);
+                m_spotPullZ = me->GetPositionZ();
+                m_spotPullPhase = PB_SPOTPULL_WALK;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: no pull from here (%s, %.1f yd), steps %.0f yd closer (step %u of %u)",
+                    me->GetName(), !pShot ? "not seen, no ranged weapon" : result == SPELL_FAILED_OUT_OF_RANGE ? "out of range" : "no line of sight",
+                    me->GetDistance(pBoss, SizeFactor::None), PB_SPOTPULL_STEP, uint32(m_spotPullSteps), PB_SPOTPULL_MAX_STEPS);
+            }
+            return true; // other results (cooldown, facing): try again next update until the timeout
+        }
+        case PB_SPOTPULL_BACK:
+        {
+            if (!m_spotPullBackDone && WalkToPoint(me, m_spotPullBackX, m_spotPullBackY, m_spotPullBackZ))
+            {
+                m_spotPullBackDone = true;
+                float const seconds = WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: back on %s %.1f s after the shot: walked %.1f yd, average %.1f yd/s",
+                    me->GetName(), m_spotPullBackName.c_str(), seconds, m_spotPullWalked, seconds > 0.0f ? m_spotPullWalked / seconds : 0.0f);
+                if (m_spotPullTank)
+                {
+                    // The tank holds its spot from now on (no chasing; back if pushed > 2 yd), turns
+                    // to the boss and starts attacking him (swings land once he is in melee range).
+                    SetFollowMode(PB_FOLLOW_LOOSE);
+                    SetHoldPosition(true); // sets the spot here; then exactly the saved spot
+                    m_holdMapId = me->GetMapId();
+                    m_holdX = m_spotPullBackX; m_holdY = m_spotPullBackY; m_holdZ = m_spotPullBackZ;
+                    me->SetFacingToObject(pBoss);
+                    bool const attacking = me->Attack(pBoss, true);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: holds %s, faces %s (%.1f yd away), attack %s", me->GetName(),
+                        m_spotPullBackName.c_str(), GetLogName(pBoss).c_str(), me->GetDistance(pBoss, SizeFactor::None),
+                        attacking ? "started" : "FAILED");
+                }
+            }
+            if (m_spotPullBackDone && (m_spotPullTank ? m_spotPullReached : m_spotPullPickedUp))
+            {
+                EndSpotPull(m_spotPullTank ? "boss on the tank, tank holds its spot" : "boss taken, hunter back", false);
+                return false;
+            }
+            if (WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) > PB_SPOTPULL_AFTER_SHOT)
+            {
+                EndSpotPull(!m_spotPullBackDone ? "walk back not finished within 20 s of the pull" : m_spotPullTank ?
+                    "the boss did not reach the tank within 20 s of the pull" : "nobody took the boss from the hunter within 20 s of the shot", false);
+                return false;
+            }
+            return !tankOnSpot;
+        }
+    }
+    return true;
+}
+
+// Every tick while the hunter pull runs: run speed changes (with the slowing auras), walked
+// distance after the shot, and the pickup (the boss leaves the hunter for someone else).
+void PartyBotAI::TrackSpotPull()
+{
+    if (!HasSpotPull())
+        return;
+    if (!me->IsAlive())
+    {
+        EndSpotPull("hunter died", !m_spotPullShotTime);
+        return;
+    }
+    float const sinceStart = WorldTimer::getMSTimeDiffToNow(m_spotPullStart) / 1000.0f;
+    float const speed = me->GetSpeed(MOVE_RUN);
+    if (std::fabs(speed - m_spotPullSpeedLogged) > 0.05f)
+    {
+        std::string slows;
+        for (Aura const* pAura : me->GetAurasByType(SPELL_AURA_MOD_DECREASE_SPEED))
+            slows += (slows.empty() ? "" : ", ") + pAura->GetSpellProto()->SpellName[0];
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: run speed %.1f -> %.1f yd/s (+%.1f s, %s; slowed by: %s)", me->GetName(),
+            m_spotPullSpeedLogged, speed, sinceStart, m_spotPullShotTime ? "after the shot" : "before the shot",
+            slows.empty() ? "nothing" : slows.c_str());
+        m_spotPullSpeedLogged = speed;
+    }
+
+    if (m_spotPullPhase == PB_SPOTPULL_BACK)
+    {
+        m_spotPullWalked += std::sqrt(std::pow(me->GetPositionX() - m_spotPullLastX, 2.0f) + std::pow(me->GetPositionY() - m_spotPullLastY, 2.0f));
+        m_spotPullLastX = me->GetPositionX();
+        m_spotPullLastY = me->GetPositionY();
+    }
+
+    Unit const* pBoss = me->GetMap()->GetUnit(m_spotPullBossGuid);
+    if (!m_spotPullShotTime || !pBoss || !pBoss->IsInCombat())
+        return;
+    Unit const* pVictim = pBoss->GetVictim();
+    if (m_spotPullTank)
+    {
+        // Tank: when the boss reaches it in melee, and whether he went for anyone else first.
+        if (!m_spotPullReached && pVictim == me && pBoss->CanReachWithMeleeAutoAttack(me))
+        {
+            m_spotPullReached = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] arrival: %s reached %s %.1f s after the pull; tank %.1f yd from %s, %s",
+                GetLogName(pBoss).c_str(), me->GetName(), WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f,
+                me->GetDistance(m_spotPullBackX, m_spotPullBackY, m_spotPullBackZ, SizeFactor::None), m_spotPullBackName.c_str(),
+                m_spotPullBackDone ? "tank already back" : "tank still walking back");
+        }
+        else if (!m_spotPullPickedUp && pVictim && pVictim != me)
+        {
+            m_spotPullPickedUp = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s attacks %s instead of the tank (%.1f s after the pull, %.1f yd from it)",
+                me->GetName(), GetLogName(pBoss).c_str(), pVictim->GetName(), WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f,
+                pBoss->GetDistance(pVictim, SizeFactor::None));
+        }
+        return;
+    }
+    if (m_spotPullPickedUp || !pVictim || pVictim == me)
+        return;
+    m_spotPullPickedUp = true;
+    std::string tankSpot = "no saved spot";
+    char buffer[96];
+    Player* pVictimPlayer = pVictim->IsPlayer() ? ObjectAccessor::FindPlayer(pVictim->GetObjectGuid()) : nullptr;
+    PartyBotAI const* pVictimAI = pVictimPlayer ? dynamic_cast<PartyBotAI const*>(pVictimPlayer->AI()) : nullptr;
+    if (pVictimAI && pVictimAI->m_holdPosition)
+    {
+        snprintf(buffer, sizeof(buffer), "%.1f yd from its stay spot", pVictim->GetDistance(pVictimAI->m_holdX, pVictimAI->m_holdY,
+            pVictimAI->m_holdZ, SizeFactor::None));
+        tankSpot = buffer;
+    }
+    else
+    {
+        std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+        if (PartyBotSpot const* pMt = FindSpot(spots, "mt"))
+        {
+            snprintf(buffer, sizeof(buffer), "%.1f yd from spot mt", pVictim->GetDistance(pMt->x, pMt->y, pMt->z, SizeFactor::None));
+            tankSpot = buffer;
+        }
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] pickup: %s took %s %.1f s after the shot; %s; boss %.1f yd from %s, "
+        "%s %.1f yd from the pull spot", pVictim->GetName(), GetLogName(pBoss).c_str(),
+        WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f, tankSpot.c_str(), pBoss->GetDistance(me, SizeFactor::None),
+        me->GetName(), me->GetName(), me->GetDistance(m_spotPullX, m_spotPullY, m_spotPullZ, SizeFactor::None));
+}
+
+// Every tick: an aura from a device's trap spell on this bot, once per exposure. A game object
+// caster is kept as the holder's real caster (the caster guid is the bot itself then).
 void PartyBotAI::LogDeviceAura()
 {
     for (auto const& itr : me->GetSpellAuraHolderMap())
     {
-        ObjectGuid const casterGuid = itr.second->GetCasterGuid();
+        ObjectGuid const casterGuid = itr.second->GetRealCasterGuid();
         if (!casterGuid.IsGameObject())
             continue;
         GameObject* pGo = me->GetMap()->GetGameObject(casterGuid);
