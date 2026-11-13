@@ -3051,8 +3051,63 @@ void CombatBotBaseAI::EquipRoleGear(uint8 gearLevel)
                         if (me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
                             me->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
                     sObjectMgr.ApplyPremadeGearTemplateToPlayer(itr.first, me);
-                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u, set '%s'", me->GetName(), uint32(level),
-                        itr.second.name.c_str());
+                    // Check every outfit item: not worn -> try each allowed slot directly (with its
+                    // enchant); still not worn -> log the equip error (user 2026-11-14: rings and
+                    // trinkets missing).
+                    uint32 worn = 0;
+                    std::string missing;
+                    for (auto const& item : itr.second.items)
+                    {
+                        auto isWorn = [this](uint32 itemId)
+                        {
+                            for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+                                if (Item const* pWorn = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                                    if (pWorn->GetEntry() == itemId)
+                                        return true;
+                            return false;
+                        };
+                        if (isWorn(item.itemId))
+                        {
+                            ++worn;
+                            continue;
+                        }
+                        ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(item.itemId);
+                        if (!pProto)
+                            continue;
+                        // A copy that went to the bags would block a unique item: remove it first.
+                        if (me->GetItemCount(item.itemId, false))
+                            me->DestroyItemCount(item.itemId, me->GetItemCount(item.itemId, false), true);
+                        uint8 slots[4];
+                        pProto->GetAllowedEquipSlots(slots, me->GetClass(), me->CanDualWield());
+                        uint32 lastError = 0;
+                        for (uint8 slot : slots)
+                        {
+                            if (slot == NULL_SLOT || me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                                continue;
+                            uint16 dest = 0;
+                            InventoryResult const result = me->CanEquipNewItem(slot, dest, item.itemId, false);
+                            lastError = uint32(result);
+                            if (result != EQUIP_ERR_OK)
+                                continue;
+                            if (Item* pItem = me->EquipNewItem(dest, item.itemId, true))
+                            {
+                                if (item.enchantId)
+                                {
+                                    pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, item.enchantId, 0, 0);
+                                    me->ApplyEnchantment(pItem, PERM_ENCHANTMENT_SLOT, true);
+                                }
+                                lastError = 0;
+                                break;
+                            }
+                        }
+                        if (isWorn(item.itemId))
+                            ++worn;
+                        else
+                            missing += (missing.empty() ? "" : ", ") + std::string(pProto->Name1) + " (error " + std::to_string(lastError) + ")";
+                    }
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u, set '%s': %u of %u items worn%s%s", me->GetName(),
+                        uint32(level), itr.second.name.c_str(), worn, uint32(itr.second.items.size()),
+                        missing.empty() ? "" : ", NOT worn: ", missing.c_str());
                     return true;
                 }
             }
