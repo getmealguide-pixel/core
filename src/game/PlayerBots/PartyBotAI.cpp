@@ -1224,6 +1224,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     {
         AddToPlayerGroup();
 
+        // Armour cannot be equipped in combat: a bot hit while it spawns (whelps) would stay naked.
+        // The combat flag is lifted for the setup below and put back afterwards.
+        bool const spawnInCombat = me->IsInCombat();
+        if (spawnInCombat)
+            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+
         if (m_race && m_class) // temporary character
         {
             if (m_level && m_level != me->GetLevel())
@@ -1284,6 +1290,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         FillEmptyBagSlots();
         AddRangedAmmo();
         UpdateFirstAid();
+        if (spawnInCombat)
+        {
+            me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: was in combat while spawning, geared anyway", me->GetName());
+        }
         me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_SPAWNING);
         SummonPetIfNeeded();
         me->SetHealthPercent(100.0f);
