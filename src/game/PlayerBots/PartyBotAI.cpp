@@ -5708,6 +5708,8 @@ void PartyBotAI::EndSpotPull(char const* why, bool failed)
                         pAI->EndPullWait(tank ? "tank pull failed" : "hunter pull failed");
                         if (toRoleSpot && fightOn)
                             pAI->GoToRoleSpot();
+                        if (!fightOn)
+                            pAI->ReleaseOffTankHold("pull failed, no fight");
                     }
         if (tank && fightOn)
             GoToRoleSpot();
@@ -5719,7 +5721,17 @@ void PartyBotAI::OnBossReset(Unit const* pBoss)
     if (HasSpotPull() && m_spotPullBossGuid == pBoss->GetObjectGuid())
         EndSpotPull("boss reset", true);
     EndPullWait("boss reset");
+    ReleaseOffTankHold("boss reset");
     LeaveRoleSpot("boss reset");
+}
+
+// 20b: an off-tank still holding for a pull that will not come (reset, failed pull without a fight).
+void PartyBotAI::ReleaseOffTankHold(char const* why)
+{
+    if (m_otDelayBossGuid.IsEmpty() || !m_roleSpotName.empty())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank stops holding (%s), follows", me->GetName(), why);
+    SetHoldPosition(false); // also clears the job
 }
 
 // 20b: tank pull timer over: walk to the saved spot of the own role (melee, ranged, healer; tanks:
@@ -5770,15 +5782,21 @@ bool PartyBotAI::IsLeashTargetNear() const
         pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= PB_MELEE_LEASH;
 }
 
+// Off-tank on a tank pull: holds where it stands (walking in early could aggro the boss before the
+// main tank's pull), walks to its slot spot once the boss fights, attacks after PB_OT_THREAT_DELAY.
 void PartyBotAI::StartOffTankDelay(Unit* pBoss)
 {
+    SetFollowMode(PB_FOLLOW_LOOSE);
+    SetHoldPosition(true); // clears the delay state; set below
     m_otDelayBossGuid = pBoss->GetObjectGuid();
     m_otDelayStart = WorldTimer::getMSTime();
     m_otDelayOnTankSince = 0;
+    m_otWalked = false;
+    m_otAttackFree = false;
     if (me->GetVictim())
         me->AttackStop(true);
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank waits until %s is on the main tank for %.0f s", me->GetName(),
-        GetLogName(pBoss).c_str(), PB_OT_THREAT_DELAY / 1000.0f);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank holds until %s is pulled, then walks to its spot; attacks once he is on the main tank for %.0f s",
+        me->GetName(), GetLogName(pBoss).c_str(), PB_OT_THREAT_DELAY / 1000.0f);
 }
 
 // Off-tank on a tank pull: no attacks (stands on its spot) until the boss has been in melee of
@@ -5788,10 +5806,43 @@ bool PartyBotAI::UpdateOffTankDelay()
     if (m_otDelayBossGuid.IsEmpty())
         return false;
     Unit* pBoss = me->GetMap()->GetUnit(m_otDelayBossGuid);
-    std::string end;
     if (!pBoss || !pBoss->IsAlive())
-        end = "boss gone";
-    else if (!me->GetAttackers().empty())
+    {
+        if (m_roleSpotName.empty())
+            ReleaseOffTankHold("boss gone"); // still holding where it stood
+        else
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank job ends (boss gone)", me->GetName());
+            m_otDelayBossGuid.Clear();
+        }
+        return false;
+    }
+
+    // Boss pulled (fighting): walk to the slot spot now (also when the attack wait already ended, e.g.
+    // a whelp hit the off-tank). GoToRoleSpot replaces the hold and clears the job state, so it is put
+    // back afterwards; no saved spot = follow as before.
+    if (!m_otWalked && pBoss->IsInCombat())
+    {
+        ObjectGuid const bossGuid = m_otDelayBossGuid;
+        uint32 const start = m_otDelayStart;
+        bool const attackFree = m_otAttackFree;
+        GoToRoleSpot();
+        if (m_roleSpotName.empty())
+            SetHoldPosition(false);
+        m_otWalked = true;
+        if (attackFree)
+            return false; // job done
+        m_otDelayBossGuid = bossGuid;
+        m_otDelayStart = start;
+        m_otDelayOnTankSince = 0;
+        return true; // walking (ReturnToHoldSpot) next update
+    }
+    // Attack wait over, still holding until the pull: role duty (fights what reaches it).
+    if (m_otAttackFree)
+        return false;
+
+    std::string end;
+    if (!me->GetAttackers().empty())
         end = std::string("attacked by ") + GetLogName(*me->GetAttackers().begin());
     else if (WorldTimer::getMSTimeDiffToNow(m_otDelayStart) > PB_OT_DELAY_TIMEOUT)
         end = "timeout, boss never stayed on another tank";
@@ -5810,9 +5861,11 @@ bool PartyBotAI::UpdateOffTankDelay()
     }
     if (!end.empty())
     {
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank starts (%s, +%.1f s)", me->GetName(), end.c_str(),
-            WorldTimer::getMSTimeDiffToNow(m_otDelayStart) / 1000.0f);
-        m_otDelayBossGuid.Clear();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank starts (%s, +%.1f s)%s", me->GetName(), end.c_str(),
+            WorldTimer::getMSTimeDiffToNow(m_otDelayStart) / 1000.0f, m_otWalked ? "" : ", walks to its spot once the boss is pulled");
+        m_otAttackFree = true;
+        if (m_otWalked)
+            m_otDelayBossGuid.Clear();
         return false;
     }
     if (me->GetVictim())

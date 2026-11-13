@@ -310,6 +310,7 @@ public:
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
     void StartOffTankDelay(Unit* pBoss);
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
+    void ReleaseOffTankHold(char const* why);
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -457,6 +458,8 @@ public:
     ObjectGuid m_otDelayBossGuid;                // 20b: off-tank waits for the main tank's threat (empty = no)
     uint32 m_otDelayStart = 0;                   // 20b: wait start (ms)
     uint32 m_otDelayOnTankSince = 0;             // 20b: boss in melee of another tank since (ms), 0 = not
+    bool m_otWalked = false;                     // 20b: off-tank left for its spot (after the boss was pulled)
+    bool m_otAttackFree = false;                 // 20b: off-tank's attack wait is over
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;

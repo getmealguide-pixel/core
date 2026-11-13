@@ -1672,9 +1672,10 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
             continue;
         if (toRoleSpots && pAI->m_role == ROLE_TANK)
         {
-            pAI->GoToRoleSpot();
             if (pBoss)
-                pAI->StartOffTankDelay(pBoss);
+                pAI->StartOffTankDelay(pBoss); // holds, walks to its spot once the boss is pulled
+            else
+                pAI->GoToRoleSpot();
             continue;
         }
         if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
