@@ -28,6 +28,7 @@ enum PartyBotLayer : uint8
 {
     PB_LAYER_NONE,
     PB_LAYER_SURVIVAL,  // potions, mana gem, bandages (task 16c)
+    PB_LAYER_ENCOUNTER, // encounter jobs (20a: disarm devices); beats orders and stay
     PB_LAYER_COMMAND,   // player orders (stay)
     PB_LAYER_ROLE_DUTY, // class/role logic: tank, heal, dps
     PB_LAYER_FOLLOW,    // follow the leader
@@ -79,6 +80,29 @@ enum PartyBotKitePhase : uint8
     PB_KITE_FEIGN,
     PB_KITE_BACK,
     PB_KITE_RETURN,          // back at the path start: walk to the spot the kiter stood on at the pull
+};
+
+// 20a saved spots: named positions per map (spots_map<id>.txt in the server folder). "staging" is
+// where the raid waits; every other spot is a place the raid walks to from staging.
+#define PB_SPELL_DISARM_TRAP 1842
+#define PB_STAGING_SPOT "staging"
+
+struct PartyBotSpot
+{
+    std::string name;
+    float x, y, z;
+};
+
+// 20a devices: disarmable traps (Disarm Trap lock, a trap spell) that reach a saved spot or the
+// straight walk from staging to a spot.
+struct PartyBotDevice
+{
+    ObjectGuid guid;
+    uint32 dbGuid;
+    float x, y, z, radius;
+    bool up;                  // spawned and armed
+    std::vector<std::string> reaches; // spot names and "staging>spot" walks it reaches
+    float stagingDistance;    // sweep order: farthest from staging first
 };
 
 struct PlayerPremadeSpecTemplate;
@@ -246,6 +270,25 @@ public:
     bool IsKiteCandidate(Unit const* pBoss) const;
     char const* StartKitePull(Unit* pBoss);         // nullptr = started, else why not
     void SayInParty(std::string const& text) const;
+
+    // 20a saved spots (.partybot spot save|clear|info) and devices (.partybot devices, .partybot sweep).
+    static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z); // false = file error
+    static bool ClearSpot(uint32 mapId, std::string const& name);       // "all" clears every spot of the map
+    static std::vector<PartyBotSpot> GetSpots(uint32 mapId);
+    static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: farthest from staging first
+    static bool IsDisarmableDevice(GameObject const* pGo);
+    static bool IsDeviceUp(GameObject const* pGo);
+    static float GetDeviceRadius(GameObject const* pGo);
+    // Hands the armed devices to the group's rogue bots that know Disarm Trap; returns the
+    // assignment text for the leader, or an error text starting with '!'.
+    static std::string StartSweep(Player* pLeader);
+    static void StopSweep(Player* pLeader);
+    bool HasDeviceJob() const { return !m_deviceQueue.empty() || m_deviceReturning; }
+    void AddDeviceToSweep(ObjectGuid guid, uint32 dbGuid);
+    void ClearDeviceJob(char const* why);
+    bool UpdateDeviceJob();                       // true while the bot works on its devices
+    void UpdateDeviceMonitor();                   // re-arm log for devices this bot disarmed
+    void LogDeviceAura();                         // every tick: hit by a device's trap spell
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
     enum LooseBossFilter { PB_LOOSE_ANY, PB_LOOSE_BOSSES_ONLY, PB_LOOSE_NO_BOSSES };
     Unit* SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFilter filter = PB_LOOSE_ANY) const;
@@ -433,6 +476,18 @@ public:
     void SetKitePhase(PartyBotKitePhase phase);
     void StartKiteRunOut(Unit* pBoss, char const* why);
     void EndKite(char const* why);
+    // 20a device job (rogues): disarm the queue front first; then walk back to staging.
+    struct DeviceJobEntry { ObjectGuid guid; uint32 dbGuid; };
+    std::vector<DeviceJobEntry> m_deviceQueue;
+    bool m_deviceReturning = false;              // queue done: walking back to the staging spot
+    uint32 m_deviceJobStart = 0;                 // when the sweep part began (ms)
+    uint32 m_deviceDisarmed = 0;                 // devices disarmed in this sweep part
+    ObjectGuid m_deviceCastGuid;                 // device of the Disarm Trap cast to judge (empty = none)
+    uint8 m_deviceTries = 0;                     // failed tries on the queue front
+    bool m_deviceStealthLostLogged = false;      // "lost stealth" logged this job
+    struct DeviceWatch { uint32 dbGuid; uint32 disarmTime; float radius; };
+    std::map<ObjectGuid, DeviceWatch> m_deviceWatch; // disarmed devices waiting for their re-arm (log)
+    ObjectGuid m_deviceAuraLoggedGuid;           // aura holder caster (device) logged while the aura lasts
     ObjectGuid m_stepBackFailGuid;               // B7: "no safe spot" logged once for this target
     ObjectGuid m_ccIdleLoggedGuid;               // CC mark not fighting yet, no pull order (logged once)
     ObjectGuid m_ccFailGuid;                     // last failed CC cast: target and result (logged once)

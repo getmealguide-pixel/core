@@ -1494,6 +1494,147 @@ bool ChatHandler::HandlePartyBotKitePathCommand(char* args)
     return false;
 }
 
+// 20a: "234875 up" list of the devices that reach one spot or walk name.
+static std::string DescribeDevicesReaching(std::vector<PartyBotDevice> const& devices, std::string const& name)
+{
+    std::string text;
+    for (auto const& device : devices)
+        if (std::find(device.reaches.begin(), device.reaches.end(), name) != device.reaches.end())
+            text += (text.empty() ? "" : ", ") + std::to_string(device.dbGuid) + (device.up ? " up" : " down");
+    return text.empty() ? "no device" : text;
+}
+
+// .partybot spot save <name> [x y] | clear <name|all> | info (20a): named spots of the current map
+// in spots_map<id>.txt, at the leader's position or at x y (ground found under x y, searched down
+// from just above the leader's height, so a spot near a boss needs no walk there). "staging" is
+// where the raid waits; info shows the devices that reach each spot and each walk from staging.
+bool ChatHandler::HandlePartyBotSpotCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::istringstream in(args ? args : "");
+    std::string action, name;
+    in >> action >> name;
+    std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+
+    if (action == "save" && !name.empty() && name != "all")
+    {
+        float x = pPlayer->GetPositionX(), y = pPlayer->GetPositionY(), z = pPlayer->GetPositionZ();
+        bool const atCoords = bool(in >> x >> y);
+        if (atCoords)
+        {
+            z = pPlayer->GetMap()->GetHeight(x, y, pPlayer->GetPositionZ() + 5.0f);
+            if (z <= INVALID_HEIGHT)
+            {
+                PSendSysMessage("No ground under %.1f %.1f near your height: spot not saved.", x, y);
+                SetSentErrorMessage(true);
+                return false;
+            }
+        }
+        if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z))
+        {
+            SendSysMessage("Could not write the spots file.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
+        PSendSysMessage("Spot %s saved at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
+            x, y, z, pPlayer->GetPositionZ(), DescribeDevicesReaching(devices, name).c_str());
+        return true;
+    }
+    if (action == "clear" && !name.empty())
+    {
+        PSendSysMessage(PartyBotAI::ClearSpot(pPlayer->GetMapId(), name) ? "Spot(s) %s deleted." : "No spot %s on this map.", name.c_str());
+        return true;
+    }
+    if (action.empty() || action == "info")
+    {
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetMapId());
+        if (spots.empty())
+        {
+            SendSysMessage("No spots on this map. Stand on one and type .partybot spot save <name> (first: staging).");
+            return true;
+        }
+        std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
+        bool const hasStaging = std::any_of(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
+        for (auto const& spot : spots)
+        {
+            // Also logged, so the list can be read from PlayerBots.log.
+            char line[512];
+            snprintf(line, sizeof(line), "Spot %s (%.1f %.1f %.1f, %.0f yd from you): %s.", spot.name.c_str(), spot.x, spot.y,
+                spot.z, pPlayer->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), DescribeDevicesReaching(devices, spot.name).c_str());
+            SendSysMessage(line);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info: %s", line);
+            if (hasStaging && spot.name != PB_STAGING_SPOT)
+            {
+                snprintf(line, sizeof(line), "  walk staging>%s: %s.", spot.name.c_str(),
+                    DescribeDevicesReaching(devices, std::string(PB_STAGING_SPOT) + ">" + spot.name).c_str());
+                SendSysMessage(line);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info: %s", line);
+            }
+        }
+        if (!hasStaging)
+            SendSysMessage("No staging spot yet: walks are not checked.");
+        return true;
+    }
+    return false;
+}
+
+// .partybot devices (20a): every device that reaches a saved spot or a walk from staging, farthest
+// from staging first (the sweep order), and the group's rogue bots that can disarm them.
+bool ChatHandler::HandlePartyBotDevicesCommand(char* /*args*/)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
+    uint32 armed = 0;
+    for (auto const& device : devices)
+    {
+        std::string reaches;
+        for (auto const& name : device.reaches)
+            reaches += (reaches.empty() ? "" : ", ") + name;
+        char line[512];
+        snprintf(line, sizeof(line), "%u %s, %.0f yd range, %.0f yd from staging: %s", device.dbGuid, device.up ? "up" : "down",
+            device.radius, device.stagingDistance, reaches.c_str());
+        SendSysMessage(line);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] list: %s", line);
+        armed += device.up ? 1 : 0;
+    }
+
+    std::string rogues;
+    if (Group* pGroup = pPlayer->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (dynamic_cast<PartyBotAI*>(pMember->AI()) && pMember->GetClass() == CLASS_ROGUE &&
+                    pMember->HasSpell(PB_SPELL_DISARM_TRAP))
+                    rogues += (rogues.empty() ? "" : ", ") + std::string(pMember->GetName());
+    PSendSysMessage("%u device(s), %u armed. Rogue bots with Disarm Trap: %s.", uint32(devices.size()), armed,
+        rogues.empty() ? "none" : rogues.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] list: %u device(s), %u armed, rogue bots with Disarm Trap: %s",
+        uint32(devices.size()), armed, rogues.empty() ? "none" : rogues.c_str());
+    return true;
+}
+
+// .partybot sweep [stop] (20a): the group's rogue bots disarm every armed device of the list,
+// farthest from staging first, then walk back to staging. Logs "[Device] sweep done in N s".
+bool ChatHandler::HandlePartyBotSweepCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    if (args && std::string(args) == "stop")
+    {
+        PartyBotAI::StopSweep(pPlayer);
+        SendSysMessage("Sweep stopped.");
+        return true;
+    }
+    std::string const text = PartyBotAI::StartSweep(pPlayer);
+    if (!text.empty() && text[0] == '!')
+    {
+        SendSysMessage(text.c_str() + 1);
+        SetSentErrorMessage(true);
+        return false;
+    }
+    PSendSysMessage("Sweep starts: %s", text.c_str());
+    return true;
+}
+
 // .partybot kiter pull (F3), boss selected: the group's kiter opens on the boss (Aimed Shot, then
 // Distracting Shot); damage dealers wait like on a pull, healers CC their marks; tanks get no order
 // (they take the adds that come to the group and never touch the kited boss).

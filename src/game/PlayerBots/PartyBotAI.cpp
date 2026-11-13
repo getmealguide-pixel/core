@@ -33,6 +33,10 @@
 #include "CellImpl.h"
 #include "GridNotifiersImpl.h"
 
+#include "GameObject.h"
+
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <mutex>
@@ -1168,6 +1172,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         LogGroundFireAura();
 
+        LogDeviceAura();
+
         UpdateKiteMovement();
 
         // Entering combat (attacked, or the group pulled): think on the next tick, not after
@@ -1297,6 +1303,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (!pLeader->IsInWorld())
         return;
 
+    UpdateDeviceMonitor();
+
     if (IsLevelSynced() && pLeader->GetLevel() > me->GetLevel())
         SyncLevelWithLeader(pLeader);
 
@@ -1414,6 +1422,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     }
 
     if (me->IsNonMeleeSpellCasted(false, false, true))
+        return;
+
+    // 20a encounter layer: a rogue with devices to disarm (beats ranged pull, pull wait, stay, role duty).
+    if (UpdateDeviceJob())
         return;
 
     if (!m_rangedPullGuid.IsEmpty() && UpdateRangedPull())
@@ -1668,6 +1680,8 @@ char const* PartyBotAI::GetLayerName(PartyBotLayer layer) const
     {
         case PB_LAYER_SURVIVAL:
             return "Survival";
+        case PB_LAYER_ENCOUNTER:
+            return "Encounter(devices)";
         case PB_LAYER_COMMAND:
             return m_holdPosition ? "Command(stay)" : "Command(toggle)";
         case PB_LAYER_ROLE_DUTY:
@@ -2620,8 +2634,9 @@ void PartyBotAI::ReactToLeaderMovement()
 
     // Not while paused (an active pause keeps the update timer longer than one interval) or
     // waiting for a pull timer.
+    // Not while disarming devices either (the leader moving must not cancel a Disarm Trap cast).
     if (!startedMoving || !me->IsAlive() || m_updateTimer.GetExpiry() > GetUpdateInterval() || IsPullWaiting() ||
-        !m_rangedPullGuid.IsEmpty())
+        !m_rangedPullGuid.IsEmpty() || HasDeviceJob())
         return;
 
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
@@ -4904,6 +4919,531 @@ bool PartyBotAI::IsSafeStepBackSpot(Unit const* pVictim, float x, float y, float
 }
 
 // ---------------------------------------------------------------------------------------------
+// 20a saved spots and devices. Spots: .partybot spot save <name> stores the leader's position per
+// map in spots_map<id>.txt. Devices: disarmable traps (lock needs Disarm Trap, trap spell) whose
+// spell radius reaches a saved spot or the straight walk from "staging" to a spot. A sweep hands
+// the armed ones to the group's rogue bots: each walks (stealthed) to its devices, farthest from
+// staging first, casts Disarm Trap only on an armed device, then walks back to staging. Every
+// disarm, failure, re-arm (with the group members in range) and device aura on a bot is logged.
+// ---------------------------------------------------------------------------------------------
+#define PB_DEVICE_CAST_RANGE 4.0f            // Disarm Trap range is 5 yd
+#define PB_DEVICE_STAND_DIST 2.5f             // walk to this far from the device
+#define PB_DEVICE_MAX_TRIES 3                 // failed casts on one device before it is skipped
+#define PB_DEVICE_WATCH_TIME (180 * IN_MILLISECONDS) // re-arm log: give up after this
+#define PB_DEVICE_SEARCH_MARGIN 30.0f         // device search radius beyond the farthest spot
+#define PB_DEVICE_RUN_SPEED 7.0f              // yd/s, sweep split estimate only
+#define PB_DEVICE_CAST_SECONDS 2.5f           // Disarm Trap cast + reaction, sweep split estimate only
+#define PB_STAGING_REACHED 3.0f
+
+static std::mutex s_spotMutex;
+static std::map<uint32, std::vector<PartyBotSpot>> s_spots;            // map id -> spots
+static std::set<uint32> s_spotsLoaded;
+
+static std::string GetSpotFile(uint32 mapId)
+{
+    return "spots_map" + std::to_string(mapId) + ".txt";
+}
+
+// Caller holds s_spotMutex.
+static std::vector<PartyBotSpot>& LoadSpotsLocked(uint32 mapId)
+{
+    if (s_spotsLoaded.insert(mapId).second)
+    {
+        std::ifstream file(GetSpotFile(mapId));
+        PartyBotSpot spot;
+        while (file >> spot.name >> spot.x >> spot.y >> spot.z)
+            s_spots[mapId].push_back(spot);
+    }
+    return s_spots[mapId];
+}
+
+// Caller holds s_spotMutex.
+static bool WriteSpotsLocked(uint32 mapId)
+{
+    std::vector<PartyBotSpot> const& spots = s_spots[mapId];
+    if (spots.empty())
+    {
+        std::remove(GetSpotFile(mapId).c_str());
+        return true;
+    }
+    std::ofstream file(GetSpotFile(mapId), std::ios::trunc);
+    if (!file)
+        return false;
+    file.setf(std::ios::fixed);
+    file.precision(2);
+    for (auto const& spot : spots)
+        file << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z << '\n';
+    return true;
+}
+
+bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z)
+{
+    std::lock_guard<std::mutex> lock(s_spotMutex);
+    uint32 const mapId = pLeader->GetMapId();
+    std::vector<PartyBotSpot>& spots = LoadSpotsLocked(mapId);
+    PartyBotSpot const spot = { name, x, y, z };
+    auto const itr = std::find_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; });
+    if (itr != spots.end())
+        *itr = spot;
+    else
+        spots.push_back(spot);
+    if (!WriteSpotsLocked(mapId))
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s saved on map %u (%.1f, %.1f, %.1f)", pLeader->GetName(),
+        name.c_str(), mapId, spot.x, spot.y, spot.z);
+    return true;
+}
+
+bool PartyBotAI::ClearSpot(uint32 mapId, std::string const& name)
+{
+    std::lock_guard<std::mutex> lock(s_spotMutex);
+    std::vector<PartyBotSpot>& spots = LoadSpotsLocked(mapId);
+    size_t const before = spots.size();
+    if (name == "all")
+        spots.clear();
+    else
+        spots.erase(std::remove_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; }), spots.end());
+    if (spots.size() == before)
+        return false;
+    WriteSpotsLocked(mapId);
+    return true;
+}
+
+std::vector<PartyBotSpot> PartyBotAI::GetSpots(uint32 mapId)
+{
+    std::lock_guard<std::mutex> lock(s_spotMutex);
+    return LoadSpotsLocked(mapId);
+}
+
+static PartyBotSpot const* FindSpot(std::vector<PartyBotSpot> const& spots, char const* name)
+{
+    for (auto const& spot : spots)
+        if (spot.name == name)
+            return &spot;
+    return nullptr;
+}
+
+static float GetPointDistance(float x1, float y1, float z1, float x2, float y2, float z2)
+{
+    return std::sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2) + (z1 - z2) * (z1 - z2));
+}
+
+// Distance from a point to the straight line a -> b (3D).
+static float GetSegmentDistance(float px, float py, float pz, PartyBotSpot const& a, PartyBotSpot const& b)
+{
+    float const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    float const lengthSq = dx * dx + dy * dy + dz * dz;
+    float t = lengthSq > 0.0f ? ((px - a.x) * dx + (py - a.y) * dy + (pz - a.z) * dz) / lengthSq : 0.0f;
+    t = std::max(0.0f, std::min(1.0f, t));
+    return GetPointDistance(px, py, pz, a.x + t * dx, a.y + t * dy, a.z + t * dz);
+}
+
+bool PartyBotAI::IsDisarmableDevice(GameObject const* pGo)
+{
+    GameObjectInfo const* pInfo = pGo->GetGOInfo();
+    if (!pInfo || pInfo->type != GAMEOBJECT_TYPE_TRAP || !pInfo->trap.spellId || !pGo->GetOwnerGuid().IsEmpty())
+        return false;
+    LockEntry const* pLock = sLockStore.LookupEntry(pInfo->GetLockId());
+    if (!pLock)
+        return false;
+    for (uint32 i = 0; i < MAX_LOCK_CASE; ++i)
+        if (pLock->Type[i] == LOCK_KEY_SKILL && pLock->Index[i] == LOCKTYPE_DISARM_TRAP)
+            return true;
+    return false;
+}
+
+bool PartyBotAI::IsDeviceUp(GameObject const* pGo)
+{
+    return pGo->IsInWorld() && pGo->isSpawned() && pGo->GetGoState() == GO_STATE_READY;
+}
+
+float PartyBotAI::GetDeviceRadius(GameObject const* pGo)
+{
+    SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(pGo->GetGOInfo()->trap.spellId);
+    return pSpell ? GetAreaRadius(pSpell) : 0.0f;
+}
+
+struct PartyBotDeviceCheck
+{
+    bool operator()(GameObject* pGo) const { return PartyBotAI::IsDisarmableDevice(pGo); }
+};
+
+std::vector<PartyBotDevice> PartyBotAI::CollectDevices(Player* pLeader)
+{
+    std::vector<PartyBotDevice> devices;
+    std::vector<PartyBotSpot> const spots = GetSpots(pLeader->GetMapId());
+    if (spots.empty())
+        return devices;
+
+    PartyBotSpot const* pStaging = FindSpot(spots, PB_STAGING_SPOT);
+    PartyBotSpot const center = pStaging ? *pStaging :
+        PartyBotSpot{ "", pLeader->GetPositionX(), pLeader->GetPositionY(), pLeader->GetPositionZ() };
+    float searchRadius = 0.0f;
+    for (auto const& spot : spots)
+        searchRadius = std::max(searchRadius, GetPointDistance(center.x, center.y, center.z, spot.x, spot.y, spot.z));
+    searchRadius += PB_DEVICE_SEARCH_MARGIN;
+
+    std::list<GameObject*> objects;
+    PartyBotDeviceCheck check;
+    MaNGOS::GameObjectListSearcher<PartyBotDeviceCheck> searcher(objects, check);
+    Cell::VisitGridObjects(center.x, center.y, pLeader->GetMap(), searcher, searchRadius, false);
+
+    for (GameObject* pGo : objects)
+    {
+        float const x = pGo->GetPositionX(), y = pGo->GetPositionY(), z = pGo->GetPositionZ();
+        float const radius = GetDeviceRadius(pGo);
+        PartyBotDevice device = { pGo->GetObjectGuid(), pGo->GetGUIDLow(), x, y, z, radius, IsDeviceUp(pGo), {},
+            GetPointDistance(x, y, z, center.x, center.y, center.z) };
+        for (auto const& spot : spots)
+            if (GetPointDistance(x, y, z, spot.x, spot.y, spot.z) <= radius)
+                device.reaches.push_back(spot.name);
+        if (pStaging)
+            for (auto const& spot : spots)
+                if (&spot != pStaging && GetSegmentDistance(x, y, z, *pStaging, spot) <= radius)
+                    device.reaches.push_back(std::string(PB_STAGING_SPOT) + ">" + spot.name);
+        if (!device.reaches.empty())
+            devices.push_back(device);
+    }
+
+    std::sort(devices.begin(), devices.end(), [](PartyBotDevice const& a, PartyBotDevice const& b)
+    {
+        return a.stagingDistance > b.stagingDistance;
+    });
+    return devices;
+}
+
+// One sweep per leader: which rogues still work, for the "sweep done" line.
+struct PartyBotSweep
+{
+    uint32 start = 0;
+    uint32 devices = 0;
+    std::set<ObjectGuid> pending;
+};
+static std::mutex s_sweepMutex;
+static std::map<ObjectGuid, PartyBotSweep> s_sweeps;                   // leader -> sweep
+
+static void FinishSweepPart(ObjectGuid leaderGuid, Player const* pRogue, char const* how)
+{
+    std::lock_guard<std::mutex> lock(s_sweepMutex);
+    auto const itr = s_sweeps.find(leaderGuid);
+    if (itr == s_sweeps.end() || !itr->second.pending.erase(pRogue->GetObjectGuid()))
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: sweep part %s (+%.1f s)", pRogue->GetName(), how,
+        WorldTimer::getMSTimeDiffToNow(itr->second.start) / 1000.0f);
+    if (itr->second.pending.empty())
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] sweep done in %.1f s (%u devices)",
+            WorldTimer::getMSTimeDiffToNow(itr->second.start) / 1000.0f, itr->second.devices);
+        s_sweeps.erase(itr);
+    }
+}
+
+static std::vector<std::pair<Player*, PartyBotAI*>> GetSweepRogues(Player* pLeader)
+{
+    std::vector<std::pair<Player*, PartyBotAI*>> rogues;
+    if (Group* pGroup = pLeader->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    if (pMember->GetClass() == CLASS_ROGUE && pMember->IsAlive() && pMember->IsInWorld() &&
+                        pMember->GetMap() == pLeader->GetMap() && pMember->HasSpell(PB_SPELL_DISARM_TRAP))
+                        rogues.push_back({ pMember, pAI });
+    return rogues;
+}
+
+std::string PartyBotAI::StartSweep(Player* pLeader)
+{
+    if (pLeader->IsGameMaster())
+        return "!Turn GM mode off first (.gm off): enemies ignore a GM, so the prep would not match a real run.";
+    if (GetSpots(pLeader->GetMapId()).empty())
+        return "!No saved spots on this map. Save them with .partybot spot save <name>";
+
+    std::vector<std::pair<Player*, PartyBotAI*>> const rogues = GetSweepRogues(pLeader);
+    if (rogues.empty())
+        return "!No rogue bot that knows Disarm Trap in your group.";
+
+    std::vector<PartyBotDevice> armed;
+    for (auto const& device : CollectDevices(pLeader))
+        if (device.up)
+            armed.push_back(device);
+    if (armed.empty())
+        return "!No armed device reaches a saved spot or a walk from staging.";
+
+    StopSweep(pLeader);
+
+    // Farthest from staging first; each device goes to the rogue that would finish it first
+    // (walk from its last device + cast), so the parts end about together.
+    std::vector<float> finish(rogues.size(), 0.0f);
+    std::vector<std::array<float, 3>> ends;
+    std::vector<std::string> parts(rogues.size());
+    for (auto const& rogue : rogues)
+        ends.push_back({ rogue.first->GetPositionX(), rogue.first->GetPositionY(), rogue.first->GetPositionZ() });
+    for (auto const& device : armed)
+    {
+        size_t best = 0;
+        float bestFinish = 0.0f;
+        for (size_t i = 0; i < rogues.size(); ++i)
+        {
+            float const walk = GetPointDistance(ends[i][0], ends[i][1], ends[i][2], device.x, device.y, device.z);
+            float const done = finish[i] + walk / PB_DEVICE_RUN_SPEED + PB_DEVICE_CAST_SECONDS;
+            if (i == 0 || done < bestFinish)
+            {
+                best = i;
+                bestFinish = done;
+            }
+        }
+        finish[best] = bestFinish;
+        ends[best] = { device.x, device.y, device.z };
+        rogues[best].second->AddDeviceToSweep(device.guid, device.dbGuid);
+        parts[best] += (parts[best].empty() ? "" : " ") + std::to_string(device.dbGuid);
+    }
+
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(s_sweepMutex);
+        PartyBotSweep& sweep = s_sweeps[pLeader->GetObjectGuid()];
+        sweep.start = WorldTimer::getMSTime();
+        sweep.devices = uint32(armed.size());
+        sweep.pending.clear();
+        for (size_t i = 0; i < rogues.size(); ++i)
+        {
+            if (parts[i].empty())
+                continue;
+            sweep.pending.insert(rogues[i].first->GetObjectGuid());
+            char line[256];
+            snprintf(line, sizeof(line), "%s%s: %s (est. %.0f s)", text.empty() ? "" : "; ", rogues[i].first->GetName(),
+                parts[i].c_str(), finish[i]);
+            text += line;
+        }
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: sweep starts, %u armed devices: %s", pLeader->GetName(),
+        uint32(armed.size()), text.c_str());
+    return text;
+}
+
+void PartyBotAI::StopSweep(Player* pLeader)
+{
+    for (auto const& rogue : GetSweepRogues(pLeader))
+        rogue.second->ClearDeviceJob("sweep stopped");
+    std::lock_guard<std::mutex> lock(s_sweepMutex);
+    s_sweeps.erase(pLeader->GetObjectGuid());
+}
+
+void PartyBotAI::AddDeviceToSweep(ObjectGuid guid, uint32 dbGuid)
+{
+    if (!HasDeviceJob())
+    {
+        m_deviceJobStart = WorldTimer::getMSTime();
+        m_deviceDisarmed = 0;
+        m_deviceStealthLostLogged = false;
+    }
+    m_deviceQueue.push_back({ guid, dbGuid });
+    m_deviceReturning = false;
+    m_deviceTries = 0;
+    WakeUp();
+}
+
+void PartyBotAI::ClearDeviceJob(char const* why)
+{
+    if (!HasDeviceJob())
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: device job ends (%s), %u device(s) left", me->GetName(), why,
+        uint32(m_deviceQueue.size()));
+    m_deviceQueue.clear();
+    m_deviceReturning = false;
+    m_deviceCastGuid.Clear();
+    m_deviceTries = 0;
+}
+
+// Encounter layer: true while the rogue works on its devices (beats orders, stay and role duty).
+bool PartyBotAI::UpdateDeviceJob()
+{
+    if (!HasDeviceJob())
+        return false;
+    SetActiveLayer(PB_LAYER_ENCOUNTER);
+    SpellEntry const* pStealth = m_spells.rogue.pStealth;
+    bool const stealthed = pStealth && me->HasAura(pStealth->Id);
+    float const elapsed = WorldTimer::getMSTimeDiffToNow(m_deviceJobStart) / 1000.0f;
+
+    // The last Disarm Trap cast is over (UpdateAI returns while casting): did the device go down?
+    if (!m_deviceCastGuid.IsEmpty())
+    {
+        ObjectGuid const castGuid = m_deviceCastGuid;
+        m_deviceCastGuid.Clear();
+        GameObject* pGo = me->GetMap()->GetGameObject(castGuid);
+        if (!m_deviceQueue.empty() && m_deviceQueue.front().guid == castGuid)
+        {
+            uint32 const dbGuid = m_deviceQueue.front().dbGuid;
+            if (pGo && !IsDeviceUp(pGo))
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: disarmed %u (+%.1f s, stealth %s)", me->GetName(),
+                    dbGuid, elapsed, stealthed ? "yes" : "no");
+                m_deviceWatch[castGuid] = { dbGuid, WorldTimer::getMSTime(), GetDeviceRadius(pGo) };
+                ++m_deviceDisarmed;
+                m_deviceQueue.erase(m_deviceQueue.begin());
+                m_deviceTries = 0;
+            }
+            else
+            {
+                ++m_deviceTries;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: Disarm Trap on %u did not disarm it (try %u, cast interrupted?)",
+                    me->GetName(), dbGuid, uint32(m_deviceTries));
+            }
+        }
+    }
+
+    if (!m_deviceQueue.empty())
+    {
+        if (pStealth && !stealthed && me->IsInCombat() && !m_deviceStealthLostLogged)
+        {
+            m_deviceStealthLostLogged = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: in combat without stealth (+%.1f s), keeps disarming",
+                me->GetName(), elapsed);
+        }
+        // Stealth hold: stealthed before walking among the devices (out of combat only).
+        if (pStealth && !stealthed && !me->IsInCombat() && CanTryToCastSpell(me, pStealth) &&
+            DoCastSpell(me, pStealth) == SPELL_CAST_OK)
+            return true;
+
+        DeviceJobEntry const entry = m_deviceQueue.front();
+        if (m_deviceTries >= PB_DEVICE_MAX_TRIES)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: gives up on %u after %u tries", me->GetName(), entry.dbGuid,
+                uint32(m_deviceTries));
+            m_deviceQueue.erase(m_deviceQueue.begin());
+            m_deviceTries = 0;
+            return true;
+        }
+
+        GameObject* pGo = me->GetMap()->GetGameObject(entry.guid);
+        if (!pGo || !IsDeviceUp(pGo))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: skips %u (%s)", me->GetName(), entry.dbGuid,
+                pGo ? "already disarmed" : "gone");
+            m_deviceQueue.erase(m_deviceQueue.begin());
+            m_deviceTries = 0;
+            return true;
+        }
+
+        if (me->GetDistance(pGo->GetPositionX(), pGo->GetPositionY(), pGo->GetPositionZ(), SizeFactor::None) > PB_DEVICE_CAST_RANGE)
+        {
+            if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+            {
+                float const angle = pGo->GetAngle(me);
+                me->GetMotionMaster()->MovePoint(0, pGo->GetPositionX() + PB_DEVICE_STAND_DIST * std::cos(angle),
+                    pGo->GetPositionY() + PB_DEVICE_STAND_DIST * std::sin(angle), pGo->GetPositionZ(),
+                    MOVE_PATHFINDING | MOVE_RUN_MODE);
+            }
+            return true;
+        }
+
+        if (me->IsMoving())
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle();
+        }
+        SpellEntry const* pDisarm = sSpellMgr.GetSpellEntry(PB_SPELL_DISARM_TRAP);
+        if (!pDisarm)
+        {
+            ClearDeviceJob("no Disarm Trap spell data");
+            return false;
+        }
+        EnsureSpellReagents(pDisarm); // Thieves' Tools
+        SpellCastResult const result = me->CastSpell(pGo, pDisarm, false);
+        if (result == SPELL_CAST_OK)
+            m_deviceCastGuid = entry.guid;
+        else
+        {
+            ++m_deviceTries;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: cannot cast Disarm Trap on %u (result %u, try %u)",
+                me->GetName(), entry.dbGuid, uint32(result), uint32(m_deviceTries));
+        }
+        return true;
+    }
+
+    // Own devices done: back to the staging spot, then the sweep part is over.
+    if (!m_deviceReturning)
+    {
+        m_deviceReturning = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: own devices done (%u disarmed, +%.1f s), back to staging",
+            me->GetName(), m_deviceDisarmed, elapsed);
+    }
+    std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+    PartyBotSpot const* pStaging = FindSpot(spots, PB_STAGING_SPOT);
+    if (!pStaging || me->GetDistance(pStaging->x, pStaging->y, pStaging->z, SizeFactor::None) <= PB_STAGING_REACHED)
+    {
+        m_deviceReturning = false;
+        FinishSweepPart(m_leaderGuid, me, pStaging ? "back at staging" : "done (no staging spot)");
+        return false;
+    }
+    if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+        me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    return true;
+}
+
+// Every update: a dead rogue leaves its sweep; devices this bot disarmed are watched until they
+// re-arm (logged with the group members then in range).
+void PartyBotAI::UpdateDeviceMonitor()
+{
+    if (HasDeviceJob() && me->IsDead())
+    {
+        FinishSweepPart(m_leaderGuid, me, "ended: died");
+        ClearDeviceJob("died");
+    }
+
+    for (auto itr = m_deviceWatch.begin(); itr != m_deviceWatch.end();)
+    {
+        GameObject* pGo = me->GetMap()->GetGameObject(itr->first);
+        uint32 const age = WorldTimer::getMSTimeDiffToNow(itr->second.disarmTime);
+        if (pGo && IsDeviceUp(pGo))
+        {
+            std::string inRange;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+                    if (Player* pMember = ref->getSource())
+                        if (pMember->IsAlive() && pMember->IsInWorld() && pMember->GetMap() == me->GetMap() &&
+                            pMember->GetDistance(pGo->GetPositionX(), pGo->GetPositionY(), pGo->GetPositionZ(), SizeFactor::None) <= itr->second.radius)
+                            inRange += (inRange.empty() ? "" : ", ") + std::string(pMember->GetName());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %u re-armed %.1f s after %s disarmed it; in range: %s",
+                itr->second.dbGuid, age / 1000.0f, me->GetName(), inRange.empty() ? "nobody" : inRange.c_str());
+            itr = m_deviceWatch.erase(itr);
+        }
+        else if (!pGo || age > PB_DEVICE_WATCH_TIME)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %u: no re-arm seen (%s, %.0f s)", itr->second.dbGuid,
+                pGo ? "watch time over" : "gone", age / 1000.0f);
+            itr = m_deviceWatch.erase(itr);
+        }
+        else
+            ++itr;
+    }
+}
+
+// Every tick: an aura from a device's trap spell (caster = game object) on this bot, once per exposure.
+void PartyBotAI::LogDeviceAura()
+{
+    for (auto const& itr : me->GetSpellAuraHolderMap())
+    {
+        ObjectGuid const casterGuid = itr.second->GetCasterGuid();
+        if (!casterGuid.IsGameObject())
+            continue;
+        GameObject* pGo = me->GetMap()->GetGameObject(casterGuid);
+        if (!pGo || !IsDisarmableDevice(pGo))
+            continue;
+        if (casterGuid != m_deviceAuraLoggedGuid)
+        {
+            m_deviceAuraLoggedGuid = casterGuid;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: hit by %s from device %u (%.1f yd)", me->GetName(),
+                itr.second->GetSpellProto()->SpellName[0].c_str(), pGo->GetGUIDLow(),
+                me->GetDistance(pGo->GetPositionX(), pGo->GetPositionY(), pGo->GetPositionZ(), SizeFactor::None));
+        }
+        return;
+    }
+    m_deviceAuraLoggedGuid.Clear();
+}
+
+// ---------------------------------------------------------------------------------------------
 // F3 kiting (19g). The leader records a one-way path (.partybot kitepath record / save), stored per
 // map in kitepath_map<id>.txt in the server folder. A hunter set as kiter (.partybot kiter on):
 // TAKE  a boss attacking the group: Distracting Shot and shots until the boss attacks the hunter;
@@ -6787,6 +7327,10 @@ bool PartyBotAI::ShouldEnterStealth() const
 {
     if (me->IsMounted())
         return false;
+
+    // 20a stealth hold: a rogue with devices to disarm stays stealthed.
+    if (HasDeviceJob())
+        return true;
 
     if (me->GetVictim() || me->InBattleGround() || me->IsFFAPvP())
         return true;
