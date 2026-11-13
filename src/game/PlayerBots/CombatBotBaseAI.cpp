@@ -3001,26 +3001,70 @@ float CombatBotBaseAI::GetRoleGearScore(ItemPrototype const* pProto) const
 
 // Picks scored gear for every slot and replaces what the bot wears. Level 60 and up: the
 // class/role pre-raid BiS template when one exists (never the raid BiS one).
-void CombatBotBaseAI::EquipRoleGear()
+// Gear level for new bots (user term: 1 = pre-raid, 2 = pre-BWL outfits). Saved in gearlevel.txt in
+// the server folder so it survives restarts.
+static uint8 s_defaultGearLevel = 0; // 0 = not loaded yet
+
+uint8 CombatBotBaseAI::GetDefaultGearLevel()
+{
+    if (!s_defaultGearLevel)
+    {
+        s_defaultGearLevel = 1;
+        if (FILE* pFile = fopen("gearlevel.txt", "r"))
+        {
+            int level = 0;
+            if (fscanf(pFile, "%d", &level) == 1 && level >= 1 && level <= 2)
+                s_defaultGearLevel = uint8(level);
+            fclose(pFile);
+        }
+    }
+    return s_defaultGearLevel;
+}
+
+void CombatBotBaseAI::SetDefaultGearLevel(uint8 level)
+{
+    s_defaultGearLevel = level;
+    if (FILE* pFile = fopen("gearlevel.txt", "w"))
+    {
+        fprintf(pFile, "%u\n", uint32(level));
+        fclose(pFile);
+    }
+}
+
+void CombatBotBaseAI::EquipRoleGear(uint8 gearLevel)
 {
     LearnArmorProficiencies();
 
     bool const maxLevel = me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL);
     if (maxLevel)
     {
-        for (auto const& itr : sObjectMgr.GetPlayerPremadeGearTemplates())
+        uint8 const level = gearLevel ? gearLevel : GetDefaultGearLevel();
+        // Outfit rows in player_premade_item(_template): gear level 1 = names with "preraid", 2 = "gl2".
+        auto applyOutfit = [this, level](char const* tag) -> bool
         {
-            if (itr.second.requiredClass == me->GetClass() && itr.second.role == m_role &&
-                itr.second.level == me->GetLevel() && itr.second.name.find("preraid") != std::string::npos)
+            for (auto const& itr : sObjectMgr.GetPlayerPremadeGearTemplates())
             {
-                for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
-                    if (me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
-                        me->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
-                sObjectMgr.ApplyPremadeGearTemplateToPlayer(itr.first, me);
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: pre-raid set '%s'", me->GetName(), itr.second.name.c_str());
-                return;
+                if (itr.second.requiredClass == me->GetClass() && itr.second.role == m_role &&
+                    itr.second.level == me->GetLevel() && itr.second.name.find(tag) != std::string::npos)
+                {
+                    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+                        if (me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                            me->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+                    sObjectMgr.ApplyPremadeGearTemplateToPlayer(itr.first, me);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u, set '%s'", me->GetName(), uint32(level),
+                        itr.second.name.c_str());
+                    return true;
+                }
             }
-        }
+            return false;
+        };
+        if (level >= 2 && applyOutfit("gl2"))
+            return;
+        if (level >= 2)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: no gear level %u outfit for this class/role, pre-raid set instead",
+                me->GetName(), uint32(level));
+        if (applyOutfit("preraid"))
+            return;
     }
 
     // Candidates per slot, best first.

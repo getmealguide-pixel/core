@@ -1696,6 +1696,79 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
 // .partybot hunterpull / tankpull (20a), boss selected: a hunter bot (hunterpull) or the group's
 // highest tank bot (tankpull: MT first) walks to the saved "pull" spot, pulls the boss and walks
 // back to its own spot; the boss follows. Damage dealers (the hunter too) wait 10 s plus the walk.
+// .partybot gear <1|2> [all] (21a): the selected bot, or all bots in the group, put on the outfit of that
+// gear level (1 = pre-raid set, 2 = pre-BWL outfit from GEAR_DRAFT.md). "all" also makes it the gear
+// level of bots added later (saved in gearlevel.txt). Max level bots only.
+bool ChatHandler::HandlePartyBotGearCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    uint32 level = 0;
+    if (!ExtractUInt32(&args, level) || level < 1 || level > 2)
+    {
+        SendSysMessage("Usage: .partybot gear 1|2 [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit). Select a bot, or add 'all'.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    char* word = ExtractArg(&args);
+    bool const all = word && std::string(word) == "all";
+
+    std::vector<Player*> bots;
+    if (all)
+    {
+        if (Group* pGroup = pPlayer->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != pPlayer && GetCommandedPartyBotAI(pMember))
+                        bots.push_back(pMember);
+    }
+    else if (Player* pTarget = GetSelectedPlayer())
+    {
+        if (GetCommandedPartyBotAI(pTarget))
+            bots.push_back(pTarget);
+    }
+    if (bots.empty() && !all)
+    {
+        SendSysMessage("Select a party bot, or add 'all'.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+
+    uint32 done = 0;
+    std::string skipped;
+    for (Player* pBot : bots)
+    {
+        if (!pBot->IsAlive() || pBot->GetLevel() < sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+        {
+            skipped += (skipped.empty() ? "" : ", ") + std::string(pBot->GetName());
+            continue;
+        }
+        // Armour cannot be equipped in combat: the combat flag is lifted for the swap.
+        bool const inCombat = pBot->IsInCombat();
+        if (inCombat)
+            pBot->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+        PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pBot->AI());
+        pAI->EquipRoleGear(uint8(level));
+        // Same follow-up as a level-up regear: max weapon skills for new weapon types, spell data
+        // (ranged weapon type), quiver/pouch and ammo for a bow <-> gun change.
+        pBot->UpdateSkillsToMaxSkillsForLevel();
+        pAI->ResetSpellData();
+        pAI->PopulateSpellData();
+        pAI->EquipAmmoBag();
+        pAI->AddRangedAmmo();
+        if (inCombat)
+            pBot->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+        ++done;
+    }
+    if (all)
+        CombatBotBaseAI::SetDefaultGearLevel(uint8(level));
+
+    PSendSysMessage("Gear level %u: %u bot(s) re-geared%s%s%s.", level, done, all ? ", new bots get it too" : "",
+        skipped.empty() ? "" : "; skipped (dead or below 60): ", skipped.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u for %s: %u bot(s)%s%s", pPlayer->GetName(), level,
+        all ? "all (default for new bots)" : "selected bot", done, skipped.empty() ? "" : ", skipped ", skipped.c_str());
+    return true;
+}
+
 // .partybot slay [yards] (GM helper, default 30, max 60): instantly kills enemies around the player
 // on the same floor (height within 5 yd) and in line of sight; never world bosses (rank 3).
 bool ChatHandler::HandlePartyBotSlayCommand(char* args)

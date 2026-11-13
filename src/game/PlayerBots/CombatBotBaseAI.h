@@ -99,7 +99,9 @@ public:
     // Basic usability filter shared by the gear pickers (level, class, skill, reputation...).
     bool IsUsableGearCandidate(ItemPrototype const* pProto, bool onlyPvE, uint8 honorRank) const;
     // Scored gear for the bot's class, role and level; replaces everything equipped.
-    void EquipRoleGear();
+    void EquipRoleGear(uint8 gearLevel = 0);     // max level: outfit of that gear level (0 = default level)
+    static uint8 GetDefaultGearLevel();          // gear level for new bots (gearlevel.txt, default 1)
+    static void SetDefaultGearLevel(uint8 level);
     // Score of an item for the bot's class and role; negative = unsuitable.
     float GetRoleGearScore(ItemPrototype const* pProto) const;
     void AutoEquipGear(uint32 option);
