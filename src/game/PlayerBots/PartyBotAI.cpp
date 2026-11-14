@@ -1463,6 +1463,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 20b threat cap (user 2026-11-14): a damage dealer too close to the off-tanks' boss threat holds
     // back like during a pull wait (survival, fire dodge, kite above still run). Before the casting
     // check so a running cast on the boss is stopped.
+    if (UpdateBossCurse())
+        return;
     if (UpdateThreatDrop())
         return;
     if (UpdateThreatCap())
@@ -6368,6 +6370,64 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
     }
 }
 
+// 20b (user 2026-11-14 11:40): on world bosses the first living warlock bot of the raid (group order) keeps
+// Curse of Shadow up, the second Curse of the Elements; the others keep their Curse of Agony. A dead
+// warlock's curse moves to the next one in order.
+SpellEntry const* PartyBotAI::GetAssignedBossCurse() const
+{
+    if (me->GetClass() != CLASS_WARLOCK || !me->GetGroup())
+        return nullptr;
+    uint32 index = 0;
+    for (GroupReference* itr = me->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember->GetClass() != CLASS_WARLOCK || !pMember->IsAlive() || !dynamic_cast<PartyBotAI*>(pMember->AI()))
+            continue;
+        if (pMember == me)
+            break;
+        ++index;
+    }
+    if (index == 0)
+        return m_spells.warlock.pCurseofShadow;
+    if (index == 1)
+        return m_spells.warlock.pCurseoftheElements;
+    return nullptr;
+}
+
+// 20b: the assigned curse goes on a fighting world boss once the pull wait is over (also while the threat
+// cap holds this warlock back: a curse adds next to no threat), is cast again when it is missing (resisted,
+// dispelled, expired) or has under 4 s left. Not during a pull wait or stopdps order. Out of range / sight:
+// logged once per boss, retried every update.
+bool PartyBotAI::UpdateBossCurse()
+{
+    if (me->GetClass() != CLASS_WARLOCK || !me->IsInCombat() || IsPullWaiting() || me->IsNonMeleeSpellCasted(false, false, true))
+        return false;
+    SpellEntry const* pCurse = GetAssignedBossCurse();
+    if (!pCurse)
+        return false;
+    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    if (!pBoss || !pBoss->IsInCombat() || !pBoss->GetVictim() || !IsValidHostileTarget(pBoss))
+        return false;
+    if (SpellAuraHolder const* pHolder = pBoss->GetSpellAuraHolder(pCurse->Id))
+        if (pHolder->GetAuraDuration() > 4000)
+            return false;
+    if (!CanTryToCastSpell(pBoss, pCurse))
+    {
+        if (m_bossCurseLoggedGuid != pBoss->GetObjectGuid())
+        {
+            m_bossCurseLoggedGuid = pBoss->GetObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Curse] %s: cannot cast %s on %s yet (%.1f yd, sight %s)", me->GetName(),
+                pCurse->SpellName[0].c_str(), GetLogName(pBoss).c_str(), me->GetDistance(pBoss, SizeFactor::None),
+                me->IsWithinLOSInMap(pBoss) ? "yes" : "no");
+        }
+        return false;
+    }
+    if (DoCastSpell(pBoss, pCurse) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Curse] %s: %s on %s", me->GetName(), pCurse->SpellName[0].c_str(), GetLogName(pBoss).c_str());
+    return true;
+}
+
 void PartyBotAI::EndThreatCap(char const* why)
 {
     if (!m_threatCapped)
@@ -8457,7 +8517,9 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
-        if (m_spells.warlock.pCurseofAgony &&
+        // 20b: a warlock with an assigned boss curse never replaces it with Curse of Agony on a boss
+        // (one curse per warlock and target).
+        if (m_spells.warlock.pCurseofAgony && !(IsBossTarget(pVictim) && GetAssignedBossCurse()) &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pCurseofAgony))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pCurseofAgony) == SPELL_CAST_OK)
