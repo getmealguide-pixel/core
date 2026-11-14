@@ -1451,6 +1451,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 20b threat cap (user 2026-11-14): a damage dealer too close to the off-tanks' boss threat holds
     // back like during a pull wait (survival, fire dodge, kite above still run). Before the casting
     // check so a running cast on the boss is stopped.
+    if (UpdateThreatDrop())
+        return;
     if (UpdateThreatCap())
     {
         UpdatePullWait();
@@ -4173,10 +4175,10 @@ bool PartyBotAI::UpdateTankDuty()
         }
     }
 
-    // 20b (user 2026-11-14 01:37): a taunt-immune boss on another tank: MT, OT1 and OT2 keep hitting
-    // it, so after Knock Away (-50% threat on the holder) the next highest threat is a tank, not a
-    // damage dealer. Loose adds go to OT3+.
-    if (mySlot >= PB_TANK_SLOT_MT && mySlot <= PB_TANK_SLOT_OT1 + 1)
+    // 20b (user 2026-11-14 01:37, 09:45): a taunt-immune boss on someone else: every slotted tank keeps
+    // hitting him, so after Knock Away (-50% threat on the holder) the next highest threat is a tank,
+    // not a damage dealer. Loose adds are left to the damage dealers meanwhile.
+    if (mySlot != PB_TANK_SLOT_NONE)
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -6091,10 +6093,10 @@ bool PartyBotAI::UpdateSpotGrab()
         uint8 const mySlot = GetSlotOf(slots, me);
         if (mySlot == PB_TANK_SLOT_NONE)
             return false;
-        // 20b (user 2026-11-14 08:50): a taunt-immune boss out of reach: MT, OT1 and OT2 all run after
-        // him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the ranged).
-        // Not while an off-tank still waits its attack delay.
-        if (mySlot <= PB_TANK_SLOT_OT1 + 1 && (m_otDelayBossGuid.IsEmpty() || m_otAttackFree))
+        // 20b (user 2026-11-14 08:50, 09:45): a taunt-immune boss out of reach: every slotted tank runs
+        // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
+        // ranged). Not while an off-tank still waits its attack delay.
+        if (m_otDelayBossGuid.IsEmpty() || m_otAttackFree)
             if (Unit* pImmune = FindTauntImmuneBossFighting())
                 if (!me->CanReachWithMeleeAutoAttack(pImmune))
                 {
@@ -6162,7 +6164,16 @@ bool PartyBotAI::UpdateSpotGrab()
             me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
         float const lead = GetThreatLead(pBoss, true);
         uint32 const onMe = WorldTimer::getMSTimeDiffToNow(m_grabOnMeSince);
-        if (lead >= PB_GRAB_THREAT_LEAD || onMe >= PB_GRAB_MAX_BUILD)
+        // 20b (user 2026-11-14 09:45): a taunt-immune boss on this tank by real threat (lead >= 1.0 over
+        // the floor) is walked back at once, out of the raid (09:38 test: 8-10 s tanked in the raid);
+        // right after a pull (no threat yet) the tank still builds first.
+        if (keepBackup && lead >= 1.0f)
+        {
+            char why[96];
+            snprintf(why, sizeof(why), "boss on me, threat lead %.1fx, taunt-immune: walks him back now", lead);
+            EndSpotGrab(why, true);
+        }
+        else if (lead >= PB_GRAB_THREAT_LEAD || onMe >= PB_GRAB_MAX_BUILD)
         {
             char why[96];
             snprintf(why, sizeof(why), "boss on me, threat lead %.1fx after %.1f s", lead, onMe / 1000.0f);
@@ -6230,6 +6241,96 @@ bool PartyBotAI::IsBossOnTankNear() const
     return pBoss && pBoss->IsInCombat() && pBoss->GetVictim() &&
         GetSlotOf(GetTankSlots(), pBoss->GetVictim()) != PB_TANK_SLOT_NONE &&
         pBoss->CanReachWithMeleeAutoAttack(pBoss->GetVictim());
+}
+
+// 20b (user 2026-11-14 09:45): non-tanks fighting a world boss use their threat drops - when the boss
+// attacks them, or (Feint: whenever ready in melee reach; Fade, Feign Death) once their threat is 70%
+// of the threat of whoever he attacks. Vanish and Ice Block only when he attacks them (Ice Block keeps
+// the threat, it only saves the mage). Mages, warlocks, warriors, shamans and druids have no threat
+// drop in 1.12 (Tranquil Air Totem covers groups without a tank).
+bool PartyBotAI::UpdateThreatDrop()
+{
+    if (m_role == ROLE_TANK || !me->IsInCombat() || !me->IsAlive())
+        return false;
+    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
+        return false;
+    Unit* pHolder = pBoss->GetVictim();
+    bool const onMe = pHolder == me;
+    float const myThreat = pBoss->GetThreatManager().getThreat(me);
+    float const holderThreat = onMe ? myThreat : pBoss->GetThreatManager().getThreat(pHolder);
+    bool const high = onMe || (holderThreat > 0.0f && myThreat >= 0.7f * holderThreat);
+    if (!high && me->GetClass() != CLASS_ROGUE)
+        return false;
+
+    SpellEntry const* pDrop = nullptr;
+    Unit* pTarget = me;
+    switch (me->GetClass())
+    {
+        case CLASS_ROGUE:
+            if (onMe && m_spells.rogue.pVanish && CanTryToCastSpell(me, m_spells.rogue.pVanish))
+                pDrop = m_spells.rogue.pVanish;
+            else if (m_spells.rogue.pFeint && me->CanReachWithMeleeAutoAttack(pBoss) && myThreat > 0.0f &&
+                CanTryToCastSpell(pBoss, m_spells.rogue.pFeint))
+            {
+                pDrop = m_spells.rogue.pFeint;
+                pTarget = pBoss;
+            }
+            break;
+        case CLASS_PRIEST:
+            if (m_spells.priest.pFade && CanTryToCastSpell(me, m_spells.priest.pFade))
+                pDrop = m_spells.priest.pFade;
+            break;
+        case CLASS_HUNTER:
+            if (m_spells.hunter.pFeignDeath && CanTryToCastSpell(me, m_spells.hunter.pFeignDeath))
+                pDrop = m_spells.hunter.pFeignDeath;
+            break;
+        case CLASS_MAGE:
+            if (onMe && m_spells.mage.pIceBlock && CanTryToCastSpell(me, m_spells.mage.pIceBlock))
+                pDrop = m_spells.mage.pIceBlock;
+            break;
+        default:
+            break;
+    }
+    if (!pDrop)
+        return false;
+    if (me->IsNonMeleeSpellCasted(false, false, true))
+    {
+        if (!onMe)
+            return false; // finish the cast; the drop follows
+        me->InterruptNonMeleeSpells(false);
+    }
+    if (DoCastSpell(pTarget, pDrop) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: %s (%s; threat %.0f, %s %.0f)", me->GetName(), pDrop->SpellName[0].c_str(),
+        onMe ? "boss attacks me" : high ? "threat 70%+ of the boss target" : "on cooldown in reach", myThreat,
+        pHolder->GetName(), holderThreat);
+    return true;
+}
+
+// 20b (user 2026-11-14 09:45): a shaman whose party (raid subgroup) has a slotted tank drops Windfury
+// (else Grace of Air); any other party gets Tranquil Air (-20% threat). Unknown totems: as before.
+SpellEntry const* PartyBotAI::ChooseAirTotem() const
+{
+    bool tankInParty = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->GetSubGroup() == me->GetSubGroup() && GetSlotOf(GetTankSlots(), pMember) != PB_TANK_SLOT_NONE)
+                {
+                    tankInParty = true;
+                    break;
+                }
+    if (tankInParty)
+    {
+        if (m_spells.shaman.pWindfuryTotem)
+            return m_spells.shaman.pWindfuryTotem;
+        if (m_spells.shaman.pGraceOfAirTotem)
+            return m_spells.shaman.pGraceOfAirTotem;
+    }
+    else if (m_spells.shaman.pTranquilAirTotem)
+        return m_spells.shaman.pTranquilAirTotem;
+    return m_spells.shaman.pAirTotem;
 }
 
 void PartyBotAI::EndThreatCap(char const* why)
@@ -6451,7 +6552,24 @@ bool PartyBotAI::UpdateOffTankDelay()
     else
     {
         Unit const* pVictim = pBoss->GetVictim();
-        if (pVictim && pVictim != me && pBoss->CanReachWithMeleeAutoAttack(pVictim))
+        // 20b (user 2026-11-14 09:45): start as soon as the tank holding him has enough threat
+        // (09:36 test: the 3 s in melee only came 20 s after the pull, after the walk back).
+        float holderThreat = 0.0f, othersMax = pBoss->GetLevel() * PB_TANK_THREAT_FLOOR;
+        if (pVictim && pBoss->CanHaveThreatList() && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
+            for (auto const* pRef : pBoss->GetThreatManager().getThreatList())
+            {
+                if (pRef->getUnitGuid() == pVictim->GetObjectGuid())
+                    holderThreat = pRef->getThreat();
+                else
+                    othersMax = std::max(othersMax, pRef->getThreat());
+            }
+        if (pVictim && pVictim != me && holderThreat >= PB_GRAB_THREAT_LEAD * othersMax)
+        {
+            char buffer[128];
+            snprintf(buffer, sizeof(buffer), "%s has %.1fx threat", pVictim->GetName(), holderThreat / othersMax);
+            end = buffer;
+        }
+        else if (pVictim && pVictim != me && pBoss->CanReachWithMeleeAutoAttack(pVictim))
         {
             if (!m_otDelayOnTankSince)
                 m_otDelayOnTankSince = WorldTimer::getMSTime();

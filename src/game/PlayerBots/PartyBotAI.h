@@ -317,6 +317,8 @@ public:
     void EndSpotGrab(char const* why, bool backToSpot);
     Unit* FindTauntImmuneBossFighting() const;
     bool UpdateThreatCap();                       // true while this damage dealer holds back for threat
+    bool UpdateThreatDrop();                      // 20b: Feint / Fade / Feign Death / Vanish / Ice Block on bosses
+    SpellEntry const* ChooseAirTotem() const override;
     void EndThreatCap(char const* why);
     void HandOverCamp(ObjectGuid deviceGuid, uint32 dbGuid);
     bool IsBossOnTankNear() const;

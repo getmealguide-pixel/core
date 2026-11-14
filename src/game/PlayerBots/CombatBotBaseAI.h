@@ -166,6 +166,7 @@ public:
     // Healing order among injured group members: higher first (e.g. main tank 2, off-tanks 1).
     virtual uint8 GetHealPriority(Unit const* /*pUnit*/) const { return 0; }
     bool SummonShamanTotems();
+    virtual SpellEntry const* ChooseAirTotem() const { return m_spells.shaman.pAirTotem; } // 20b: party bots pick by group
     SpellCastResult CastWeaponBuff(SpellEntry const* pSpellEntry, EquipmentSlots slot);
     bool UseTrinketEffects(bool onlyToBreakCC = false);
     bool UseItemEffect(Item* pItem, bool onlyToBreakCC = false);
@@ -406,6 +407,9 @@ public:
             SpellEntry const* pCureDisease;
             SpellEntry const* pCurePoison;
             SpellEntry const* pAirTotem;
+            SpellEntry const* pTranquilAirTotem; // 20b: groups without a tank
+            SpellEntry const* pWindfuryTotem;    // 20b: groups with a tank
+            SpellEntry const* pGraceOfAirTotem;  // 20b: groups with a tank, no Windfury
             SpellEntry const* pEarthTotem;
             SpellEntry const* pFireTotem;
             SpellEntry const* pWaterTotem;
@@ -576,6 +580,7 @@ public:
             SpellEntry const* pColdBlood;
             SpellEntry const* pBladeFlurry;
             SpellEntry const* pVanish;
+            SpellEntry const* pFeint;            // 20b: threat reduction on bosses
             SpellEntry const* pBlind;
             SpellEntry const* pPreparation;
             SpellEntry const* pEvasion;

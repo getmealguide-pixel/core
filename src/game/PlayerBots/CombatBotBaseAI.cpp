@@ -3,6 +3,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "Bag.h"
+#include "Totem.h"
 #include "TradeData.h"
 #include "Group.h"
 #include "PlayerBotMgr.h"
@@ -1349,6 +1350,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.rogue.pVanish))
                         m_spells.rogue.pVanish = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0].find("Feint") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.rogue.pFeint))
+                        m_spells.rogue.pFeint = pSpellEntry;
+                }
                 else if (pSpellEntry->IsFitToFamily<SPELLFAMILY_ROGUE, CF_ROGUE_BLIND>())
                 {
                     if (IsHigherRankSpell(m_spells.rogue.pBlind))
@@ -1736,6 +1742,9 @@ void CombatBotBaseAI::PopulateSpellData()
                 airTotems.push_back(pTranquilAirTotem);
             if (!airTotems.empty())
                 m_spells.shaman.pAirTotem = SelectRandomContainerElement(airTotems);
+            m_spells.shaman.pTranquilAirTotem = pTranquilAirTotem;
+            m_spells.shaman.pWindfuryTotem = pWindfuryTotem;
+            m_spells.shaman.pGraceOfAirTotem = pGraceOfAirTotem;
 
             std::vector<SpellEntry const*> earthTotems;
             if (pEarthbindTotem)
@@ -3859,11 +3868,14 @@ void CombatBotBaseAI::BeginChasing(Unit* pVictim) const
 
 bool CombatBotBaseAI::SummonShamanTotems()
 {
-    if (m_spells.shaman.pAirTotem &&
-        !me->GetTotem(TOTEM_SLOT_AIR) &&
-        CanTryToCastSpell(me, m_spells.shaman.pAirTotem))
+    // 20b: the air totem may depend on the group (party bots); a different one standing is replaced.
+    SpellEntry const* pAirTotem = ChooseAirTotem();
+    Totem const* pCurrentAir = me->GetTotem(TOTEM_SLOT_AIR);
+    if (pAirTotem &&
+        (!pCurrentAir || pCurrentAir->GetUInt32Value(UNIT_CREATED_BY_SPELL) != pAirTotem->Id) &&
+        CanTryToCastSpell(me, pAirTotem))
     {
-        if (DoCastSpell(me, m_spells.shaman.pAirTotem) == SPELL_CAST_OK)
+        if (DoCastSpell(me, pAirTotem) == SPELL_CAST_OK)
             return true;
     }
 
