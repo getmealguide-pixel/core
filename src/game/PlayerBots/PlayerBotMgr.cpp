@@ -22,6 +22,7 @@
 #include "GridNotifiersImpl.h"
 
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 
 INSTANTIATE_SINGLETON_1(PlayerBotMgr);
@@ -192,10 +193,23 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
     }
 }
 
+static void UpdateBossProfiles(uint32 diff);
+
+std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
+{
+    std::set<ObjectGuid> leaders;
+    for (auto const& itr : m_bots)
+        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(itr.second->ai.get()))
+            leaders.insert(pAI->GetLeaderGuid());
+    return leaders;
+}
+
 void PlayerBotMgr::Update(uint32 diff)
 {
     // F3: kite path recordings follow their leader every world tick (bots not needed).
     PartyBotAI::UpdateKitePathRecordings();
+    // 22: boss profiles (activation near a boss, boss death, boss go after the sweep).
+    UpdateBossProfiles(diff);
 
     // Temporary bots.
     std::map<uint32, uint32>::iterator it;
@@ -1537,7 +1551,7 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
         }
         // Floor check: a gap in the floor finds the ground of a lower room. Spots must be on the
         // staging floor (or, for staging itself and without staging, on the leader's floor).
-        std::vector<PartyBotSpot> const known = PartyBotAI::GetSpots(pPlayer->GetMapId());
+        std::vector<PartyBotSpot> const known = PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
         auto const staging = std::find_if(known.begin(), known.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
         bool const vsStaging = staging != known.end() && name != PB_STAGING_SPOT;
         float const floorZ = vsStaging ? staging->z : pPlayer->GetPositionZ();
@@ -1558,23 +1572,27 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
             return false;
         }
         std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
-        PSendSysMessage("Spot %s saved at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
-            x, y, z, pPlayer->GetPositionZ(), DescribeDevicesReaching(devices, name).c_str());
+        PSendSysMessage("Spot %s saved in %s at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
+            PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(), x, y, z, pPlayer->GetPositionZ(),
+            DescribeDevicesReaching(devices, name).c_str());
         return true;
     }
     if (action == "clear" && !name.empty())
     {
-        PSendSysMessage(PartyBotAI::ClearSpot(pPlayer->GetMapId(), name) ? "Spot(s) %s deleted." : "No spot %s on this map.", name.c_str());
+        PSendSysMessage(PartyBotAI::ClearSpot(pPlayer, name) ? "Spot(s) %s deleted (%s)." : "No spot %s (%s).", name.c_str(),
+            PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str());
         return true;
     }
     if (action.empty() || action == "info")
     {
-        std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetMapId());
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
+        std::string const owner = PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
         if (spots.empty())
         {
-            SendSysMessage("No spots on this map. Stand on one and type .partybot spot save <name> (first: staging).");
+            PSendSysMessage("No spots in %s. Stand on one and type .partybot spot save <name> (first: staging).", owner.c_str());
             return true;
         }
+        PSendSysMessage("Spots of %s:", owner.c_str());
         std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
         bool const hasStaging = std::any_of(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
         for (auto const& spot : spots)
@@ -1660,8 +1678,10 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 // pSkip (the kiter / pulling tank) gets no wait; names go to paused / healerCC for the log.
 // toRoleSpots (20b tank pull): off-tanks walk to their slot spot (ot1, ot2, ...) at once (no wait);
 // healers without a CC mark wait too, and every waiting bot walks to its role spot when the timer is over.
-void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
-    std::string& paused, std::string& healerCC, bool toRoleSpots, Unit* pBoss)
+// armedBossGuid (22): the waiting bots start their timer only once that boss fights.
+static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
+    std::string& paused, std::string& healerCC, bool toRoleSpots = false, Unit* pBoss = nullptr,
+    ObjectGuid armedBossGuid = ObjectGuid())
 {
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -1682,7 +1702,7 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
         if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
            (toRoleSpots && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark()))
         {
-            pAI->StartPullWait(duration, toRoleSpots);
+            pAI->StartPullWait(duration, toRoleSpots, armedBossGuid);
             paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
         }
         else if (pAI->m_role == ROLE_HEALER && pAI->HasPendingCCMark())
@@ -1699,13 +1719,17 @@ void ChatHandler::PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* 
 // .partybot gear <1|2> [all] (21a): the selected bot, or all bots in the group, put on the outfit of that
 // gear level (1 = pre-raid set, 2 = pre-BWL outfit from GEAR_DRAFT.md). "all" also makes it the gear
 // level of bots added later (saved in gearlevel.txt). Max level bots only.
+// 22: .partybot gear normal [all] puts back the exact items a boss profile gear swap took off.
 bool ChatHandler::HandlePartyBotGearCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
     uint32 level = 0;
-    if (!ExtractUInt32(&args, level) || level < 1 || level > 2)
+    bool const normal = args && std::string(args).compare(0, 6, "normal") == 0;
+    if (normal)
+        ExtractArg(&args);
+    if (!normal && (!ExtractUInt32(&args, level) || level < 1 || level > 2))
     {
-        SendSysMessage("Usage: .partybot gear 1|2 [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit). Select a bot, or add 'all'.");
+        SendSysMessage("Usage: .partybot gear 1|2|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, normal = undo the boss gear swap). Select a bot, or add 'all'.");
         SetSentErrorMessage(true);
         return false;
     }
@@ -1733,6 +1757,19 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         return false;
     }
 
+    if (normal)
+    {
+        uint32 restored = 0;
+        for (Player* pBot : bots)
+            if (!dynamic_cast<PartyBotAI*>(pBot->AI())->RestoreGearSwap("gear normal order").empty())
+                ++restored;
+        PSendSysMessage("Gear normal: %u bot(s) put their own items back (%u had no boss gear swap).", restored,
+            uint32(bots.size()) - restored);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear normal for %s: %u bot(s) restored", pPlayer->GetName(),
+            all ? "all" : "selected bot", restored);
+        return true;
+    }
+
     uint32 done = 0;
     std::string skipped;
     for (Player* pBot : bots)
@@ -1747,6 +1784,7 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         if (inCombat)
             pBot->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
         PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pBot->AI());
+        pAI->RestoreGearSwap("new gear level"); // 22: the outfit replaces what is worn; originals first
         pAI->EquipRoleGear(uint8(level));
         // Same follow-up as a level-up regear: max weapon skills for new weapon types, spell data
         // (ranged weapon type), quiver/pouch and ammo for a bow <-> gun change.
@@ -1910,28 +1948,67 @@ bool ChatHandler::HandlePartyBotTankPullCommand(char* args)
     return HandlePartyBotSpotPullHelper(true, args);
 }
 
-bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
+// 22: the leader holds the main tank slot (`slot mt` on yourself, or a tanking leader filled in first).
+static bool IsLeaderMainTank(Player* pLeader)
+{
+    Group* pGroup = pLeader->GetGroup();
+    if (!pGroup)
+        return false;
+    PartyBotTankSlotMap slots;
+    PartyBotAI::ResolveTankSlots(pGroup, slots);
+    return PartyBotAI::GetSlotOf(slots, pLeader) == PB_TANK_SLOT_MT;
+}
+
+// 22: a pull no bot starts - the leader is the main tank (pulls himself), or an event boss turns hostile on
+// his own (hostile): off-tanks hold until he fights, then walk to their spots; damage dealers and healers
+// wait, their timer starts once he fights (never earlier), then they walk to their spots. Hostile with a
+// main tank bot: it holds spot mt and grabs him once he fights.
+static std::string StartArmedPull(Player* pLeader, Unit* pBoss, uint32 seconds, bool hostile)
+{
+    Group* pGroup = pLeader->GetGroup();
+    bool const leaderMainTank = IsLeaderMainTank(pLeader);
+    Player* pMainTank = nullptr;
+    if (hostile && !leaderMainTank)
+    {
+        PartyBotTankSlotMap slots;
+        PartyBotAI::ResolveTankSlots(pGroup, slots);
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !pMainTank; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && dynamic_cast<PartyBotAI*>(pMember->AI()) &&
+                    PartyBotAI::GetSlotOf(slots, pMember) == PB_TANK_SLOT_MT)
+                    pMainTank = pMember;
+        if (pMainTank)
+            dynamic_cast<PartyBotAI*>(pMainTank->AI())->StartHostilePull(pBoss);
+    }
+    std::string paused, healerCC;
+    PausePartyBotsForPull(pGroup, pLeader, pMainTank, seconds * IN_MILLISECONDS, paused, healerCC, true, pBoss, pBoss->GetObjectGuid());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull on %s (main tank %s): timer %u s from his first fight, waiting: %s, healer CC: %s",
+        pLeader->GetName(), hostile ? "hostile" : "leader", CombatBotBaseAI::GetLogName(pBoss).c_str(),
+        leaderMainTank ? "you" : pMainTank ? pMainTank->GetName() : "none alive", seconds, paused.empty() ? "none" : paused.c_str(),
+        healerCC.empty() ? "none" : healerCC.c_str());
+    char text[256];
+    if (leaderMainTank)
+        snprintf(text, sizeof(text), "You are the main tank: pull %s when ready. Everyone else waits and starts %u s after he fights.",
+            pBoss->GetName(), seconds);
+    else if (pMainTank)
+        snprintf(text, sizeof(text), "%s holds spot mt and takes %s once he turns hostile. Everyone else waits %u s from then.",
+            pMainTank->GetName(), pBoss->GetName(), seconds);
+    else
+        snprintf(text, sizeof(text), "No live main tank: the off-tanks take %s once he fights. Everyone else waits %u s from then.",
+            pBoss->GetName(), seconds);
+    return text;
+}
+
+// 20a/20b hunter or tank pull from the "pull" spot for the leader's group. waitSeconds 0 = 10 s + the walk.
+// 22: a tank pull while the leader is the main tank is an armed pull (no bot pulls). False: reply = why not.
+static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 waitSeconds, std::string& reply)
 {
     char const* const kind = tank ? "tank" : "hunter";
-    Player* pPlayer = GetSession()->GetPlayer();
-    uint32 waitSeconds = 0;
-    if (args && *args)
+    Group* pGroup = pLeader->GetGroup();
+    if (tank && IsLeaderMainTank(pLeader))
     {
-        waitSeconds = uint32(atoi(args));
-        if (waitSeconds < 1 || waitSeconds > 120)
-        {
-            SendSysMessage("Wait time: a number of seconds from 1 to 120, e.g. .partybot tankpull 12");
-            SetSentErrorMessage(true);
-            return false;
-        }
-    }
-    Unit* pBoss = GetSelectedUnit();
-    Group* pGroup = pPlayer->GetGroup();
-    if (!pBoss || pBoss == pPlayer || !pPlayer->IsValidAttackTarget(pBoss, true) || !pGroup)
-    {
-        PSendSysMessage("Select the boss (and be in a group with a %s bot).", kind);
-        SetSentErrorMessage(true);
-        return false;
+        reply = StartArmedPull(pLeader, pBoss, waitSeconds ? waitSeconds : 10, false);
+        return true;
     }
 
     // Candidates: hunter bots in group order, or tank bots by tank slot (MT, OT1, ...; unslotted last).
@@ -1960,32 +2037,66 @@ bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
     }
     if (!pPuller)
     {
-        std::string const text = refusals.empty() ? std::string("No live ") + kind + " bot in your group." :
+        reply = refusals.empty() ? std::string("No live ") + kind + " bot in your group." :
             std::string("No ") + kind + " can pull: " + refusals;
-        SendSysMessage(text.c_str());
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull refused: %s", pPlayer->GetName(), kind, text.c_str());
-        SetSentErrorMessage(true);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull refused: %s", pLeader->GetName(), kind, reply.c_str());
         return false;
     }
 
-    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetMapId());
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
     auto const pull = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_PULL_SPOT; });
     float const walk = pull != spots.end() ? 2.0f * pPuller->GetDistance(pull->x, pull->y, pull->z, SizeFactor::None) : 0.0f;
     uint32 const duration = waitSeconds ? waitSeconds * IN_MILLISECONDS : 10 * IN_MILLISECONDS + uint32(walk / 7.0f * IN_MILLISECONDS);
     std::string paused, healerCC;
-    PausePartyBotsForPull(pGroup, pPlayer, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss);
+    PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss);
 
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull %s by %s, %s paused %.1f s (%s): %s, healer CC: %s",
-        pPlayer->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(),
+        pLeader->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(),
         tank ? "others" : "DPS", duration / 1000.0f, waitSeconds ? "set" : "auto",
         paused.empty() ? "none" : paused.c_str(), healerCC.empty() ? "none" : healerCC.c_str());
+    char text[256];
     if (tank)
-        PSendSysMessage("%s pulls %s from the pull spot. Everyone else waits %.0f s, then walks to their spot.",
+        snprintf(text, sizeof(text), "%s pulls %s from the pull spot. Everyone else waits %.0f s, then walks to their spot.",
             pPuller->GetName(), pBoss->GetName(), duration / 1000.0f);
     else
-        PSendSysMessage("%s pulls %s from the pull spot. Damage dealers wait %.0f s.", pPuller->GetName(), pBoss->GetName(),
-            duration / 1000.0f);
+        snprintf(text, sizeof(text), "%s pulls %s from the pull spot. Damage dealers wait %.0f s.", pPuller->GetName(),
+            pBoss->GetName(), duration / 1000.0f);
+    reply = text;
     return true;
+}
+
+bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    uint32 waitSeconds = 0;
+    if (args && *args)
+    {
+        waitSeconds = uint32(atoi(args));
+        if (waitSeconds < 1 || waitSeconds > 120)
+        {
+            SendSysMessage("Wait time: a number of seconds from 1 to 120, e.g. .partybot tankpull 12");
+            SetSentErrorMessage(true);
+            return false;
+        }
+    }
+    Unit* pBoss = GetSelectedUnit();
+    if (!pBoss || pBoss == pPlayer || !pPlayer->IsValidAttackTarget(pBoss, true) || !pPlayer->GetGroup())
+    {
+        PSendSysMessage("Select the boss (and be in a group with a %s bot).", tank ? "tank" : "hunter");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    // 22: no seconds given: the pull timer of the active boss profile.
+    PartyBotBossProfile profile;
+    if (tank && !waitSeconds && PartyBotAI::GetActiveBossProfile(pPlayer->GetObjectGuid(), profile) &&
+        profile.pull != PB_BOSS_PULL_NONE)
+        waitSeconds = profile.pullSeconds;
+    std::string reply;
+    bool const ok = StartGroupSpotPull(pPlayer, pBoss, tank, waitSeconds, reply);
+    SendSysMessage(reply.c_str());
+    if (!ok)
+        SetSentErrorMessage(true);
+    return ok;
 }
 
 // .partybot kiter pull (F3), boss selected: the group's kiter opens on the boss (Aimed Shot, then
@@ -2895,9 +3006,35 @@ bool PlayerBotMgr::GetThreatCap(uint8& stopPct, uint8& startPct)
 
 // .partybot threatcap [stop% [start%]] | off: on bosses (rank 3) every damage-dealer bot of the leader
 // stops attacking at stop% of the best off-tank's threat and starts again at start% (default 80 60).
+// 22: with an active boss profile the setting goes into the profile (also "offtank": hold only while the
+// boss is off a tank); without one into threatcap.txt (the default for fights without a profile).
 bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
+    PartyBotBossProfile profile;
+    bool const inProfile = PartyBotAI::GetActiveBossProfile(pPlayer->GetObjectGuid(), profile);
+    std::string const word = args ? args : "";
+    if (inProfile && (word.find("off") != std::string::npos))
+    {
+        bool const offTank = word.find("offtank") != std::string::npos;
+        if (!PartyBotAI::SetActiveBossThreat(pPlayer->GetObjectGuid(), offTank ? PB_THREAT_OFFTANK : PB_THREAT_OFF, 0, 0))
+        {
+            SendSysMessage("Could not write the boss profile file.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        PSendSysMessage(offTank ? "Boss profile %s: threat offtank (damage dealers only hold while the boss is off a tank)." :
+            "Boss profile %s: threat cap OFF.", profile.name.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat %s in boss profile %s", pPlayer->GetName(), offTank ? "offtank" : "off",
+            profile.name.c_str());
+        return true;
+    }
+    if (word.find("offtank") != std::string::npos)
+    {
+        SendSysMessage("Threat offtank needs an active boss profile (.partybot boss).");
+        SetSentErrorMessage(true);
+        return false;
+    }
     if (args && std::string(args).find("off") != std::string::npos)
     {
         sPlayerBotMgr.SetThreatCap(0, 0);
@@ -2915,13 +3052,619 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
     }
     if (stop < 10 || stop > 150 || start >= stop)
     {
-        SendSysMessage("Usage: .partybot threatcap [stop% [start%]] (default 80 60), or .partybot threatcap off");
+        SendSysMessage("Usage: .partybot threatcap [stop% [start%]] (default 80 60), .partybot threatcap off, or (boss profile) offtank");
         SetSentErrorMessage(true);
         return false;
+    }
+    if (inProfile)
+    {
+        if (!PartyBotAI::SetActiveBossThreat(pPlayer->GetObjectGuid(), PB_THREAT_CAP, uint8(stop), uint8(start)))
+        {
+            SendSysMessage("Could not write the boss profile file.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        PSendSysMessage("Boss profile %s: threat cap %u%% / %u%% (saved in the profile).", profile.name.c_str(), stop, start);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap %u%%/%u%% in boss profile %s", pPlayer->GetName(), stop, start,
+            profile.name.c_str());
+        return true;
     }
     sPlayerBotMgr.SetThreatCap(uint8(stop), uint8(start));
     PSendSysMessage("Threat cap ON (bosses only, stays on after restarts until .partybot threatcap off): damage dealers stop at %u%% of the best off-tank's threat, start again at %u%%, and hold while the boss is not on a tank.", stop, start);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap on, stop %u%%, start %u%%", pPlayer->GetName(), stop, start);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 22 boss profiles (files: PartyBotAI). Activation: automatic when the leader comes near a living boss
+// that has a profile on this map (same floor, profile radius), or .partybot boss [name]. Ends on the
+// boss's death (bots follow again), .partybot boss off, another profile, or the leader leaving the map;
+// every end puts the bots' own gear back. World thread only (commands and PlayerBotMgr::Update).
+#define PB_BOSS_TICK 1000                   // ms between activation / death / opening checks
+#define PB_BOSS_FLOOR_HEIGHT 10.0f          // boss this much above/below the leader = other floor
+#define PB_BOSS_GO_SWEEP_TIMEOUT 180000     // boss go: the sweep must be done within 3 min
+
+struct BossProfileState
+{
+    std::string name;
+    uint32 mapId = 0;
+    uint32 entry = 0;
+    ObjectGuid bossGuid;                    // the boss (empty = not seen yet: activated by name far away)
+    PartyBotGearSwap gear = PB_GEAR_SWAP_NONE;
+    std::set<ObjectGuid> gearDone;          // bots that got the gear swap in this activation
+    bool goSweep = false;                   // boss go: waiting for the sweep, then the pull
+    uint32 goStart = 0;
+};
+static std::map<ObjectGuid, BossProfileState> s_bossStates;   // leader -> active profile
+static std::map<ObjectGuid, ObjectGuid> s_bossAutoOff;        // leader -> boss switched off by hand (no auto while near)
+static uint32 s_bossTimer = 0;
+
+static void BossMessage(Player* pLeader, std::string const& text)
+{
+    ChatHandler(pLeader).SendSysMessage(text.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pLeader->GetName(), text.c_str());
+}
+
+static std::vector<std::pair<Player*, PartyBotAI*>> GetLeaderBots(Player* pLeader)
+{
+    std::vector<std::pair<Player*, PartyBotAI*>> bots;
+    if (Group* pGroup = pLeader->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    if (pAI->GetLeaderGuid() == pLeader->GetObjectGuid())
+                        bots.push_back({ pMember, pAI });
+    return bots;
+}
+
+static Creature* FindProfileBoss(Player* pLeader, uint32 entry, float range)
+{
+    if (!entry || range <= 0.0f)
+        return nullptr;
+    Creature* pBoss = pLeader->FindNearestCreature(entry, range, true);
+    if (pBoss && std::fabs(pBoss->GetPositionZ() - pLeader->GetPositionZ()) > PB_BOSS_FLOOR_HEIGHT)
+        return nullptr;
+    return pBoss;
+}
+
+// The state's boss creature, if it is still in the leader's map.
+static Creature* GetStateBoss(Player* pLeader, BossProfileState const& state)
+{
+    if (state.bossGuid.IsEmpty() || pLeader->GetMapId() != state.mapId)
+        return nullptr;
+    return pLeader->GetMap()->GetCreature(state.bossGuid);
+}
+
+static char const* PullText(PartyBotBossProfile const& profile)
+{
+    static char text[64];
+    if (profile.pull == PB_BOSS_PULL_NONE)
+        return "none";
+    snprintf(text, sizeof(text), "%s, timer %u s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile", profile.pullSeconds);
+    return text;
+}
+
+static std::string ThreatText(PartyBotBossProfile const& profile)
+{
+    if (profile.threat == PB_THREAT_CAP)
+        return "cap " + std::to_string(profile.capStop) + "/" + std::to_string(profile.capStart) + "%";
+    return profile.threat == PB_THREAT_OFFTANK ? "offtank" : "off";
+}
+
+static char const* GearText(PartyBotGearSwap gear)
+{
+    return gear == PB_GEAR_SWAP_NONE ? "none" : gear == PB_GEAR_SWAP_ONYXIA ? "onyxia" : "fr";
+}
+
+// Gear swap for the leader's living bots that did not get it in this activation yet.
+static std::string ApplyProfileGear(Player* pLeader, BossProfileState& state)
+{
+    if (state.gear == PB_GEAR_SWAP_NONE)
+        return "";
+    bool const testFill = CombatBotBaseAI::GetDefaultGearLevel() >= 2;
+    uint32 changed = 0, nothing = 0;
+    std::string failed, dead;
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (state.gearDone.count(bot.first->GetObjectGuid()))
+            continue;
+        if (!bot.first->IsAlive())
+        {
+            dead += (dead.empty() ? "" : ", ") + std::string(bot.first->GetName());
+            continue;
+        }
+        std::string const result = bot.second->ApplyGearSwap(state.gear, testFill);
+        state.gearDone.insert(bot.first->GetObjectGuid());
+        if (result == "ok")
+            ++changed;
+        else if (result == "nothing to put on")
+            ++nothing;
+        else
+            failed += (failed.empty() ? "" : ", ") + std::string(bot.first->GetName());
+    }
+    std::string text = std::string("Gear ") + GearText(state.gear) + (testFill ? " (test gear level: missing pieces created)" : "") +
+        ": " + std::to_string(changed) + " bot(s) changed, " + std::to_string(nothing) + " had nothing to put on";
+    if (!failed.empty())
+        text += "; some items FAILED for: " + failed + " (see [Gear] in PlayerBots.log)";
+    if (!dead.empty())
+        text += "; dead, swap at .partybot boss go: " + dead;
+    return text + ".";
+}
+
+static uint32 RestoreProfileGear(Player* pLeader, char const* why)
+{
+    uint32 restored = 0;
+    for (auto const& bot : GetLeaderBots(pLeader))
+        if (!bot.second->RestoreGearSwap(why).empty())
+            ++restored;
+    return restored;
+}
+
+// Ends the leader's active profile: own gear back (dead bots: once alive), a waiting opening is
+// cancelled; follow = the bots follow again (boss death: role spots, camps and waits end).
+static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
+{
+    auto const itr = s_bossStates.find(pLeader->GetObjectGuid());
+    if (itr == s_bossStates.end())
+        return;
+    std::string const name = itr->second.name;
+    bool const hadGear = itr->second.gear != PB_GEAR_SWAP_NONE;
+    s_bossStates.erase(itr);
+    PartyBotAI::SetActiveBossProfile(pLeader->GetObjectGuid(), nullptr);
+    uint32 const restored = RestoreProfileGear(pLeader, why);
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (follow)
+        {
+            bot.second->SetStealthOrder(false); // the device camper kept its stealth order
+            bot.second->OrderFollow();
+        }
+        else
+            bot.second->CancelBossOpening(why);
+    }
+    std::string text = "Boss profile " + name + " OFF (" + why + ")";
+    if (hadGear)
+        text += ": " + std::to_string(restored) + " bot(s) put their own gear back";
+    if (follow)
+        text += std::string(hadGear ? "," : ":") + " bots follow you again";
+    BossMessage(pLeader, text + ".");
+}
+
+static void ActivateBossProfile(Player* pLeader, PartyBotBossProfile const& profile, Creature* pBoss, std::string const& how,
+    std::string const& problems)
+{
+    DeactivateBossProfile(pLeader, ("profile " + profile.name + " takes over").c_str(), false);
+    s_bossAutoOff.erase(pLeader->GetObjectGuid());
+    PartyBotAI::SetActiveBossProfile(pLeader->GetObjectGuid(), &profile);
+    BossProfileState& state = s_bossStates[pLeader->GetObjectGuid()];
+    state = BossProfileState();
+    state.name = profile.name;
+    state.mapId = profile.mapId;
+    state.entry = profile.entry;
+    state.bossGuid = pBoss ? pBoss->GetObjectGuid() : ObjectGuid();
+    state.gear = profile.gear;
+
+    std::string opening;
+    for (auto const& step : profile.opening)
+        opening += (opening.empty() ? "" : " ") + step;
+    char text[512];
+    snprintf(text, sizeof(text), "Boss profile %s ON (%s): pull %s, threat %s, curses %s, camp %s, gear %s, %u spots, opening: %s. "
+        "Next: .partybot boss go (or .partybot boss info / off).", profile.name.c_str(), how.c_str(), PullText(profile),
+        ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear),
+        uint32(profile.spots.size()), opening.empty() ? "none" : opening.c_str());
+    BossMessage(pLeader, text);
+    if (!problems.empty())
+        BossMessage(pLeader, "Profile lines ignored (fix the file): " + problems);
+    std::string const gear = ApplyProfileGear(pLeader, state);
+    if (!gear.empty())
+        BossMessage(pLeader, gear);
+}
+
+// The pull step of boss go (also after the sweep). False: reply = why not.
+static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile, Creature* pBoss, std::string& reply)
+{
+    if (!pBoss || !pBoss->IsAlive())
+    {
+        reply = "The boss is not here (dead or too far): no pull.";
+        return false;
+    }
+    if (pBoss->IsInCombat())
+    {
+        reply = std::string(pBoss->GetName()) + " is already fighting: no pull.";
+        return false;
+    }
+    switch (profile.pull)
+    {
+        case PB_BOSS_PULL_NONE:
+            reply = "Opening done; this profile has no pull (pull none).";
+            return true;
+        case PB_BOSS_PULL_HOSTILE:
+            reply = StartArmedPull(pLeader, pBoss, profile.pullSeconds, true);
+            return true;
+        default:
+            return StartGroupSpotPull(pLeader, pBoss, true, profile.pullSeconds, reply);
+    }
+}
+
+// World tick: activation near a boss, boss death, map change, opening waiting for the sweep.
+static void UpdateBossProfiles(uint32 diff)
+{
+    s_bossTimer += diff;
+    if (s_bossTimer < PB_BOSS_TICK)
+        return;
+    s_bossTimer = 0;
+
+    // Leaders: players with party bots (each checked once).
+    std::set<ObjectGuid> leaders = sPlayerBotMgr.GetPartyBotLeaders();
+    for (auto itr = s_bossStates.begin(); itr != s_bossStates.end(); ++itr)
+        leaders.insert(itr->first);
+
+    for (ObjectGuid const& leaderGuid : leaders)
+    {
+        Player* pLeader = ObjectAccessor::FindPlayer(leaderGuid);
+        auto const stateItr = s_bossStates.find(leaderGuid);
+        if (!pLeader || !pLeader->IsInWorld())
+        {
+            // Leader offline: the profile ends without messages (bots are gone with the leader).
+            if (stateItr != s_bossStates.end())
+            {
+                s_bossStates.erase(stateItr);
+                PartyBotAI::SetActiveBossProfile(leaderGuid, nullptr);
+            }
+            continue;
+        }
+
+        if (stateItr != s_bossStates.end())
+        {
+            BossProfileState& state = stateItr->second;
+            if (pLeader->GetMapId() != state.mapId)
+            {
+                DeactivateBossProfile(pLeader, "you left the map", false);
+                continue;
+            }
+            Creature* pBoss = GetStateBoss(pLeader, state);
+            if (!pBoss && state.bossGuid.IsEmpty())
+            {
+                // Activated by name from far away: take the boss once the leader is near him.
+                PartyBotBossProfile profile;
+                PartyBotAI::GetActiveBossProfile(leaderGuid, profile);
+                if ((pBoss = FindProfileBoss(pLeader, state.entry, std::max(profile.radius, 60.0f))))
+                    state.bossGuid = pBoss->GetObjectGuid();
+            }
+            if (!state.bossGuid.IsEmpty() && (!pBoss || !pBoss->IsAlive()))
+            {
+                if (pBoss && !pBoss->IsAlive())
+                    DeactivateBossProfile(pLeader, (std::string(pBoss->GetName()) + " is dead").c_str(), true);
+                else
+                    DeactivateBossProfile(pLeader, "boss gone", false);
+                continue;
+            }
+            if (state.goSweep)
+            {
+                PartyBotBossProfile profile;
+                PartyBotAI::GetActiveBossProfile(leaderGuid, profile);
+                std::string result;
+                PartyBotSweepState const sweep = PartyBotAI::GetSweepState(leaderGuid, result);
+                if (pBoss && pBoss->IsInCombat())
+                {
+                    state.goSweep = false;
+                    BossMessage(pLeader, std::string(pBoss->GetName()) + " started fighting during the opening: the planned pull is cancelled, the bots fight as usual.");
+                }
+                else if (sweep == PB_SWEEP_RUNNING)
+                {
+                    if (WorldTimer::getMSTimeDiffToNow(state.goStart) > PB_BOSS_GO_SWEEP_TIMEOUT)
+                    {
+                        state.goSweep = false;
+                        BossMessage(pLeader, "Sweep not done after 3 minutes: no pull. Check the rogues, then .partybot sweep stop and .partybot boss go again.");
+                    }
+                }
+                else if (sweep == PB_SWEEP_DONE)
+                {
+                    state.goSweep = false;
+                    std::string reply;
+                    StartProfilePull(pLeader, profile, pBoss, reply);
+                    BossMessage(pLeader, "Sweep done (" + result + "). " + reply);
+                }
+                else
+                {
+                    state.goSweep = false;
+                    BossMessage(pLeader, "Sweep incomplete (" + (result.empty() ? std::string("stopped") : result) +
+                        "): no pull. Wait for the devices, then .partybot boss go again (or select the boss and .partybot tankpull).");
+                }
+            }
+            continue;
+        }
+
+        // No active profile: automatic activation near a living boss with a profile on this map.
+        if (pLeader->IsTaxiFlying() || !pLeader->GetGroup())
+            continue;
+        auto const offItr = s_bossAutoOff.find(leaderGuid);
+        ObjectGuid const offGuid = offItr != s_bossAutoOff.end() ? offItr->second : ObjectGuid();
+        for (std::string const& name : PartyBotAI::ListBossProfiles(pLeader->GetMapId()))
+        {
+            PartyBotBossProfile profile;
+            std::string problems;
+            if (!PartyBotAI::LoadBossProfile(pLeader->GetMapId(), name, profile, problems))
+                continue;
+            Creature* pBoss = FindProfileBoss(pLeader, profile.entry, profile.radius);
+            if (!pBoss)
+            {
+                // Switched off by hand: auto again once the leader was away from that boss (or he is gone).
+                if (!offGuid.IsEmpty())
+                {
+                    Creature* pOff = pLeader->GetMap()->GetCreature(offGuid);
+                    if (!pOff || (pOff->GetEntry() == profile.entry && !pLeader->IsWithinDist(pOff, profile.radius + 10.0f)))
+                        s_bossAutoOff.erase(leaderGuid);
+                }
+                continue;
+            }
+            if (pBoss->GetObjectGuid() == offGuid)
+                continue;
+            char how[128];
+            snprintf(how, sizeof(how), "automatic, %s %.0f yd away", pBoss->GetName(), pLeader->GetDistance(pBoss, SizeFactor::None));
+            ActivateBossProfile(pLeader, profile, pBoss, how, problems);
+            break;
+        }
+    }
+}
+
+// .partybot boss [name] | off | info | go (22).
+bool ChatHandler::HandlePartyBotBossCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::string word;
+    if (char* arg = ExtractArg(&args))
+        word = arg;
+    std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    ObjectGuid const leaderGuid = pPlayer->GetObjectGuid();
+    auto const stateItr = s_bossStates.find(leaderGuid);
+    BossProfileState* pState = stateItr != s_bossStates.end() ? &stateItr->second : nullptr;
+    PartyBotBossProfile profile;
+    bool const active = pState && PartyBotAI::GetActiveBossProfile(leaderGuid, profile);
+
+    if (word == "off")
+    {
+        if (!active)
+        {
+            SendSysMessage("No boss profile is active.");
+            return true;
+        }
+        if (!pState->bossGuid.IsEmpty())
+            s_bossAutoOff[leaderGuid] = pState->bossGuid; // no automatic activation until you were away from him
+        DeactivateBossProfile(pPlayer, "boss off order", false);
+        return true;
+    }
+
+    if (word == "info")
+    {
+        if (!active)
+        {
+            std::string names;
+            for (auto const& name : PartyBotAI::ListBossProfiles(pPlayer->GetMapId()))
+                names += (names.empty() ? "" : ", ") + name;
+            PSendSysMessage("No boss profile is active. Profiles on this map: %s.", names.empty() ? "none" : names.c_str());
+            return true;
+        }
+        Creature* pBoss = GetStateBoss(pPlayer, *pState);
+        std::string opening;
+        for (auto const& step : profile.opening)
+            opening += (opening.empty() ? "" : " ") + step;
+        std::string spots;
+        for (auto const& spot : profile.spots)
+            spots += (spots.empty() ? "" : ", ") + spot.name;
+        bool const userMainTank = IsLeaderMainTank(pPlayer);
+        char line[512];
+        snprintf(line, sizeof(line), "Boss profile %s (file %s): entry %u, %s, auto radius %.0f yd.", profile.name.c_str(),
+            PartyBotAI::GetBossProfileFile(profile.mapId, profile.name).c_str(), profile.entry,
+            pBoss ? (std::string(pBoss->GetName()) + (pBoss->IsInCombat() ? " fighting, " : " idle, ") +
+                std::to_string(uint32(pPlayer->GetDistance(pBoss, SizeFactor::None))) + " yd away").c_str() : "boss not seen yet",
+            profile.radius);
+        SendSysMessage(line);
+        snprintf(line, sizeof(line), "Opening: %s. Pull: %s%s. Threat: %s. Curses %s, camp %s, gear %s.",
+            opening.empty() ? "none" : opening.c_str(), PullText(profile),
+            userMainTank && profile.pull != PB_BOSS_PULL_NONE ? " (you are main tank: no bot pull, timer from your first hit)" : "",
+            ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear));
+        SendSysMessage(line);
+        PSendSysMessage("Spots: %s.", spots.empty() ? "none (.partybot spot save <name>)" : spots.c_str());
+        for (auto const& note : profile.notes)
+            PSendSysMessage("Note: %s", note.c_str());
+        if (pState->goSweep)
+            SendSysMessage("Boss go: waiting for the sweep, then the pull.");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: info %s: opening %s, pull %s, threat %s, curses %s, camp %s, gear %s, spots %s",
+            pPlayer->GetName(), profile.name.c_str(), opening.empty() ? "none" : opening.c_str(), PullText(profile),
+            ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear),
+            spots.empty() ? "none" : spots.c_str());
+        return true;
+    }
+
+    if (word == "go")
+    {
+        if (!active)
+        {
+            SendSysMessage("No boss profile is active: come near the boss, or .partybot boss <name>.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        if (pPlayer->IsGameMaster())
+        {
+            SendSysMessage("Turn GM mode off first (.gm off): enemies ignore a GM, so the opening would not match a real run.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        Creature* pBoss = GetStateBoss(pPlayer, *pState);
+        if (!pBoss || !pBoss->IsAlive())
+        {
+            SendSysMessage("The boss is not near (or dead): come closer first.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        if (pBoss->IsInCombat())
+        {
+            PSendSysMessage("%s is already fighting.", pBoss->GetName());
+            SetSentErrorMessage(true);
+            return false;
+        }
+        pState->goSweep = false;
+        std::string const gear = ApplyProfileGear(pPlayer, *pState); // bots added or revived since the activation
+        if (!gear.empty())
+            SendSysMessage(gear.c_str());
+
+        std::string done;
+        for (auto const& step : profile.opening)
+        {
+            if (step == "comestay")
+            {
+                for (auto const& bot : GetLeaderBots(pPlayer))
+                    bot.second->OrderHoldSpot(pPlayer->GetMapId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ());
+                done += "bots come to you and stay; ";
+            }
+            else if (step == "stealth")
+            {
+                uint32 rogues = 0;
+                for (auto const& bot : GetLeaderBots(pPlayer))
+                    if (bot.first->GetClass() == CLASS_ROGUE)
+                    {
+                        bot.second->SetStealthOrder(true);
+                        ++rogues;
+                    }
+                done += std::to_string(rogues) + " rogue(s) stealth; ";
+            }
+            else if (step == "sweep")
+            {
+                std::string const text = PartyBotAI::StartSweep(pPlayer);
+                if (!text.empty() && text[0] == '!')
+                {
+                    if (text.find("No armed device") == std::string::npos)
+                    {
+                        PSendSysMessage("%sOpening stopped at the sweep: %s", done.c_str(), text.c_str() + 1);
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: boss go stopped at the sweep: %s", pPlayer->GetName(), text.c_str() + 1);
+                        SetSentErrorMessage(true);
+                        return false;
+                    }
+                    done += "no armed device to disarm; ";
+                }
+                else
+                {
+                    pState->goSweep = true;
+                    pState->goStart = WorldTimer::getMSTime();
+                    done += "sweep starts (" + text + "); ";
+                }
+            }
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: boss go %s: %s", pPlayer->GetName(), profile.name.c_str(),
+            done.empty() ? "no opening steps" : done.c_str());
+        if (pState->goSweep)
+        {
+            PSendSysMessage("Boss go: %sthe pull (%s) follows once the sweep is done.", done.c_str(), PullText(profile));
+            return true;
+        }
+        std::string reply;
+        bool const ok = StartProfilePull(pPlayer, profile, pBoss, reply);
+        PSendSysMessage("Boss go: %s%s", done.c_str(), reply.c_str());
+        if (!ok)
+            SetSentErrorMessage(true);
+        return ok;
+    }
+
+    // .partybot boss [name]: activate (also reloads the file of the active one). No name: the selected
+    // creature's profile on this map; a selected boss without one gets a new profile.
+    std::string name = word;
+    Creature* pSelected = nullptr;
+    if (Unit* pUnit = GetSelectedUnit())
+        pSelected = pUnit->ToCreature();
+    std::vector<std::string> const names = PartyBotAI::ListBossProfiles(pPlayer->GetMapId());
+    if (name.empty() && pSelected)
+    {
+        for (auto const& candidate : names)
+        {
+            PartyBotBossProfile loaded;
+            std::string ignored;
+            if (PartyBotAI::LoadBossProfile(pPlayer->GetMapId(), candidate, loaded, ignored) && loaded.entry == pSelected->GetEntry())
+            {
+                name = candidate;
+                break;
+            }
+        }
+        if (name.empty())
+        {
+            // New profile for the selected boss: name = its first name word, lower case (Broodlord Lashlayer -> broodlord).
+            std::string first = pSelected->GetName();
+            first = first.substr(0, first.find(' '));
+            first.erase(std::remove_if(first.begin(), first.end(), [](char c) { return !std::isalnum(uint8(c)); }), first.end());
+            std::transform(first.begin(), first.end(), first.begin(), ::tolower);
+            if (first.empty() || std::find(names.begin(), names.end(), first) != names.end())
+                first += std::to_string(pSelected->GetEntry());
+            PartyBotBossProfile created;
+            created.name = first;
+            created.mapId = pPlayer->GetMapId();
+            created.entry = pSelected->GetEntry();
+            uint8 stop = 0, start = 0;
+            if (sPlayerBotMgr.GetThreatCap(stop, start))
+            {
+                created.capStop = stop;
+                created.capStart = start;
+            }
+            else
+                created.threat = PB_THREAT_OFF;
+            if (!PartyBotAI::WriteBossProfile(created))
+            {
+                SendSysMessage("Could not write the new profile file (server folder\\bosses).");
+                SetSentErrorMessage(true);
+                return false;
+            }
+            PSendSysMessage("New boss profile %s for %s (file %s), default settings. Save its spots with .partybot spot save <name>.",
+                created.name.c_str(), pSelected->GetName(), PartyBotAI::GetBossProfileFile(created.mapId, created.name).c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: new profile %s for %s", pPlayer->GetName(), created.name.c_str(),
+                CombatBotBaseAI::GetLogName(pSelected).c_str());
+            name = created.name;
+        }
+    }
+    else if (name.empty())
+    {
+        if (active)
+        {
+            char info[] = "info";
+            return HandlePartyBotBossCommand(info);
+        }
+        std::string list;
+        for (auto const& candidate : names)
+            list += (list.empty() ? "" : ", ") + candidate;
+        PSendSysMessage("Usage: .partybot boss [name] | go | info | off. Select a boss (or give a name) to switch its profile on. Profiles on this map: %s.",
+            list.empty() ? "none" : list.c_str());
+        return true;
+    }
+    else
+    {
+        // A name: exact, else the only profile starting with it.
+        if (std::find(names.begin(), names.end(), name) == names.end())
+        {
+            std::vector<std::string> matches;
+            for (auto const& candidate : names)
+                if (candidate.compare(0, name.size(), name) == 0)
+                    matches.push_back(candidate);
+            if (matches.size() != 1)
+            {
+                std::string list;
+                for (auto const& candidate : names)
+                    list += (list.empty() ? "" : ", ") + candidate;
+                PSendSysMessage("No single boss profile \"%s\" on this map. Profiles here: %s.", name.c_str(), list.empty() ? "none" : list.c_str());
+                SetSentErrorMessage(true);
+                return false;
+            }
+            name = matches.front();
+        }
+    }
+
+    PartyBotBossProfile loaded;
+    std::string problems;
+    if (!PartyBotAI::LoadBossProfile(pPlayer->GetMapId(), name, loaded, problems))
+    {
+        PSendSysMessage("Could not read %s.", PartyBotAI::GetBossProfileFile(pPlayer->GetMapId(), name).c_str());
+        SetSentErrorMessage(true);
+        return false;
+    }
+    Creature* pBoss = pSelected && pSelected->GetEntry() == loaded.entry ? pSelected : FindProfileBoss(pPlayer, loaded.entry, std::max(loaded.radius, 60.0f));
+    ActivateBossProfile(pPlayer, loaded, pBoss, pBoss ? "by command" : "by command; boss not near yet", problems);
     return true;
 }
 

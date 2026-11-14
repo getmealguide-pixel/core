@@ -107,6 +107,47 @@ struct PartyBotDevice
     float stagingDistance;    // sweep order: nearest to staging first (trap 1)
 };
 
+// Task 22 boss profiles: one plain text file per boss in the server folder, bosses\<map>_<name>.txt
+// (user-editable). The leader's active profile replaces the map's spots and the global threat cap.
+enum PartyBotBossPull : uint8
+{
+    PB_BOSS_PULL_NONE,                    // .partybot boss go runs the opening only
+    PB_BOSS_PULL_TANK,                    // tank pull from the "pull" spot (tankpull), others wait the timer
+    PB_BOSS_PULL_HOSTILE,                 // event boss: tanks on their spots, timer starts when he fights
+};
+enum PartyBotThreatMode : uint8
+{
+    PB_THREAT_CAP,                        // stop% / start% of the best backup tank, hold while he is off a tank
+    PB_THREAT_OFFTANK,                    // only hold while the boss is off a tank (or not in its melee)
+    PB_THREAT_OFF,
+};
+enum PartyBotGearSwap : uint8
+{
+    PB_GEAR_SWAP_NONE,
+    PB_GEAR_SWAP_ONYXIA,                  // Onyxia Scale Cloak only
+    PB_GEAR_SWAP_FR,                      // every slot: the owned piece with the most fire resistance
+};
+
+struct PartyBotBossProfile
+{
+    std::string name;                     // file name part after "<map>_" (lower case)
+    uint32 mapId = 0;
+    uint32 entry = 0;                     // boss creature entry
+    float radius = 60.0f;                 // leader this close (same floor): automatic activation; 0 = never
+    std::vector<std::string> opening;     // .partybot boss go steps before the pull: comestay, stealth, sweep
+    PartyBotBossPull pull = PB_BOSS_PULL_TANK;
+    uint32 pullSeconds = 10;              // pull timer of the others
+    PartyBotThreatMode threat = PB_THREAT_CAP;
+    uint8 capStop = 80, capStart = 60;
+    bool curses = true;                   // warlock boss curses (20b)
+    bool camp = true;                     // sweep rogue camps the device that reaches a role spot (20b)
+    PartyBotGearSwap gear = PB_GEAR_SWAP_NONE;
+    std::vector<PartyBotSpot> spots;
+    std::vector<std::string> notes;
+};
+
+enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
+
 struct PlayerPremadeSpecTemplate;
 
 class PartyBotAI : public CombatBotBaseAI
@@ -185,7 +226,9 @@ public:
     void ClearOrderedTarget();
     // Pull timer for damage dealers: they hold still until it ends; a bot with a CC mark first
     // walks into range of the marked enemy and crowd-controls it. Any new order ends the wait.
-    void StartPullWait(uint32 duration, bool toRoleSpot = false); // toRoleSpot: tank pull, walk to the role spot when over
+    // toRoleSpot: tank pull, walk to the role spot when over. armedBossGuid (22): the timer only starts
+    // once that boss fights (user main tank, event boss); until then the bot waits.
+    void StartPullWait(uint32 duration, bool toRoleSpot = false, ObjectGuid armedBossGuid = ObjectGuid());
     void EndPullWait(char const* why);
     bool IsPullWaiting() const { return m_pullWaitDuration != 0; }
     void UpdatePullWait();
@@ -275,9 +318,36 @@ public:
     void SayInParty(std::string const& text) const;
 
     // 20a saved spots (.partybot spot save|clear|info) and devices (.partybot devices, .partybot sweep).
+    // 22: with an active boss profile on that map the spots are the profile's (saved into its file),
+    // else the map's (spots_map<id>.txt).
     static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z); // false = file error
-    static bool ClearSpot(uint32 mapId, std::string const& name);       // "all" clears every spot of the map
-    static std::vector<PartyBotSpot> GetSpots(uint32 mapId);
+    static bool ClearSpot(Player* pLeader, std::string const& name);    // "all" clears every spot
+    static std::vector<PartyBotSpot> GetSpots(ObjectGuid leaderGuid, uint32 mapId);
+    static std::string GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId); // "boss profile x" / "map 469"
+    // 22 boss profiles (see PartyBotBossProfile). Load: false = no such file; problems = lines ignored.
+    static std::string GetBossProfileFile(uint32 mapId, std::string const& name);
+    static bool LoadBossProfile(uint32 mapId, std::string const& name, PartyBotBossProfile& profile, std::string& problems);
+    static bool WriteBossProfile(PartyBotBossProfile const& profile);
+    static std::vector<std::string> ListBossProfiles(uint32 mapId);
+    static bool GetActiveBossProfile(ObjectGuid leaderGuid, PartyBotBossProfile& profile);
+    static void SetActiveBossProfile(ObjectGuid leaderGuid, PartyBotBossProfile const* pProfile); // nullptr = none
+    static bool SetActiveBossThreat(ObjectGuid leaderGuid, PartyBotThreatMode mode, uint8 stop, uint8 start); // false: none / file error
+    // Settings for the bots of a leader: active profile, else the defaults (threatcap.txt, curses, camp on).
+    static PartyBotThreatMode GetBossThreatMode(ObjectGuid leaderGuid, uint8& stopPct, uint8& startPct);
+    static bool HasActiveBossProfile(ObjectGuid leaderGuid);
+    static bool GetBossCurses(ObjectGuid leaderGuid);
+    static bool GetBossCamp(ObjectGuid leaderGuid);
+    ObjectGuid GetLeaderGuid() const { return m_leaderGuid; }
+    // 22 profile gear swap: the bot puts on the pieces chosen for the swap (test gear levels fill missing
+    // ones from the DB first) and remembers the exact items it took off; restore puts those back.
+    // Both return a short result for the leader's chat line (empty = nothing to do).
+    std::string ApplyGearSwap(PartyBotGearSwap swap, bool testFill);
+    std::string RestoreGearSwap(char const* why);
+    bool HasGearSwap() const { return !m_gearSwapOriginals.empty(); }
+    // 22 hostile pull: the main tank holds its spot and grabs the boss as soon as he fights.
+    void StartHostilePull(Unit* pBoss);
+    // 22 boss profile off: waits for a boss that has not fought yet end (armed timer, hostile pull, off-tank hold).
+    void CancelBossOpening(char const* why);
     static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: nearest to staging first
     static bool IsDisarmableDevice(GameObject const* pGo);
     static bool IsDeviceUp(GameObject const* pGo);
@@ -286,6 +356,7 @@ public:
     // assignment text for the leader, or an error text starting with '!'.
     static std::string StartSweep(Player* pLeader);
     static void StopSweep(Player* pLeader, bool endCamps = true); // a new sweep keeps device camps
+    static PartyBotSweepState GetSweepState(ObjectGuid leaderGuid, std::string& result); // 22: result of the last sweep
     bool HasDeviceJob() const { return !m_deviceQueue.empty() || m_deviceReturning; }
     void AddDeviceToSweep(ObjectGuid guid, uint32 dbGuid);
     void ClearDeviceJob(char const* why);
@@ -510,6 +581,9 @@ public:
     uint32 m_moveOrderTime = 0;                  // when the last move order came (for the reaction log)
     uint32 m_pullWaitStart = 0;                  // pull timer start (ms)
     uint32 m_pullWaitDuration = 0;               // pull timer length (ms), 0 = not waiting
+    ObjectGuid m_pullWaitArmedGuid;              // 22: timer starts once this boss fights (empty = running)
+    ObjectGuid m_hostilePullGuid;                // 22: main tank grabs this boss once he fights (empty = none)
+    std::map<uint8, ObjectGuid> m_gearSwapOriginals; // 22: equipment slot -> item worn before the swap
     uint32 m_healerPullCCStart = 0;              // healer: pull order time (CC marks at once)
     uint32 m_healerPullCCDuration = 0;           // healer: pull timer length (ms), 0 = none
     bool m_groupFighting = false;                // a group member nearby is attacked, this bot not yet

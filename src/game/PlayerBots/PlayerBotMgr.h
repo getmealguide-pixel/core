@@ -10,6 +10,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 class PlayerBotAI;
@@ -121,6 +122,7 @@ class PlayerBotMgr
         // (server working folder), so it survives restarts.
         void SetThreatCap(uint8 stopPct, uint8 startPct);
         bool GetThreatCap(uint8& stopPct, uint8& startPct);
+        std::set<ObjectGuid> GetPartyBotLeaders() const;   // 22: players that lead party bots
 
         uint32 GenBotAccountId() { return ++m_maxAccountId; }
         PlayerBotStats& GetStats(){ return m_stats; }
