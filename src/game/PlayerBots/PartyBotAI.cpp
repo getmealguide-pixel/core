@@ -209,6 +209,7 @@ enum PartyBotSpells
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
+#define PB_DEATH_LOG_HITS 4          // 23: hits kept for the death log
 #define PB_OT_HOLD_HIGH 0.9f         // 23: off-tank stops attacking at this share of the holding tank's boss threat
 #define PB_OT_HOLD_LOW 0.8f          // 23: ... and attacks again below this share
 #define PB_OT_WAIT_MAX 25            // 23: profile otwait limit (s), below PB_OT_DELAY_TIMEOUT
@@ -2263,8 +2264,12 @@ void PartyBotAI::UpdateDiagnostics()
         if (!alive)
         {
             Unit const* pKiller = me->GetMap()->GetUnit(m_diagLastAttackerGuid);
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: dies (enemy last on it: %s)", me->GetName(),
-                pKiller ? GetLogName(pKiller).c_str() : "unknown");
+            std::string hits;
+            for (auto const& hit : m_diagLastHits)
+                hits += (hits.empty() ? "" : " | ") + hit;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: dies (enemy last on it: %s; last hits: %s)", me->GetName(),
+                pKiller ? GetLogName(pKiller).c_str() : "unknown", hits.empty() ? "none" : hits.c_str());
+            m_diagLastHits.clear();
         }
         m_diagAlive = alive;
         m_diagLastAttackerGuid.Clear();
@@ -4413,6 +4418,19 @@ bool PartyBotAI::CastGroupHeal()
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: %s on %s (%u hurt below %.0f%%)", me->GetName(),
         pSpell->SpellName[0].c_str(), pTarget->GetName(), hurt, healPct);
     return true;
+}
+
+// 23 (user 2026-11-15): the last few hits a bot took, for the death log (which spell, from whom, how much).
+void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const* pSpell)
+{
+    if (!me || !pAttacker)
+        return;
+    char hit[160];
+    snprintf(hit, sizeof(hit), "%s %s %u (health %u)", pAttacker == me ? "self" : pAttacker->GetName(),
+        pSpell ? pSpell->SpellName[0].c_str() : "melee", damage, me->GetHealth() > damage ? me->GetHealth() - damage : 0);
+    m_diagLastHits.push_back(hit);
+    if (m_diagLastHits.size() > PB_DEATH_LOG_HITS)
+        m_diagLastHits.pop_front();
 }
 
 Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const

@@ -23,6 +23,7 @@
 #include "Pet.h"
 #include "Totem.h"
 #include "Player.h"
+#include "PlayerBotAI.h"
 #include "Log.h"
 #include "Opcodes.h"
 #include "WorldPacket.h"
@@ -692,6 +693,11 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
                 static_cast<Player*>(pVictim)->SetStandState(UNIT_STAND_STATE_STAND);
         }
     }
+
+    // Project 23: party bots keep their last hits for the death log ("[Brain] X: dies ... last hits").
+    if (damage && pVictim->IsPlayer())
+        if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(static_cast<Player*>(pVictim)->AI()))
+            pBotAI->OnDamageTaken(this, damage, spellProto);
 
     auto ShouldEnterCombat = [&]()
     {

@@ -41,6 +41,7 @@ class PlayerBotAI: public PlayerAI
         virtual void OnPacketReceived(WorldPacket const* /*packet*/) {} // server has sent a packet to this session
         void UpdateAI(uint32 const /*diff*/) override; // Handle delayed teleports
         virtual void OnPlayerLogin() {}
+        virtual void OnDamageTaken(Unit* /*pAttacker*/, uint32 /*damage*/, SpellEntry const* /*pSpell*/) {} // 23: death-cause log
         virtual void BeforeAddToMap(Player* player) {} // me=nullptr at call
         // Helpers
         // gender: GENDER_MALE / GENDER_FEMALE, anything else = random (ignored when cloning).

@@ -18,6 +18,7 @@
 #define MANGOS_PARTYBOTAI_H
 
 #include "CombatBotBaseAI.h"
+#include <deque>
 #include "Group.h"
 #include "ObjectAccessor.h"
 
@@ -427,6 +428,7 @@ public:
     void StartOffTankDelay(Unit* pBoss, bool walkNow = false); // walkNow (23 hostile pull): to the slot spot at once
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
     bool UpdateOffTankThreatHold();               // 23: true while an off-tank stays under the holding tank's threat
+    void OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const* pSpell) override;
     void FaceBossOnSpot();                        // 23: on its spot, no target: face the active profile's boss
     void ReleaseOffTankHold(char const* why);
     // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.
@@ -613,6 +615,7 @@ public:
     bool m_roleSpotLeash = false;                // 20b: melee may step out of the role spot to hit
     bool m_leashSteppedOut = false;              // 20b: logged step-out (reset on return)
     ObjectGuid m_otDelayBossGuid;                // 20b: off-tank waits for the main tank's threat (empty = no)
+    std::deque<std::string> m_diagLastHits;      // 23: last hits taken (death log)
     ObjectGuid m_otThreatHoldGuid;               // 23: boss this off-tank holds back on (threat near the holder's)
     bool m_hostilePullWasFriendly = false;        // 23: hostile-pull boss was friendly at boss go (grab when hostile)
     ObjectGuid m_faceBossGuid;                   // 23: boss a bot on its spot faces (cached)
