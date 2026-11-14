@@ -1804,6 +1804,34 @@ bool ChatHandler::HandlePartyBotRaidCommand(char* args)
     return true;
 }
 
+// .partybot wait <seconds>: every damage dealer bot stops attacking and stands for that long (also in a
+// fight, to let the tank build threat); healers and tanks keep going.
+bool ChatHandler::HandlePartyBotWaitCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    uint32 seconds = 0;
+    if (!ExtractUInt32(&args, seconds) || seconds < 1 || seconds > 120)
+    {
+        SendSysMessage("Usage: .partybot wait <seconds 1-120>");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    uint32 count = 0;
+    if (Group* pGroup = pPlayer->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = GetCommandedPartyBotAI(pMember))
+                    if ((pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS) && !pAI->IsCamping())
+                    {
+                        pMember->AttackStop(true);
+                        pAI->StartPullWait(seconds * IN_MILLISECONDS);
+                        ++count;
+                    }
+    PSendSysMessage("%u damage dealer(s) wait %u s.", count, seconds);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: wait %u s for %u damage dealer(s)", pPlayer->GetName(), seconds, count);
+    return true;
+}
+
 // .partybot stealth [off]: every rogue bot in the group gets stealthed (Vanish in combat) and attacks
 // nothing until "off", an attack order or the walk to its role spot after a tank pull.
 bool ChatHandler::HandlePartyBotStealthCommand(char* args)

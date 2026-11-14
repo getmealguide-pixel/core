@@ -425,9 +425,17 @@ bool PartyBotAI::ShouldAutoRevive() const
     return alivePlayerNearby;
 }
 
+static Creature* FindWorldBossNear(WorldObject const* pObj, float range);
+
 bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpellEntry) const
 {
     if (!CombatBotBaseAI::CanTryToCastSpell(pTarget, pSpellEntry))
+        return false;
+
+    // 20b: no damaging area spells on or beside a boss unless "aoe on" (forced): Arcane Explosion and
+    // co. on whelps next to Broodlord pulled him off the tanks. Tanks keep their shouts; heals stay.
+    if (m_aoeMode != PB_AOE_FORCED && m_role != ROLE_TANK && pSpellEntry->IsAreaOfEffectSpell() &&
+        !pSpellEntry->IsPositiveSpell() && FindWorldBossNear(pTarget ? pTarget : me, 15.0f))
         return false;
 
     // Holding position or stacked: no spells that move the caster (Charge, Intercept, Feral Charge, Blink).
@@ -5644,14 +5652,39 @@ bool PartyBotAI::UpdateCampJob()
         return false;
     }
     SetActiveLayer(PB_LAYER_ENCOUNTER);
+    if (me->GetVictim())
+        me->AttackStop(true);
+
+    // Until the boss is on a tank the camper waits at staging: a boss being pulled attacks the nearest
+    // player, stealthed or not (01:03 test: the camper at trap 3 became his first target).
+    Creature* pBoss = FindWorldBossNear(pGo, 60.0f);
+    bool const bossOnTank = pBoss && pBoss->IsInCombat() && pBoss->GetVictim() &&
+        GetSlotOf(GetTankSlots(), pBoss->GetVictim()) != PB_TANK_SLOT_NONE;
+    if (pBoss && !bossOnTank)
+    {
+        std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
+        if (PartyBotSpot const* pStaging = FindSpot(spots, PB_STAGING_SPOT))
+            if (me->GetDistance(pStaging->x, pStaging->y, pStaging->z, SizeFactor::None) > PB_STAGING_REACHED)
+            {
+                if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+                    me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+                return true;
+            }
+        if (me->IsMoving())
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle();
+        }
+        return true;
+    }
+
     if (IsDeviceUp(pGo))
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: camped device %u re-armed, disarms it", me->GetName(), m_campDbGuid);
         AddDeviceToSweep(m_campGuid, m_campDbGuid);
         return true;
     }
-    if (me->GetVictim())
-        me->AttackStop(true);
     SpellEntry const* pStealth = m_spells.rogue.pStealth;
     if (pStealth && !me->HasAura(pStealth->Id) && !me->IsInCombat() && CanTryToCastSpell(me, pStealth) &&
         DoCastSpell(me, pStealth) == SPELL_CAST_OK)
@@ -5875,12 +5908,12 @@ void PartyBotAI::EndSpotPull(char const* why, bool failed)
                 if (Player* pMember = itr->getSource())
                     if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
                     {
-                        bool const toRoleSpot = pAI->m_pullWaitToRoleSpot;
+                        // Fight on (boss went for someone else): the pull timer keeps running (user
+                        // 2026-11-14: ending it let 37 DPS start 3 s in); the tanks go to grab.
+                        if (fightOn)
+                            continue;
                         pAI->EndPullWait(tank ? "tank pull failed" : "hunter pull failed");
-                        if (toRoleSpot && fightOn)
-                            pAI->GoToRoleSpot();
-                        if (!fightOn)
-                            pAI->ReleaseOffTankHold("pull failed, no fight");
+                        pAI->ReleaseOffTankHold("pull failed, no fight");
                     }
         if (tank && fightOn)
             GoToRoleSpot();
