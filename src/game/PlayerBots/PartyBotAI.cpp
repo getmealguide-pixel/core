@@ -3750,7 +3750,7 @@ std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
     {
         // Test characters: test pieces at any gear level; on "fr" other gear levels' pieces in the bags are
         // ignored ("onyxia" names its cloak: an owned one is used at any gear level).
-        std::set<uint32> const excluded = GetOtherGearLevelItems(pPlayer->GetClass(), gearLevel);
+        std::set<uint32> const excluded = GetOtherGearLevelItems(pPlayer->GetClass(), role, gearLevel);
         tool.ApplyGearSwap(swap, true, gearLevel, swap == PB_GEAR_SWAP_FR ? &excluded : nullptr, &detail);
     }
     {
@@ -6266,23 +6266,23 @@ std::set<uint32> PartyBotAI::GetFireTestItems(uint8 playerClass, CombatBotRoles 
     return items;
 }
 
-std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, uint8 gearLevel)
+std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
 {
     uint8 const maxLevel = uint8(sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL));
-    // 21b: outfits + test pieces of EVERY role of the class: other gear levels' items are excluded unless this
-    // gear level uses them too (a gear level 1 dps must not put on its gear level 2 tank outfit's Molten
-    // Core/Onyxia pieces from the bags; any role's pieces of its own gear level are fine).
+    // 21b: outfits of EVERY role of the class: other gear levels' outfit items are excluded unless this gear level
+    // uses them too (a gear level 1 dps must not put on its gear level 2 tank outfit's Molten Core/Onyxia pieces
+    // from the bags). FR test pieces: only the own role's set of this gear level (a dps never puts on the tank FR
+    // set lying in its bags; user: only tanks wear heavy FR).
     static CombatBotRoles const s_roles[] = { ROLE_TANK, ROLE_HEALER, ROLE_MELEE_DPS, ROLE_RANGE_DPS };
-    std::set<uint32> mine, others;
+    std::set<uint32> mine = GetFireTestItems(playerClass, role, gearLevel), others;
     for (uint8 level = 1; level <= 9; ++level)
         for (CombatBotRoles const anyRole : s_roles)
         {
-            std::set<uint32>& into = level == gearLevel ? mine : others;
             for (uint32 itemId : GetFireTestItems(playerClass, anyRole, level))
-                into.insert(itemId);
+                others.insert(itemId);
             if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, anyRole, maxLevel, level))
                 for (auto const& item : pOutfit->items)
-                    into.insert(item.itemId);
+                    (level == gearLevel ? mine : others).insert(item.itemId);
         }
     for (uint32 itemId : mine)
         others.erase(itemId);
