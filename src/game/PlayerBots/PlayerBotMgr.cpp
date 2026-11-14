@@ -1526,11 +1526,12 @@ static std::string DescribeDevicesReaching(std::vector<PartyBotDevice> const& de
 }
 
 // .partybot spot save <name> [close | x y] | run <name>[+<name>..] <yards> | run stop | clear <name|all> |
-// info (20a): named spots of the current map in spots_map<id>.txt (or the active boss profile), at the
+// go | info (20a): named spots of the current map in spots_map<id>.txt (or the active boss profile), at the
 // leader's position or at x y (ground found under x y, searched down from just above the leader's height,
 // so a spot near a boss needs no walk there). "staging" is where the raid waits; info shows the devices
 // that reach each spot and each walk from staging. 23a: close = the spot's bots stand around it
-// PB_SPOT_CLOSE_SPACING apart; run = record one point per bot of those spots while running (spread).
+// PB_SPOT_CLOSE_SPACING apart; run = record one point per bot of those spots while running (spread);
+// go = every bot walks to its own place on its role spot now.
 bool ChatHandler::HandlePartyBotSpotCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1603,6 +1604,31 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
         PSendSysMessage("Spot %s (%s) saved in %s at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
             close ? "close" : "stacked", PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(), x, y, z,
             pPlayer->GetPositionZ(), DescribeDevicesReaching(devices, name).c_str());
+        return true;
+    }
+    // 23a: every bot of the group walks to its role spot now (its own close/spread point) and holds it,
+    // as after a pull timer; .partybot follow ends it. Shows the spots before a fight.
+    if (action == "go")
+    {
+        std::string sent, without;
+        if (Group* pGroup = pPlayer->GetGroup())
+        {
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            {
+                Player* pMember = itr->getSource();
+                PartyBotAI* pAI = pMember ? GetCommandedPartyBotAI(pMember) : nullptr;
+                if (!pAI || !pMember->IsAlive())
+                    continue;
+                pAI->GoToRoleSpot();
+                std::string& list = pAI->m_roleSpotName.empty() ? without : sent;
+                list += (list.empty() ? "" : ", ") + std::string(pMember->GetName());
+            }
+        }
+        PSendSysMessage("Spot go: %s walk to their spots (%s).%s%s", sent.empty() ? "no bot" : sent.c_str(),
+            PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(),
+            without.empty() ? "" : " No spot (follow as before): ", without.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot go -> %s; no spot: %s", pPlayer->GetName(),
+            sent.empty() ? "nobody" : sent.c_str(), without.empty() ? "none" : without.c_str());
         return true;
     }
     if (action == "run" && name == "stop")
