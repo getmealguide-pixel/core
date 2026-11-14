@@ -1786,6 +1786,7 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pBot->AI());
         pAI->RestoreGearSwap("new gear level"); // 22: the outfit replaces what is worn; originals first
         pAI->EquipRoleGear(uint8(level));
+        pAI->RemoveOtherLevelFireTestItems(uint8(level)); // 24d
         // Same follow-up as a level-up regear: max weapon skills for new weapon types, spell data
         // (ranged weapon type), quiver/pouch and ammo for a bow <-> gun change.
         pBot->UpdateSkillsToMaxSkillsForLevel();
@@ -3237,7 +3238,7 @@ static std::string ApplyProfileGear(Player* pLeader, BossProfileState& state)
             dead += (dead.empty() ? "" : ", ") + std::string(bot.first->GetName());
             continue;
         }
-        std::string const result = bot.second->ApplyGearSwap(state.gear, testFill);
+        std::string const result = bot.second->ApplyGearSwap(state.gear, testFill, CombatBotBaseAI::GetDefaultGearLevel());
         state.gearDone.insert(bot.first->GetObjectGuid());
         if (result == "ok")
             ++changed;

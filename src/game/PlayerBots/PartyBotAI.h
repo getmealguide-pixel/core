@@ -341,8 +341,15 @@ public:
     // 22 profile gear swap: the bot puts on the pieces chosen for the swap (test gear levels fill missing
     // ones from the DB first) and remembers the exact items it took off; restore puts those back.
     // Both return a short result for the leader's chat line (empty = nothing to do).
-    // pDetail (24b): the full result line (also logged).
-    std::string ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std::string* pDetail = nullptr);
+    // pDetail (24b): the full result line (also logged). gearLevel (24d) picks the test set; pExcluded: item
+    // entries never put on (the player's other gear levels).
+    std::string ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint8 gearLevel, std::set<uint32> const* pExcluded = nullptr,
+        std::string* pDetail = nullptr);
+    // 24d: FR/Onyxia test pieces of a gear level for a role; items of the other gear levels (outfits + test pieces)
+    // that this level does not use; bots dropping other levels' test pieces (".partybot gear N").
+    static std::set<uint32> GetFireTestItems(uint8 gearLevel, CombatBotRoles role);
+    static std::set<uint32> GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
+    void RemoveOtherLevelFireTestItems(uint8 gearLevel);
     std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);
     bool HasGearSwap() const { return !m_gearSwapOriginals.empty(); }
     // 22 hostile pull: the main tank holds its spot and grabs the boss as soon as he fights.

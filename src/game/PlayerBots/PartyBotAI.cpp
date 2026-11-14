@@ -3688,6 +3688,7 @@ void PartyBotAI::RespecForRole()
 static std::mutex s_playerSwapMutex;
 static std::map<ObjectGuid, std::map<uint8, ObjectGuid>> s_playerSwaps;
 static std::map<ObjectGuid, CombatBotRoles> s_playerSetupRoles;
+static std::map<ObjectGuid, uint8> s_playerSetupLevels;             // 24d: gear level of the last .partybot me
 
 static bool PlayerHasGearSwap(ObjectGuid guid)
 {
@@ -3695,10 +3696,11 @@ static bool PlayerHasGearSwap(ObjectGuid guid)
     return s_playerSwaps.count(guid) != 0;
 }
 
-static void SetPlayerSetupRole(ObjectGuid guid, CombatBotRoles role)
+static void SetPlayerSetupRole(ObjectGuid guid, CombatBotRoles role, uint8 gearLevel)
 {
     std::lock_guard<std::mutex> lock(s_playerSwapMutex);
     s_playerSetupRoles[guid] = role;
+    s_playerSetupLevels[guid] = gearLevel;
 }
 
 std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
@@ -3707,12 +3709,16 @@ std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
         return "!You are dead (items cannot be changed). Nothing was changed.";
     ObjectGuid const guid = pPlayer->GetObjectGuid();
     CombatBotRoles role = ROLE_INVALID;
+    uint8 gearLevel = GetDefaultGearLevel(); // without a .partybot me: the bots' gear level
     std::map<uint8, ObjectGuid> record;
     {
         std::lock_guard<std::mutex> lock(s_playerSwapMutex);
         auto const roleItr = s_playerSetupRoles.find(guid);
         if (roleItr != s_playerSetupRoles.end())
             role = roleItr->second;
+        auto const levelItr = s_playerSetupLevels.find(guid);
+        if (levelItr != s_playerSetupLevels.end())
+            gearLevel = levelItr->second;
         auto const swapItr = s_playerSwaps.find(guid);
         if (swapItr != s_playerSwaps.end())
             record = swapItr->second;
@@ -3738,7 +3744,12 @@ std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
         tool.RestoreGearSwap("your .partybot me normal", &detail);
     }
     else
-        tool.ApplyGearSwap(swap, GetDefaultGearLevel() >= 2, &detail);
+    {
+        // Test characters: test pieces at any gear level; on "fr" other gear levels' pieces in the bags are
+        // ignored ("onyxia" names its cloak: an owned one is used at any gear level).
+        std::set<uint32> const excluded = GetOtherGearLevelItems(pPlayer->GetClass(), role, gearLevel);
+        tool.ApplyGearSwap(swap, true, gearLevel, swap == PB_GEAR_SWAP_FR ? &excluded : nullptr, &detail);
+    }
     {
         std::lock_guard<std::mutex> lock(s_playerSwapMutex);
         if (tool.m_gearSwapOriginals.empty())
@@ -3746,7 +3757,8 @@ std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
         else
             s_playerSwaps[guid] = tool.m_gearSwapOriginals;
     }
-    std::string const text = std::string("Gear (as ") + GetRoleName(role) + ", " + roleHow + "): " + detail + ".";
+    std::string const text = std::string("Gear (as ") + GetRoleName(role) + ", gear level " + std::to_string(gearLevel) + ", " + roleHow +
+        "): " + detail + ".";
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Me] %s: %s", pPlayer->GetName(), text.c_str());
     return text;
 }
@@ -3771,7 +3783,7 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     // 24b: an active FR/Onyxia swap is undone first (the new outfit replaces what is worn).
     if (PlayerHasGearSwap(pPlayer->GetObjectGuid()))
         PlayerGearSwap(pPlayer, PB_GEAR_SWAP_NONE);
-    SetPlayerSetupRole(pPlayer->GetObjectGuid(), role);
+    SetPlayerSetupRole(pPlayer->GetObjectGuid(), role, gearLevel);
 
     PartyBotAI tool(pPlayer, nullptr, role, pPlayer->GetRace(), pPlayer->GetClass(), uint8(maxLevel), pPlayer->GetMapId(),
         pPlayer->GetInstanceId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation());
@@ -5995,6 +6007,20 @@ struct PartyBotSwapFill
     uint8 slot;
     uint32 enchantId;                   // 0 = the enchant of the worn item in that slot
 };
+// Gear level 1 (user 2026-11-14, option B without shoulders): pre-raid pieces only - no Molten Core gear (every
+// Dark Iron FR craft needs Fiery/Lava Core), no Onyxia items, normal items' enchants untouched.
+static PartyBotSwapFill const s_tankFireFillGl1[] =
+{
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet (quest)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape (UBRS) +7 FR (approved)
+    { 12602, EQUIPMENT_SLOT_OFFHAND,  0 },                      // Draconian Deflector (UBRS)
+    { 11767, EQUIPMENT_SLOT_WRISTS,   0 },                      // Emberplate Armguards (BRD)
+    { 13527, EQUIPMENT_SLOT_FEET,     0 },                      // Lavawalker Greaves (Stratholme)
+    { 11604, EQUIPMENT_SLOT_CHEST,    0 },                      // Dark Iron Plate (blacksmithing, BRD materials)
+    { 12631, EQUIPMENT_SLOT_HANDS,    0 },                      // Fiery Plate Gauntlets (blacksmithing)
+    { 11811, EQUIPMENT_SLOT_TRINKET2, 0 },                      // Smoking Heart of the Mountain (BRD craft)
+};
+// Gear level 2+ (GEAR_DRAFT.md tank FR swap).
 static PartyBotSwapFill const s_tankFireFill[] =
 {
     { 19148, EQUIPMENT_SLOT_HEAD,     PB_ENCHANT_FR_ARCANUM },  // Dark Iron Helm
@@ -6005,6 +6031,67 @@ static PartyBotSwapFill const s_tankFireFill[] =
     { 12602, EQUIPMENT_SLOT_OFFHAND,  0 },                      // Draconian Deflector (user 2026-11-14), keeps the shield enchant
     { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet (user 2026-11-14)
 };
+std::set<uint32> PartyBotAI::GetFireTestItems(uint8 gearLevel, CombatBotRoles role)
+{
+    std::set<uint32> items;
+    if (gearLevel >= 2)
+        items.insert(PB_ITEM_ONYXIA_SCALE_CLOAK);
+    if (role == ROLE_TANK)
+    {
+        if (gearLevel >= 2)
+            for (auto const& piece : s_tankFireFill)
+                items.insert(piece.itemId);
+        else
+            for (auto const& piece : s_tankFireFillGl1)
+                items.insert(piece.itemId);
+    }
+    return items;
+}
+
+std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+{
+    uint8 const maxLevel = uint8(sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL));
+    std::set<uint32> mine = GetFireTestItems(gearLevel, role), others;
+    if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, gearLevel))
+        for (auto const& item : pOutfit->items)
+            mine.insert(item.itemId);
+    for (uint8 level = 1; level <= 9; ++level)
+    {
+        if (level == gearLevel)
+            continue;
+        for (uint32 itemId : GetFireTestItems(level, role))
+            others.insert(itemId);
+        if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, level))
+            for (auto const& item : pOutfit->items)
+                others.insert(item.itemId);
+    }
+    for (uint32 itemId : mine)
+        others.erase(itemId);
+    return others;
+}
+
+// .partybot gear N on a bot (test tool): FR/Onyxia test pieces of other gear levels leave its bags, so a gear
+// level 1 bot never puts on gear level 2 test pieces (bots in real play never get test pieces).
+void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
+{
+    std::set<uint32> keep = GetFireTestItems(gearLevel, m_role);
+    std::string removed;
+    for (uint8 level = 1; level <= 2; ++level)
+        for (uint32 itemId : GetFireTestItems(level, m_role))
+            if (!keep.count(itemId))
+                if (uint32 const count = me->GetItemCount(itemId))
+                {
+                    if (me->HasItemWithIdEquipped(itemId))
+                        continue; // worn (only possible during a swap): restore handles it
+                    me->DestroyItemCount(itemId, count, true);
+                    if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
+                        removed += (removed.empty() ? "" : ", ") + std::string(pProto->Name1);
+                }
+    if (!removed.empty())
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u: test pieces of other gear levels removed: %s", me->GetName(),
+            uint32(gearLevel), removed.c_str());
+}
+
 // Pairs: the second slot first, so a single FR ring/trinket replaces the second one (draft: trinket 2).
 static uint8 const s_fireSwapSlots[] =
 {
@@ -6025,7 +6112,8 @@ static int32 GetItemFireResistance(Item const* pItem)
     return value;
 }
 
-std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std::string* pDetail)
+std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint8 gearLevel, std::set<uint32> const* pExcluded,
+    std::string* pDetail)
 {
     if (swap == PB_GEAR_SWAP_NONE || !me->IsAlive())
         return "";
@@ -6058,7 +6146,12 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std:
             pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, enchant, 0, 0);
         created += (created.empty() ? "" : ", ") + std::string(pProto->Name1);
     };
-    if (testFill && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+    // 24d: gear level 1 tanks get the pre-raid FR set; the Onyxia Scale Cloak (raid) only from gear level 2.
+    if (testFill && gearLevel <= 1 && swap == PB_GEAR_SWAP_FR && m_role == ROLE_TANK &&
+        me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+        for (auto const& piece : s_tankFireFillGl1)
+            fill(piece.itemId, piece.slot, piece.enchantId);
+    if (testFill && gearLevel >= 2 && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
     {
         // user 2026-11-14: the Onyxia Scale Cloak always carries the +7 fire resistance enchant (test gear).
         fill(PB_ITEM_ONYXIA_SCALE_CLOAK, EQUIPMENT_SLOT_BACK, PB_ENCHANT_FR_CLOAK);
@@ -6116,7 +6209,8 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std:
         Item* pBest = nullptr;
         for (Item* pItem : owned)
         {
-            if (used.count(pItem) || (shieldSlot && pItem->GetProto()->InventoryType != INVTYPE_SHIELD))
+            if (used.count(pItem) || (shieldSlot && pItem->GetProto()->InventoryType != INVTYPE_SHIELD) ||
+                (pExcluded && pExcluded->count(pItem->GetEntry())))
                 continue;
             if (swap == PB_GEAR_SWAP_ONYXIA ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemFireResistance(pItem) <= best)
                 continue;
