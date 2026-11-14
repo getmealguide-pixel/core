@@ -313,7 +313,10 @@ public:
     void ReleaseOffTankHold(char const* why);
     // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.
     bool UpdateSpotGrab();                        // true while running out / chasing
+    void StartSpotGrab(Unit* pBoss, std::string const& spotName, float x, float y, float z);
     void EndSpotGrab(char const* why, bool backToSpot);
+    Unit* FindTauntImmuneBossOnOtherTank(PartyBotTankSlotMap const& slots) const;
+    bool IsBossOnTankNear() const;
     // 20b: a sweep rogue camps the device that reaches a role spot and disarms it whenever it re-arms.
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
     bool IsCamping() const { return !m_campGuid.IsEmpty(); }
@@ -478,6 +481,9 @@ public:
     ObjectGuid m_campGuid;                       // 20b: device this rogue camps (empty = none)
     uint32 m_campDbGuid = 0;
     bool m_campReported = false;                 // sweep part reported as "camps"
+    bool m_campBossTanked = false;               // 20b: boss has been on a tank this fight (camper may leave staging)
+    bool m_pullWaitWalked = false;               // 20b: walked to the role spot during the pull wait
+    ObjectGuid m_tauntImmuneLoggedGuid;          // 20b: taunt-immune boss already logged
     bool m_stealthOrder = false;                 // .partybot stealth: rogue stays stealthed, no attacks
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;

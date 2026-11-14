@@ -1519,13 +1519,21 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         // Being hit does not end the wait (the tank grabs loose enemies; survival runs above).
         if (WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration)
         {
-            bool const toRoleSpot = m_pullWaitToRoleSpot;
+            bool const toRoleSpot = m_pullWaitToRoleSpot && !m_pullWaitWalked;
             EndPullWait("pull timer over");
             if (toRoleSpot)
                 GoToRoleSpot();
         }
         else
         {
+            // 20b (user 2026-11-14 01:37): walk to the role spot as soon as the boss is on a tank
+            // (01:32 test: healers walked only at the timer end and reached heal range 15 s after
+            // the pull). Attacks and heals still wait for the timer.
+            if (m_pullWaitToRoleSpot && !m_pullWaitWalked && IsBossOnTankNear())
+            {
+                m_pullWaitWalked = true;
+                GoToRoleSpot();
+            }
             UpdatePullWait();
             return;
         }
@@ -1972,6 +1980,7 @@ void PartyBotAI::StartPullWait(uint32 duration, bool toRoleSpot)
     m_pullWaitStart = WorldTimer::getMSTime();
     m_pullWaitDuration = duration;
     m_pullWaitToRoleSpot = toRoleSpot;
+    m_pullWaitWalked = false;
     m_approachGuid.Clear();
     EndForcedAoE("pull order");
     BreakCurrentActions();
@@ -2214,9 +2223,19 @@ void PartyBotAI::LogBossVictims()
                 continue;
             Unit const* pOld = found != m_diagBossVictims.end() ? me->GetMap()->GetUnit(found->second.victim) : nullptr;
             if (pBossVictim)
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s; was %s)",
+            {
+                // 20b: threat of the new and the old victim (Knock Away halves the holder's threat).
+                float newThreat = 0.0f, oldThreat = 0.0f;
+                if (pAttacker->CanHaveThreatList())
+                {
+                    newThreat = pAttacker->GetThreatManager().getThreat(const_cast<Unit*>(pBossVictim));
+                    if (pOld)
+                        oldThreat = pAttacker->GetThreatManager().getThreat(const_cast<Unit*>(pOld));
+                }
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s, threat %.0f; was %s, threat %.0f)",
                     GetLogName(pAttacker).c_str(), pBossVictim->GetName(), pAttacker->GetDistance(pBossVictim, SizeFactor::None),
-                    pBossVictim->HasAuraType(SPELL_AURA_MOD_STEALTH) ? "yes" : "no", pOld ? pOld->GetName() : "nobody");
+                    pBossVictim->HasAuraType(SPELL_AURA_MOD_STEALTH) ? "yes" : "no", newThreat, pOld ? pOld->GetName() : "nobody", oldThreat);
+            }
             else
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks nobody (was %s)",
                     GetLogName(pAttacker).c_str(), pOld ? pOld->GetName() : "nobody");
@@ -3943,6 +3962,20 @@ bool PartyBotAI::TauntIfAllowed(Unit* pEnemy, PartyBotTankSlotMap const& slots, 
     if (GetSlotOf(slots, pEnemyVictim) != PB_TANK_SLOT_NONE)
         return false;
 
+    // 20b: taunt-immune creatures (DB immunity_flags 0x02, e.g. Broodlord): taunts do nothing (01:33
+    // test: 12 taunts, boss never moved); only threat from attacks gets them back.
+    if (Creature const* pCreature = pEnemy->ToCreature())
+        if (pCreature->HasImmunityFlag(CREATURE_IMMUNITY_TAUNT))
+        {
+            if (m_tauntImmuneLoggedGuid != pEnemy->GetObjectGuid())
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: %s is taunt-immune, builds threat with attacks only",
+                    me->GetName(), GetLogName(pEnemy).c_str());
+                m_tauntImmuneLoggedGuid = pEnemy->GetObjectGuid();
+            }
+            return false;
+        }
+
     // Several tanks on the same enemy: only the highest slot (MT, then OT1...) taunts it.
     uint8 const mySlot = GetSlotOf(slots, me);
     for (GroupReference* itr = me->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
@@ -4130,6 +4163,22 @@ bool PartyBotAI::UpdateTankDuty()
             return TauntIfAllowed(pBoss, slots, otherTanks);
         }
     }
+
+    // 20b (user 2026-11-14 01:37): a taunt-immune boss on another tank: MT, OT1 and OT2 keep hitting
+    // it, so after Knock Away (-50% threat on the holder) the next highest threat is a tank, not a
+    // damage dealer. Loose adds go to OT3+.
+    if (mySlot >= PB_TANK_SLOT_MT && mySlot <= PB_TANK_SLOT_OT1 + 1)
+        if (Unit* pBoss = FindTauntImmuneBossOnOtherTank(slots))
+        {
+            if (pVictim != pBoss)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): backup threat on taunt-immune %s (held by %s)",
+                    me->GetName(), GetTankSlotName(mySlot).c_str(), GetLogName(pBoss).c_str(), pBoss->GetVictim()->GetName());
+                me->AttackStop(true);
+                AttackStart(pBoss);
+            }
+            return false; // tank rotation on the boss
+        }
 
     // With a mark: free to leave it while it is covered - on us (even with a thin threat lead:
     // enemies already hitting group members come first) or held by another tank. A boss mark is
@@ -5635,6 +5684,7 @@ void PartyBotAI::SetCampDevice(ObjectGuid guid, uint32 dbGuid)
     m_campGuid = guid;
     m_campDbGuid = dbGuid;
     m_campReported = false;
+    m_campBossTanked = false;
 }
 
 void PartyBotAI::EndCamp(char const* why)
@@ -5668,7 +5718,17 @@ bool PartyBotAI::UpdateCampJob()
     Creature* pBoss = FindWorldBossNear(pGo, 60.0f);
     bool const bossOnTank = pBoss && pBoss->IsInCombat() && pBoss->GetVictim() &&
         GetSlotOf(GetTankSlots(), pBoss->GetVictim()) != PB_TANK_SLOT_NONE;
-    if (pBoss && !bossOnTank)
+    // 20b: only until the boss was on a tank once this fight. 01:33 test: the boss went to a warlock,
+    // the camper walked back to staging and trap 3 re-armed on all five tanks, never disarmed again.
+    if (!pBoss || !pBoss->IsInCombat())
+        m_campBossTanked = false;
+    else if (bossOnTank && !m_campBossTanked)
+    {
+        m_campBossTanked = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: boss on %s, camps device %u until the fight ends",
+            me->GetName(), pBoss->GetVictim()->GetName(), m_campDbGuid);
+    }
+    if (pBoss && !m_campBossTanked)
     {
         std::vector<PartyBotSpot> const spots = GetSpots(me->GetMapId());
         if (PartyBotSpot const* pStaging = FindSpot(spots, PB_STAGING_SPOT))
@@ -5934,6 +5994,7 @@ void PartyBotAI::OnBossReset(Unit const* pBoss)
         EndSpotPull("boss reset", true);
     EndPullWait("boss reset");
     ReleaseOffTankHold("boss reset");
+    EndSpotGrab("boss reset", false); // else the grab end would put the tank back on its spot
     LeaveRoleSpot("boss reset");
 }
 
@@ -6040,16 +6101,7 @@ bool PartyBotAI::UpdateSpotGrab()
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: leaves spot %s to grab %s from %s (%.1f yd away)", me->GetName(),
             m_roleSpotName.c_str(), GetLogName(pBoss).c_str(), GetLogName(pBoss->GetVictim()).c_str(),
             me->GetDistance(pBoss, SizeFactor::None));
-        m_grabSpotName = m_roleSpotName;
-        m_grabSpotX = m_holdX; m_grabSpotY = m_holdY; m_grabSpotZ = m_holdZ;
-        m_grabStart = WorldTimer::getMSTime();
-        m_grabOnMeSince = 0;
-        m_otDelayBossGuid.Clear(); // an off-tank waiting for threat: the boss needs it now
-        m_otAttackFree = true;
-        m_holdPosition = false;    // direct: the role spot stays remembered
-        m_returningToHoldSpot = false;
-        m_grabBossGuid = pBoss->GetObjectGuid();
-        me->Attack(pBoss, true);
+        StartSpotGrab(pBoss, m_roleSpotName, m_holdX, m_holdY, m_holdZ);
     }
 
     Unit* pBoss = me->GetMap()->GetUnit(m_grabBossGuid);
@@ -6070,6 +6122,9 @@ bool PartyBotAI::UpdateSpotGrab()
         // then walk the boss back (ReturnToHoldSpot; the boss follows).
         if (!m_grabOnMeSince)
             m_grabOnMeSince = WorldTimer::getMSTime();
+        // Boss coming at this tank (right after a tank pull): meet him instead of waiting.
+        if (!me->CanReachWithMeleeAutoAttack(pBoss) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
         float const lead = GetThreatLead(pBoss, true);
         uint32 const onMe = WorldTimer::getMSTimeDiffToNow(m_grabOnMeSince);
         if (lead >= PB_GRAB_THREAT_LEAD || onMe >= PB_GRAB_MAX_BUILD)
@@ -6093,6 +6148,54 @@ bool PartyBotAI::UpdateSpotGrab()
     }
     // In reach: taunt; if no taunt is ready, the tank rotation builds threat (role duty).
     return TauntIfAllowed(pBoss, slots, false);
+}
+
+// 20b: run out to the boss, build threat (role duty), then bring him back to the given spot.
+void PartyBotAI::StartSpotGrab(Unit* pBoss, std::string const& spotName, float x, float y, float z)
+{
+    m_grabSpotName = spotName;
+    m_grabSpotX = x; m_grabSpotY = y; m_grabSpotZ = z;
+    m_grabStart = WorldTimer::getMSTime();
+    m_grabOnMeSince = 0;
+    m_otDelayBossGuid.Clear(); // an off-tank waiting for threat: the boss needs it now
+    m_otAttackFree = true;
+    m_holdPosition = false;    // direct: the role spot stays remembered
+    m_returningToHoldSpot = false;
+    m_grabBossGuid = pBoss->GetObjectGuid();
+    me->Attack(pBoss, true);
+}
+
+// 20b: a living, fighting, taunt-immune boss whose victim is a slotted tank other than this bot.
+Unit* PartyBotAI::FindTauntImmuneBossOnOtherTank(PartyBotTankSlotMap const& slots) const
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return nullptr;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == me || !pMember->IsAlive() || !pMember->IsInMap(me) ||
+            GetSlotOf(slots, pMember) == PB_TANK_SLOT_NONE)
+            continue;
+        for (auto const pAttacker : pMember->GetAttackers())
+        {
+            Creature const* pCreature = pAttacker->ToCreature();
+            if (pCreature && pAttacker->GetVictim() == pMember && pAttacker->IsAlive() && IsBossTarget(pAttacker) &&
+                pCreature->HasImmunityFlag(CREATURE_IMMUNITY_TAUNT) && IsValidHostileTarget(pAttacker) &&
+                me->IsWithinDistInMap(pAttacker, 40.0f))
+                return pAttacker;
+        }
+    }
+    return nullptr;
+}
+
+// 20b: a fighting world boss within 100 yd attacks a slotted tank.
+bool PartyBotAI::IsBossOnTankNear() const
+{
+    Creature const* pBoss = FindWorldBossNear(me, 100.0f);
+    return pBoss && pBoss->IsInCombat() && pBoss->GetVictim() &&
+        GetSlotOf(GetTankSlots(), pBoss->GetVictim()) != PB_TANK_SLOT_NONE &&
+        pBoss->CanReachWithMeleeAutoAttack(pBoss->GetVictim());
 }
 
 void PartyBotAI::EndSpotGrab(char const* why, bool backToSpot)
@@ -6273,6 +6376,23 @@ bool PartyBotAI::UpdateSpotPull()
                 m_spotPullShotTime = WorldTimer::getMSTime();
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: seen by %s (+%.1f s, %.1f yd, no shot needed)", me->GetName(),
                     GetLogName(pBoss).c_str(), sinceStart, me->GetDistance(pBoss, SizeFactor::None));
+            }
+            // 20b (user 2026-11-14 01:37): the tank hits the boss first and only then walks him back
+            // to its spot. Walking back with zero threat let the zone-combat boss go for the waiting
+            // raid (01:32 test: Ovagowar 1.7 s, Ojutakevukil 3.5 s after the pull); he is taunt-immune.
+            if (m_spotPullTank)
+            {
+                // Only a saved role spot ("spot mt") becomes the role spot; any other back point is held unnamed.
+                std::string const spotName = m_spotPullBackName.rfind("spot ", 0) == 0 ? m_spotPullBackName.substr(5) : std::string();
+                float const backX = m_spotPullBackX, backY = m_spotPullBackY, backZ = m_spotPullBackZ;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pulled %.1f s after the pull, attacks %s; tank attacks him first, then brings him to %s (%.1f yd)",
+                    me->GetName(), GetLogName(pBoss).c_str(), WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) / 1000.0f,
+                    pVictim ? pVictim->GetName() : "nobody", m_spotPullBackName.c_str(),
+                    me->GetDistance(backX, backY, backZ, SizeFactor::None));
+                EndSpotPull("tank attacks the boss first", false);
+                SetFollowMode(PB_FOLLOW_LOOSE);
+                StartSpotGrab(pBoss, spotName, backX, backY, backZ);
+                return false;
             }
             m_spotPullPhase = PB_SPOTPULL_BACK;
             m_spotPullLastX = me->GetPositionX();
