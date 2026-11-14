@@ -89,10 +89,25 @@ enum PartyBotKitePhase : uint8
 #define PB_PULL_SPOT "pull"                      // hunter pull spot (.partybot hunterpull)
 #define PB_SPOT_FLOOR_TOLERANCE 3.0f             // spot ground this far above/below staging = other floor
 
+#define PB_SPOT_CLOSE_SPACING 2.0f               // 23a close style: bots this far apart around the spot
+
+// 23a how the bots of one spot stand: stacked on it, close around it, or spread = one bot per point
+// the leader ran (.partybot spot run), a point list shared by the spots of its group ("healer+ranged").
+enum PartyBotSpotStyle : uint8 { PB_SPOT_STACKED, PB_SPOT_CLOSE, PB_SPOT_SPREAD };
+
+struct PartyBotSpotPoint
+{
+    float x, y, z;
+};
+
 struct PartyBotSpot
 {
     std::string name;
     float x, y, z;
+    PartyBotSpotStyle style = PB_SPOT_STACKED;
+    std::string group;                           // spread: the spot names sharing the points, "+" joined
+    float yards = 0.0f;                          // spread: minimum distance between the recorded points
+    std::vector<PartyBotSpotPoint> points;       // spread: one per bot, in the group's bot order
 };
 
 // 20a devices: disarmable traps (Disarm Trap lock, a trap spell) that reach a saved spot or the
@@ -320,7 +335,19 @@ public:
     // 20a saved spots (.partybot spot save|clear|info) and devices (.partybot devices, .partybot sweep).
     // 22: with an active boss profile on that map the spots are the profile's (saved into its file),
     // else the map's (spots_map<id>.txt).
-    static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z); // false = file error
+    static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z,
+        PartyBotSpotStyle style = PB_SPOT_STACKED); // false = file error
+    // 23a spread: the points for every spot in names (spots missing so far are created at the first point).
+    static bool SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
+        std::vector<PartyBotSpotPoint> const& points);
+    static std::vector<std::string> SplitSpotGroup(std::string const& group);
+    static std::string JoinSpotGroup(std::vector<std::string> const& names);
+    // 23a spread recording (.partybot spot run <names> <yards>): every world tick a point is dropped where
+    // the leader stands once he is <yards> from every earlier point; done when there is one per bot.
+    static void UpdateSpotRunRecordings();
+    static void StartSpotRunRecording(Player* pLeader, std::vector<std::string> const& names, float yards, uint32 needed,
+        Creature const* pBoss);
+    static int32 StopSpotRunRecording(Player* pLeader, std::string& reply); // points saved, -1 = not recording
     static bool ClearSpot(Player* pLeader, std::string const& name);    // "all" clears every spot
     static std::vector<PartyBotSpot> GetSpots(ObjectGuid leaderGuid, uint32 mapId);
     static std::string GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId); // "boss profile x" / "map 469"
@@ -383,6 +410,8 @@ public:
     void OnBossReset(Unit const* pBoss);          // boss evaded: drop the pull job and the pull wait
     // 20b: after a tank pull timer each bot holds its saved role spot (melee, ranged, healer, mt/ot1..).
     void GoToRoleSpot();
+    std::string GetRoleSpotName() const;          // melee, ranged, healer; tanks their slot (mt, ot1, ..); "" = none
+    std::string GetOwnSpotPoint(PartyBotSpot const& spot, float& x, float& y, float& z) const; // 23a close/spread place
     void LeaveRoleSpot(char const* why);          // logged; back to following
     bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
     void UpdateMeleeLeash();

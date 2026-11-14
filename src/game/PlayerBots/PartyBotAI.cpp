@@ -41,6 +41,7 @@
 #include <array>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -5668,15 +5669,70 @@ static std::string GetSpotFile(uint32 mapId)
     return "spots_map" + std::to_string(mapId) + ".txt";
 }
 
+// 23a spot style after "x y z" in the spots and profile files: nothing (stacked), "close", or
+// "spread <group> <yards> <count> x y z ...".
+static void WriteSpotStyle(std::ostream& out, PartyBotSpot const& spot)
+{
+    if (spot.style == PB_SPOT_CLOSE)
+        out << " close";
+    else if (spot.style == PB_SPOT_SPREAD)
+    {
+        out << " spread " << spot.group << ' ' << spot.yards << ' ' << spot.points.size();
+        for (auto const& point : spot.points)
+            out << ' ' << point.x << ' ' << point.y << ' ' << point.z;
+    }
+}
+
+// false = unreadable style (the spot stays stacked).
+static bool ReadSpotStyle(std::istream& in, PartyBotSpot& spot)
+{
+    std::string word;
+    if (!(in >> word))
+        return true;
+    std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    if (word == "close")
+    {
+        spot.style = PB_SPOT_CLOSE;
+        return true;
+    }
+    uint32 count = 0;
+    if (word != "spread" || !(in >> spot.group >> spot.yards >> count) || count == 0 || count > 200)
+        return false;
+    std::transform(spot.group.begin(), spot.group.end(), spot.group.begin(), ::tolower);
+    for (uint32 i = 0; i < count; ++i)
+    {
+        PartyBotSpotPoint point;
+        if (!(in >> point.x >> point.y >> point.z))
+        {
+            spot.group.clear();
+            spot.points.clear();
+            return false;
+        }
+        spot.points.push_back(point);
+    }
+    spot.style = PB_SPOT_SPREAD;
+    return true;
+}
+
 // Caller holds s_spotMutex.
 static std::vector<PartyBotSpot>& LoadSpotsLocked(uint32 mapId)
 {
     if (s_spotsLoaded.insert(mapId).second)
     {
+        // One spot per line: name x y z [style].
         std::ifstream file(GetSpotFile(mapId));
-        PartyBotSpot spot;
-        while (file >> spot.name >> spot.x >> spot.y >> spot.z)
+        std::string line;
+        while (std::getline(file, line))
+        {
+            std::istringstream in(line);
+            PartyBotSpot spot;
+            if (!(in >> spot.name >> spot.x >> spot.y >> spot.z))
+                continue;
+            if (!ReadSpotStyle(in, spot))
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s has an unreadable style, kept stacked",
+                    GetSpotFile(mapId).c_str(), spot.name.c_str());
             s_spots[mapId].push_back(spot);
+        }
     }
     return s_spots[mapId];
 }
@@ -5696,7 +5752,11 @@ static bool WriteSpotsLocked(uint32 mapId)
     file.setf(std::ios::fixed);
     file.precision(2);
     for (auto const& spot : spots)
-        file << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z << '\n';
+    {
+        file << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z;
+        WriteSpotStyle(file, spot);
+        file << '\n';
+    }
     return true;
 }
 
@@ -5845,6 +5905,8 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (in >> spot.name >> spot.x >> spot.y >> spot.z)
             {
                 spot.name = ToLower(spot.name);
+                if (!ReadSpotStyle(in, spot))
+                    problem("spot " + spot.name + ": unreadable close/spread part (kept stacked)");
                 auto const itr = std::find_if(profile.spots.begin(), profile.spots.end(),
                     [&spot](PartyBotSpot const& s) { return s.name == spot.name; });
                 if (itr != profile.spots.end())
@@ -5890,7 +5952,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# threat cap <stop%> <start%> | offtank (hold only while he is off a tank) | off.\n"
             "# curses on|off (warlock boss curses). camp on|off (a sweep rogue camps the device near the role spots).\n"
             "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
-            "# spot <name> x y z: staging, pull, mt, ot1.., melee, ranged, healer (.partybot spot save <name>).\n";
+            "# spot <name> x y z: staging, pull, mt, ot1.., melee, ranged, healer (.partybot spot save <name>).\n"
+            "#   after x y z: close (.partybot spot save <name> close) or spread <group> <yards> <count> + points\n"
+            "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -5911,7 +5975,11 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     file << "camp " << (profile.camp ? "on" : "off") << '\n';
     file << "gear " << (profile.gear == PB_GEAR_SWAP_NONE ? "none" : profile.gear == PB_GEAR_SWAP_ONYXIA ? "onyxia" : "fr") << '\n';
     for (auto const& spot : profile.spots)
-        file << "spot " << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z << '\n';
+    {
+        file << "spot " << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z;
+        WriteSpotStyle(file, spot);
+        file << '\n';
+    }
     for (auto const& note : profile.notes)
         file << "note " << note << '\n';
     return bool(file);
@@ -6027,68 +6095,142 @@ std::string PartyBotAI::GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId)
     return "map " + std::to_string(mapId);
 }
 
-bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z)
+// The spots a leader's spot commands change: the active boss profile's on this map (written to its
+// file), else the map's (spots_map<id>.txt). edit returns false = nothing changed (nothing written).
+// Result: 1 changed + written, 0 nothing changed, -1 file error. owner = "boss profile x" / "map 469".
+static int32 EditLeaderSpots(Player* pLeader, std::function<bool(std::vector<PartyBotSpot>&)> const& edit, std::string& owner)
 {
     uint32 const mapId = pLeader->GetMapId();
-    PartyBotSpot const spot = { name, x, y, z };
-    auto upsert = [&spot](std::vector<PartyBotSpot>& spots)
     {
+        std::lock_guard<std::mutex> lock(s_bossMutex);
+        auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
+        if (itr != s_activeBoss.end() && itr->second.mapId == mapId)
+        {
+            owner = "boss profile " + itr->second.name;
+            if (!edit(itr->second.spots))
+                return 0;
+            return PartyBotAI::WriteBossProfile(itr->second) ? 1 : -1;
+        }
+    }
+    owner = "map " + std::to_string(mapId);
+    std::lock_guard<std::mutex> lock(s_spotMutex);
+    if (!edit(LoadSpotsLocked(mapId)))
+        return 0;
+    return WriteSpotsLocked(mapId) ? 1 : -1;
+}
+
+std::vector<std::string> PartyBotAI::SplitSpotGroup(std::string const& group)
+{
+    std::vector<std::string> names;
+    std::istringstream in(group);
+    for (std::string name; std::getline(in, name, '+');)
+        if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end())
+            names.push_back(name);
+    return names;
+}
+
+std::string PartyBotAI::JoinSpotGroup(std::vector<std::string> const& names)
+{
+    std::string group;
+    for (auto const& name : names)
+        group += (group.empty() ? "" : "+") + name;
+    return group;
+}
+
+// 23a: spot name changes style or goes away: the other spread spots of its group stop sharing their
+// points with it (their bots keep the points in order, without name's bots).
+static void DetachFromSpreadGroups(std::vector<PartyBotSpot>& spots, std::string const& name)
+{
+    for (auto& spot : spots)
+    {
+        if (spot.style != PB_SPOT_SPREAD || spot.name == name)
+            continue;
+        std::vector<std::string> names = PartyBotAI::SplitSpotGroup(spot.group);
+        auto const itr = std::find(names.begin(), names.end(), name);
+        if (itr == names.end())
+            continue;
+        names.erase(itr);
+        spot.group = PartyBotAI::JoinSpotGroup(names);
+    }
+}
+
+static char const* GetSpotStyleName(PartyBotSpotStyle style)
+{
+    return style == PB_SPOT_CLOSE ? "close" : style == PB_SPOT_SPREAD ? "spread" : "stacked";
+}
+
+bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z, PartyBotSpotStyle style)
+{
+    PartyBotSpot spot = { name, x, y, z };
+    spot.style = style;
+    std::string owner;
+    int32 const result = EditLeaderSpots(pLeader, [&spot](std::vector<PartyBotSpot>& spots)
+    {
+        DetachFromSpreadGroups(spots, spot.name);
         auto const itr = std::find_if(spots.begin(), spots.end(), [&spot](PartyBotSpot const& s) { return s.name == spot.name; });
         if (itr != spots.end())
             *itr = spot;
         else
             spots.push_back(spot);
-    };
-    {
-        std::lock_guard<std::mutex> lock(s_bossMutex);
-        auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
-        if (itr != s_activeBoss.end() && itr->second.mapId == mapId)
-        {
-            upsert(itr->second.spots);
-            if (!WriteBossProfile(itr->second))
-                return false;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s saved in boss profile %s (%.1f, %.1f, %.1f)", pLeader->GetName(),
-                name.c_str(), itr->second.name.c_str(), x, y, z);
-            return true;
-        }
-    }
-    std::lock_guard<std::mutex> lock(s_spotMutex);
-    upsert(LoadSpotsLocked(mapId));
-    if (!WriteSpotsLocked(mapId))
+        return true;
+    }, owner);
+    if (result < 0)
         return false;
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s saved on map %u (%.1f, %.1f, %.1f)", pLeader->GetName(),
-        name.c_str(), mapId, x, y, z);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s (%s) saved in %s (%.1f, %.1f, %.1f)", pLeader->GetName(),
+        name.c_str(), GetSpotStyleName(style), owner.c_str(), x, y, z);
+    return true;
+}
+
+bool PartyBotAI::SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
+    std::vector<PartyBotSpotPoint> const& points)
+{
+    if (names.empty() || points.empty())
+        return false;
+    std::string const group = JoinSpotGroup(names);
+    std::string owner;
+    int32 const result = EditLeaderSpots(pLeader, [&](std::vector<PartyBotSpot>& spots)
+    {
+        for (auto const& name : names)
+            DetachFromSpreadGroups(spots, name);
+        for (auto const& name : names)
+        {
+            auto itr = std::find_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; });
+            if (itr == spots.end())
+            {
+                // A spot without its own saved place: the first point (the run's start) is the spot.
+                PartyBotSpot const created = { name, points.front().x, points.front().y, points.front().z };
+                spots.push_back(created);
+                itr = spots.end() - 1;
+            }
+            itr->style = PB_SPOT_SPREAD;
+            itr->group = group;
+            itr->yards = yards;
+            itr->points = points;
+        }
+        return true;
+    }, owner);
+    if (result < 0)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spread %s saved in %s: %u points, %.0f yd apart", pLeader->GetName(),
+        group.c_str(), owner.c_str(), uint32(points.size()), yards);
     return true;
 }
 
 bool PartyBotAI::ClearSpot(Player* pLeader, std::string const& name)
 {
-    uint32 const mapId = pLeader->GetMapId();
-    auto erase = [&name](std::vector<PartyBotSpot>& spots)
+    std::string owner;
+    return EditLeaderSpots(pLeader, [&name](std::vector<PartyBotSpot>& spots)
     {
         size_t const before = spots.size();
         if (name == "all")
             spots.clear();
         else
-            spots.erase(std::remove_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; }), spots.end());
-        return spots.size() != before;
-    };
-    {
-        std::lock_guard<std::mutex> lock(s_bossMutex);
-        auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
-        if (itr != s_activeBoss.end() && itr->second.mapId == mapId)
         {
-            if (!erase(itr->second.spots))
-                return false;
-            WriteBossProfile(itr->second);
-            return true;
+            DetachFromSpreadGroups(spots, name);
+            spots.erase(std::remove_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; }), spots.end());
         }
-    }
-    std::lock_guard<std::mutex> lock(s_spotMutex);
-    if (!erase(LoadSpotsLocked(mapId)))
-        return false;
-    WriteSpotsLocked(mapId);
-    return true;
+        return spots.size() != before;
+    }, owner) != 0;
 }
 
 std::vector<PartyBotSpot> PartyBotAI::GetSpots(ObjectGuid leaderGuid, uint32 mapId)
@@ -7344,6 +7486,26 @@ void PartyBotAI::GoToRoleSpot()
         m_stealthOrder = false;
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: stealth order ends (walks to its spot)", me->GetName());
     }
+    std::string const name = GetRoleSpotName();
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = name.empty() ? nullptr : FindSpot(spots, name.c_str());
+    if (!pSpot)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: no spot \"%s\" saved on this map, follows as before", me->GetName(),
+            name.empty() ? "?" : name.c_str());
+        return;
+    }
+    float x = pSpot->x, y = pSpot->y, z = pSpot->z;
+    std::string const where = GetOwnSpotPoint(*pSpot, x, y, z);
+    OrderHoldSpot(me->GetMapId(), x, y, z);
+    m_roleSpotName = name;
+    m_roleSpotLeash = m_role == ROLE_MELEE_DPS;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
+        me->GetDistance(x, y, z, SizeFactor::None), m_roleSpotLeash ? ", melee leash" : "");
+}
+
+std::string PartyBotAI::GetRoleSpotName() const
+{
     std::string name;
     switch (m_role)
     {
@@ -7356,19 +7518,93 @@ void PartyBotAI::GoToRoleSpot()
             break;
         default: break;
     }
-    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-    PartyBotSpot const* pSpot = name.empty() ? nullptr : FindSpot(spots, name.c_str());
-    if (!pSpot)
-    {
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: no spot \"%s\" saved on this map, follows as before", me->GetName(),
-            name.empty() ? "?" : name.c_str());
+    return name;
+}
+
+// 23a close style: slot n of a hexagonal grid around the spot (0 = the spot, then rings of 6, 12, ..),
+// neighbours spacing apart.
+static void GetHexSlotOffset(uint32 slot, float spacing, float& dx, float& dy)
+{
+    dx = dy = 0.0f;
+    if (!slot)
         return;
+    uint32 ring = 1, first = 1;
+    while (slot >= first + 6 * ring)
+    {
+        first += 6 * ring;
+        ++ring;
     }
-    OrderHoldSpot(me->GetMapId(), pSpot->x, pSpot->y, pSpot->z);
-    m_roleSpotName = name;
-    m_roleSpotLeash = m_role == ROLE_MELEE_DPS;
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s (%.1f yd)%s", me->GetName(), name.c_str(),
-        me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None), m_roleSpotLeash ? ", melee leash" : "");
+    uint32 const k = slot - first, side = k / ring, step = k % ring;
+    float const a1 = side * M_PI_F / 3.0f, a2 = (side + 1) * M_PI_F / 3.0f, t = float(step) / ring;
+    dx = (std::cos(a1) + (std::cos(a2) - std::cos(a1)) * t) * ring * spacing;
+    dy = (std::sin(a1) + (std::sin(a2) - std::sin(a1)) * t) * ring * spacing;
+}
+
+#define PB_SPOT_CLOSE_MAX_SLOTS 91       // 23a close: 5 rings around the spot
+
+// 23a: this bot's own place on a close/spread spot (x y z in = the spot, out = the place). Fixed order:
+// the group's bots of the spot (spread: of every spot in its group) by guid, dead ones keep their
+// place. Close: the n-th hex slot with floor and line of sight to the spot. Spread: the n-th recorded
+// point; more bots than points = the rest stand on the spot. Returns the log text.
+std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, float& y, float& z) const
+{
+    if (spot.style == PB_SPOT_STACKED)
+        return "";
+    std::vector<std::string> const names = spot.style == PB_SPOT_SPREAD ? SplitSpotGroup(spot.group) : std::vector<std::string>{ spot.name };
+    std::vector<uint32> order;
+    if (Group* pGroup = me->GetGroup())
+    {
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* pMember = itr->getSource();
+            PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
+            if (pAI && std::find(names.begin(), names.end(), pAI->GetRoleSpotName()) != names.end())
+                order.push_back(pMember->GetGUIDLow());
+        }
+    }
+    std::sort(order.begin(), order.end());
+    auto const own = std::find(order.begin(), order.end(), me->GetGUIDLow());
+    uint32 const index = uint32(own - order.begin());
+    uint32 const count = std::max<uint32>(uint32(order.size()), index + 1);
+    char text[160];
+
+    if (spot.style == PB_SPOT_SPREAD)
+    {
+        if (index >= spot.points.size())
+        {
+            snprintf(text, sizeof(text), " (spread %s: no point left, %u points for %u bots: stands on the spot)", spot.group.c_str(),
+                uint32(spot.points.size()), count);
+            return text;
+        }
+        x = spot.points[index].x;
+        y = spot.points[index].y;
+        z = spot.points[index].z;
+        snprintf(text, sizeof(text), " point %u/%u (spread %s)", index + 1, uint32(spot.points.size()), spot.group.c_str());
+        return text;
+    }
+
+    // Close: hex slots that have ground on the spot's floor and line of sight to the spot.
+    uint32 valid = 0;
+    for (uint32 slot = 0; slot < PB_SPOT_CLOSE_MAX_SLOTS; ++slot)
+    {
+        float dx, dy;
+        GetHexSlotOffset(slot, PB_SPOT_CLOSE_SPACING, dx, dy);
+        float const px = spot.x + dx, py = spot.y + dy;
+        float const pz = me->GetMap()->GetHeight(px, py, spot.z + 3.0f);
+        if (slot && (pz <= INVALID_HEIGHT || std::fabs(pz - spot.z) > PB_SPOT_FLOOR_TOLERANCE ||
+            !me->GetMap()->isInLineOfSight(spot.x, spot.y, spot.z + 2.0f, px, py, pz + 2.0f)))
+            continue;
+        if (valid++ == index)
+        {
+            x = px;
+            y = py;
+            z = slot ? pz : spot.z;
+            snprintf(text, sizeof(text), " place %u/%u (close)", index + 1, count);
+            return text;
+        }
+    }
+    snprintf(text, sizeof(text), " (close: no free place for bot %u, stands on the spot)", index + 1);
+    return text;
 }
 
 void PartyBotAI::LeaveRoleSpot(char const* why)
@@ -8419,6 +8655,134 @@ static char const* GetKitePhaseName(PartyBotKitePhase phase)
         case PB_KITE_BACK: return "back";
         case PB_KITE_RETURN: return "return";
         default: return "none";
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 23a spread recording (.partybot spot run <names> <yards>). Each world tick: a point drops where the
+// leader stands once he is <yards> from every earlier point, on the floor where he started and in the
+// boss's line of sight; chat confirms each point; done (saved) at one point per bot.
+struct PartyBotSpotRunRecording
+{
+    uint32 mapId = 0;
+    std::vector<std::string> names;
+    float yards = 0.0f;
+    uint32 needed = 0;
+    ObjectGuid bossGuid;                  // line of sight check (empty = none)
+    float floorZ = 0.0f;                  // the leader's height at the start
+    std::vector<PartyBotSpotPoint> points;
+    bool refused = false;                 // the last place was refused (said once until a point drops)
+};
+static std::mutex s_spotRunMutex;
+static std::map<ObjectGuid, PartyBotSpotRunRecording> s_spotRuns;  // leader -> recording
+
+// Caller holds s_spotRunMutex. reply = the chat text.
+static int32 FinishSpotRunLocked(Player* pLeader, PartyBotSpotRunRecording const& run, std::string& reply)
+{
+    std::string const group = PartyBotAI::JoinSpotGroup(run.names);
+    if (run.points.empty())
+    {
+        reply = "Spread " + group + ": no point recorded, nothing saved.";
+        return 0;
+    }
+    if (!PartyBotAI::SaveSpreadSpots(pLeader, run.names, run.yards, run.points))
+    {
+        reply = "Spread " + group + ": could not write the file, nothing saved.";
+        return -2;
+    }
+    char text[256];
+    snprintf(text, sizeof(text), "Spread %s done: %u point(s) for %u bot(s), %.0f yd apart, saved in %s.", group.c_str(),
+        uint32(run.points.size()), run.needed, run.yards, PartyBotAI::GetSpotOwner(pLeader->GetObjectGuid(), run.mapId).c_str());
+    reply = text;
+    return int32(run.points.size());
+}
+
+void PartyBotAI::StartSpotRunRecording(Player* pLeader, std::vector<std::string> const& names, float yards, uint32 needed,
+    Creature const* pBoss)
+{
+    std::lock_guard<std::mutex> lock(s_spotRunMutex);
+    PartyBotSpotRunRecording& run = s_spotRuns[pLeader->GetObjectGuid()];
+    run = PartyBotSpotRunRecording();
+    run.mapId = pLeader->GetMapId();
+    run.names = names;
+    run.yards = yards;
+    run.needed = needed;
+    run.bossGuid = pBoss ? pBoss->GetObjectGuid() : ObjectGuid();
+    run.floorZ = pLeader->GetPositionZ();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: records spread %s: %u points, %.0f yd apart, sight check %s", pLeader->GetName(),
+        JoinSpotGroup(names).c_str(), needed, yards, pBoss ? pBoss->GetName() : "none");
+}
+
+int32 PartyBotAI::StopSpotRunRecording(Player* pLeader, std::string& reply)
+{
+    std::lock_guard<std::mutex> lock(s_spotRunMutex);
+    auto const itr = s_spotRuns.find(pLeader->GetObjectGuid());
+    if (itr == s_spotRuns.end())
+        return -1;
+    int32 const saved = FinishSpotRunLocked(pLeader, itr->second, reply);
+    s_spotRuns.erase(itr);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: stops the spread recording: %s", pLeader->GetName(), reply.c_str());
+    return saved;
+}
+
+void PartyBotAI::UpdateSpotRunRecordings()
+{
+    std::lock_guard<std::mutex> lock(s_spotRunMutex);
+    for (auto itr = s_spotRuns.begin(); itr != s_spotRuns.end();)
+    {
+        PartyBotSpotRunRecording& run = itr->second;
+        Player* pLeader = ObjectAccessor::FindPlayer(itr->first);
+        if (!pLeader || !pLeader->IsInWorld() || pLeader->GetMapId() != run.mapId)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] spread recording %s dropped (leader gone or left the map), %u point(s) lost",
+                JoinSpotGroup(run.names).c_str(), uint32(run.points.size()));
+            itr = s_spotRuns.erase(itr);
+            continue;
+        }
+        float const x = pLeader->GetPositionX(), y = pLeader->GetPositionY(), z = pLeader->GetPositionZ();
+        bool const tooClose = std::any_of(run.points.begin(), run.points.end(), [&](PartyBotSpotPoint const& p)
+            { return pLeader->GetDistance(p.x, p.y, p.z, SizeFactor::None) < run.yards; });
+        if (!tooClose)
+        {
+            char const* why = nullptr;
+            Creature const* pBoss = run.bossGuid.IsEmpty() ? nullptr : pLeader->GetMap()->GetCreature(run.bossGuid);
+            if (std::fabs(z - run.floorZ) > PB_SPOT_FLOOR_TOLERANCE)
+                why = "another floor";
+            else if (pBoss && !pBoss->IsWithinLOS(x, y, z))
+                why = "the boss cannot see this place";
+            char text[256];
+            if (why)
+            {
+                if (!run.refused)
+                {
+                    snprintf(text, sizeof(text), "No point here: %s. Move on.", why);
+                    ChatHandler(pLeader).SendSysMessage(text);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spread point refused at %.1f %.1f %.1f (%s)", pLeader->GetName(),
+                        x, y, z, why);
+                }
+                run.refused = true;
+            }
+            else
+            {
+                run.refused = false;
+                run.points.push_back({ x, y, z });
+                snprintf(text, sizeof(text), "Point %u/%u saved (%s).", uint32(run.points.size()), run.needed,
+                    JoinSpotGroup(run.names).c_str());
+                ChatHandler(pLeader).SendSysMessage(text);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spread %s point %u/%u at %.1f %.1f %.1f", pLeader->GetName(),
+                    JoinSpotGroup(run.names).c_str(), uint32(run.points.size()), run.needed, x, y, z);
+            }
+        }
+        if (run.points.size() >= run.needed)
+        {
+            std::string reply;
+            FinishSpotRunLocked(pLeader, run, reply);
+            ChatHandler(pLeader).SendSysMessage(reply.c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %s", pLeader->GetName(), reply.c_str());
+            itr = s_spotRuns.erase(itr);
+            continue;
+        }
+        ++itr;
     }
 }
 

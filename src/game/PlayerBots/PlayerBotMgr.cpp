@@ -208,6 +208,8 @@ void PlayerBotMgr::Update(uint32 diff)
 {
     // F3: kite path recordings follow their leader every world tick (bots not needed).
     PartyBotAI::UpdateKitePathRecordings();
+    // 23a: spread recordings (.partybot spot run) follow their leader every world tick.
+    PartyBotAI::UpdateSpotRunRecordings();
     // 22: boss profiles (activation near a boss, boss death, boss go after the sweep).
     UpdateBossProfiles(diff);
 
@@ -1523,10 +1525,12 @@ static std::string DescribeDevicesReaching(std::vector<PartyBotDevice> const& de
     return text.empty() ? "no device" : text;
 }
 
-// .partybot spot save <name> [x y] | clear <name|all> | info (20a): named spots of the current map
-// in spots_map<id>.txt, at the leader's position or at x y (ground found under x y, searched down
-// from just above the leader's height, so a spot near a boss needs no walk there). "staging" is
-// where the raid waits; info shows the devices that reach each spot and each walk from staging.
+// .partybot spot save <name> [close | x y] | run <name>[+<name>..] <yards> | run stop | clear <name|all> |
+// info (20a): named spots of the current map in spots_map<id>.txt (or the active boss profile), at the
+// leader's position or at x y (ground found under x y, searched down from just above the leader's height,
+// so a spot near a boss needs no walk there). "staging" is where the raid waits; info shows the devices
+// that reach each spot and each walk from staging. 23a: close = the spot's bots stand around it
+// PB_SPOT_CLOSE_SPACING apart; run = record one point per bot of those spots while running (spread).
 bool ChatHandler::HandlePartyBotSpotCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1538,7 +1542,31 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
     if (action == "save" && !name.empty() && name != "all")
     {
         float x = pPlayer->GetPositionX(), y = pPlayer->GetPositionY(), z = pPlayer->GetPositionZ();
-        bool const atCoords = bool(in >> x >> y);
+        std::vector<std::string> rest;
+        for (std::string word; in >> word;)
+        {
+            std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+            rest.push_back(word);
+        }
+        bool const close = rest.size() == 1 && rest[0] == "close";
+        bool atCoords = false;
+        if (rest.size() == 2)
+        {
+            std::istringstream coords(rest[0] + " " + rest[1]);
+            float cx = 0.0f, cy = 0.0f;
+            if (coords >> cx >> cy)
+            {
+                x = cx;
+                y = cy;
+                atCoords = true;
+            }
+        }
+        if (!rest.empty() && !close && !atCoords)
+        {
+            SendSysMessage("Use .partybot spot save <name> (stacked), .partybot spot save <name> close, or .partybot spot save <name> x y.");
+            SetSentErrorMessage(true);
+            return false;
+        }
         if (atCoords)
         {
             z = pPlayer->GetMap()->GetHeight(x, y, pPlayer->GetPositionZ() + 5.0f);
@@ -1565,16 +1593,63 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
             SetSentErrorMessage(true);
             return false;
         }
-        if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z))
+        if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z, close ? PB_SPOT_CLOSE : PB_SPOT_STACKED))
         {
             SendSysMessage("Could not write the spots file.");
             SetSentErrorMessage(true);
             return false;
         }
         std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
-        PSendSysMessage("Spot %s saved in %s at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
-            PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(), x, y, z, pPlayer->GetPositionZ(),
-            DescribeDevicesReaching(devices, name).c_str());
+        PSendSysMessage("Spot %s (%s) saved in %s at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
+            close ? "close" : "stacked", PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(), x, y, z,
+            pPlayer->GetPositionZ(), DescribeDevicesReaching(devices, name).c_str());
+        return true;
+    }
+    if (action == "run" && name == "stop")
+    {
+        std::string reply;
+        if (PartyBotAI::StopSpotRunRecording(pPlayer, reply) == -1)
+            reply = "No spread recording is running.";
+        SendSysMessage(reply.c_str());
+        return true;
+    }
+    if (action == "run" && !name.empty())
+    {
+        float yards = 0.0f;
+        std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(name);
+        if (!(in >> yards) || yards < 1.0f || yards > 30.0f || names.empty() ||
+            std::find(names.begin(), names.end(), "all") != names.end())
+        {
+            SendSysMessage("Use .partybot spot run <name>[+<name>..] <yards 1-30>, e.g. .partybot spot run ranged+healer 4");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        // One point per bot of those spots in the raid now.
+        uint32 needed = 0;
+        if (Group* pGroup = pPlayer->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (std::find(names.begin(), names.end(), pAI->GetRoleSpotName()) != names.end())
+                            ++needed;
+        std::string const group = PartyBotAI::JoinSpotGroup(names);
+        if (!needed)
+        {
+            PSendSysMessage("No bot in your raid uses %s (roles: melee, ranged, healer; tanks: mt, ot1, ..): nothing to record.",
+                group.c_str());
+            SetSentErrorMessage(true);
+            return false;
+        }
+        PartyBotBossProfile profile;
+        bool const inProfile = PartyBotAI::GetActiveBossProfile(pPlayer->GetObjectGuid(), profile) && profile.mapId == pPlayer->GetMapId();
+        Creature const* pBoss = inProfile ? pPlayer->FindNearestCreature(profile.entry, 100.0f, true) : nullptr;
+        PartyBotAI::StartSpotRunRecording(pPlayer, names, yards, needed, pBoss);
+        PSendSysMessage("Recording spread %s: %u points (one per bot), %.0f yd apart, saving in %s%s. Run now: each point is announced, "
+            "it stops by itself at %u. Stop early: .partybot spot run stop", group.c_str(), needed, yards,
+            PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(),
+            inProfile ? "" : " (no boss profile on)", needed);
+        if (inProfile && !pBoss)
+            SendSysMessage("Boss not alive within 100 yd: points are not checked for his line of sight.");
         return true;
     }
     if (action == "clear" && !name.empty())
@@ -1614,11 +1689,36 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
                     pBoss->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), dz,
                     std::fabs(dz) > PB_SPOT_FLOOR_TOLERANCE ? "OTHER FLOOR" : "same floor");
             }
-            snprintf(line, sizeof(line), "Spot %s (%.1f %.1f %.1f, %.0f yd from you):%s %s.", spot.name.c_str(), spot.x, spot.y,
+            char stylePart[96] = "";
+            if (spot.style == PB_SPOT_CLOSE)
+                snprintf(stylePart, sizeof(stylePart), " [close]");
+            else if (spot.style == PB_SPOT_SPREAD)
+                snprintf(stylePart, sizeof(stylePart), " [spread %s, %u points %.0f yd apart]", spot.group.c_str(),
+                    uint32(spot.points.size()), spot.yards);
+            snprintf(line, sizeof(line), "Spot %s%s (%.1f %.1f %.1f, %.0f yd from you):%s %s.", spot.name.c_str(), stylePart, spot.x, spot.y,
                 spot.z, pPlayer->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), bossPart,
                 DescribeDevicesReaching(devices, spot.name).c_str());
             SendSysMessage(line);
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info: %s", line);
+            // 23a: spread points, each checked against the boss (log; chat only lists the bad ones).
+            if (spot.style == PB_SPOT_SPREAD && pBoss)
+            {
+                std::string bad;
+                for (size_t i = 0; i < spot.points.size(); ++i)
+                {
+                    PartyBotSpotPoint const& point = spot.points[i];
+                    float const dz = point.z - pBoss->GetPositionZ();
+                    bool const inSight = pBoss->IsWithinLOS(point.x, point.y, point.z);
+                    bool const sameFloor = std::fabs(dz) <= PB_SPOT_FLOOR_TOLERANCE;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info:   %s point %u (%.1f %.1f %.1f): %s, %.0f yd from him, height %+.1f (%s)",
+                        spot.name.c_str(), uint32(i + 1), point.x, point.y, point.z, inSight ? "in sight" : "NOT IN SIGHT",
+                        pBoss->GetDistance(point.x, point.y, point.z, SizeFactor::None), dz, sameFloor ? "same floor" : "OTHER FLOOR");
+                    if (!inSight || !sameFloor)
+                        bad += (bad.empty() ? "" : ", ") + std::to_string(i + 1);
+                }
+                PSendSysMessage("  %s points: %s.", spot.name.c_str(), bad.empty() ? "all in sight, same floor" :
+                    ("problem at " + bad + " (see PlayerBots.log)").c_str());
+            }
             if (hasStaging && spot.name != PB_STAGING_SPOT)
             {
                 snprintf(line, sizeof(line), "  walk staging>%s: %s.", spot.name.c_str(),
