@@ -2856,23 +2856,40 @@ bool ChatHandler::HandlePartyBotComeStayCommand(char* args)
     return HandlePartyBotMoveOrderHelper(args, PB_ORDER_COMESTAY);
 }
 
-void PlayerBotMgr::SetThreatCap(ObjectGuid leaderGuid, uint8 stopPct, uint8 startPct)
+void PlayerBotMgr::SetThreatCap(uint8 stopPct, uint8 startPct)
 {
     std::lock_guard<std::mutex> guard(m_moveHereLock);
-    if (!stopPct)
-        m_threatCaps.erase(leaderGuid);
-    else
-        m_threatCaps[leaderGuid] = { stopPct, startPct };
+    m_threatCapLoaded = true;
+    m_threatCapStop = stopPct;
+    m_threatCapStart = startPct;
+    if (FILE* pFile = fopen("threatcap.txt", "w"))
+    {
+        fprintf(pFile, "%u %u\n", uint32(stopPct), uint32(startPct));
+        fclose(pFile);
+    }
 }
 
-bool PlayerBotMgr::GetThreatCap(ObjectGuid leaderGuid, uint8& stopPct, uint8& startPct)
+bool PlayerBotMgr::GetThreatCap(uint8& stopPct, uint8& startPct)
 {
     std::lock_guard<std::mutex> guard(m_moveHereLock);
-    auto const itr = m_threatCaps.find(leaderGuid);
-    if (itr == m_threatCaps.end())
+    if (!m_threatCapLoaded)
+    {
+        m_threatCapLoaded = true;
+        if (FILE* pFile = fopen("threatcap.txt", "r"))
+        {
+            int stop = 0, start = 0;
+            if (fscanf(pFile, "%d %d", &stop, &start) == 2 && stop >= 10 && stop <= 150 && start >= 0 && start < stop)
+            {
+                m_threatCapStop = uint8(stop);
+                m_threatCapStart = uint8(start);
+            }
+            fclose(pFile);
+        }
+    }
+    if (!m_threatCapStop)
         return false;
-    stopPct = itr->second.first;
-    startPct = itr->second.second;
+    stopPct = m_threatCapStop;
+    startPct = m_threatCapStart;
     return true;
 }
 
@@ -2883,7 +2900,7 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
     Player* pPlayer = GetSession()->GetPlayer();
     if (args && std::string(args).find("off") != std::string::npos)
     {
-        sPlayerBotMgr.SetThreatCap(pPlayer->GetObjectGuid(), 0, 0);
+        sPlayerBotMgr.SetThreatCap(0, 0);
         SendSysMessage("Threat cap OFF: damage dealers attack freely.");
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap off", pPlayer->GetName());
         return true;
@@ -2902,8 +2919,8 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
         SetSentErrorMessage(true);
         return false;
     }
-    sPlayerBotMgr.SetThreatCap(pPlayer->GetObjectGuid(), uint8(stop), uint8(start));
-    PSendSysMessage("Threat cap ON (bosses only): damage dealers stop at %u%% of the best off-tank's threat, start again at %u%%.", stop, start);
+    sPlayerBotMgr.SetThreatCap(uint8(stop), uint8(start));
+    PSendSysMessage("Threat cap ON (bosses only, stays on after restarts until .partybot threatcap off): damage dealers stop at %u%% of the best off-tank's threat, start again at %u%%, and hold while the boss is not on a tank.", stop, start);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap on, stop %u%%, start %u%%", pPlayer->GetName(), stop, start);
     return true;
 }

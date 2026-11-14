@@ -1745,6 +1745,10 @@ void CombatBotBaseAI::PopulateSpellData()
             m_spells.shaman.pTranquilAirTotem = pTranquilAirTotem;
             m_spells.shaman.pWindfuryTotem = pWindfuryTotem;
             m_spells.shaman.pGraceOfAirTotem = pGraceOfAirTotem;
+            m_spells.shaman.pStrengthOfEarthTotem = pStrengthOfEarthTotem;
+            m_spells.shaman.pStoneskinTotem = pStoneskinTotem;
+            m_spells.shaman.pManaSpringTotem = pManaSpringTotem;
+            m_spells.shaman.pHealingStreamTotem = pHealingStreamTotem;
 
             std::vector<SpellEntry const*> earthTotems;
             if (pEarthbindTotem)
@@ -3868,41 +3872,29 @@ void CombatBotBaseAI::BeginChasing(Unit* pVictim) const
 
 bool CombatBotBaseAI::SummonShamanTotems()
 {
-    // 20b: the air totem may depend on the group (party bots); a different one standing is replaced.
-    SpellEntry const* pAirTotem = ChooseAirTotem();
-    Totem const* pCurrentAir = me->GetTotem(TOTEM_SLOT_AIR);
-    if (pAirTotem &&
-        (!pCurrentAir || pCurrentAir->GetUInt32Value(UNIT_CREATED_BY_SPELL) != pAirTotem->Id) &&
-        CanTryToCastSpell(me, pAirTotem))
+    // 20b (user 2026-11-14): totems per element from ChooseTotem (party bots: by party). Never while
+    // walking (they would stand behind). Dropped again when missing, when another totem of the element
+    // stands (except Mana Tide), or when the standing one is more than 20 yd away (the party left it:
+    // 10:50 test, totems stayed where the whelps were fought).
+    if (me->IsMoving())
+        return false;
+    for (TotemSlot slot : { TOTEM_SLOT_AIR, TOTEM_SLOT_EARTH, TOTEM_SLOT_WATER, TOTEM_SLOT_FIRE })
     {
-        if (DoCastSpell(me, pAirTotem) == SPELL_CAST_OK)
+        SpellEntry const* pTotemSpell = ChooseTotem(slot);
+        if (!pTotemSpell)
+            continue;
+        Totem const* pCurrent = me->GetTotem(slot);
+        if (pCurrent)
+        {
+            uint32 const currentSpell = pCurrent->GetUInt32Value(UNIT_CREATED_BY_SPELL);
+            bool const keep = currentSpell == pTotemSpell->Id ||
+                (m_spells.shaman.pManaTideTotem && currentSpell == m_spells.shaman.pManaTideTotem->Id);
+            if (keep && me->GetDistance(pCurrent, SizeFactor::None) <= 20.0f)
+                continue;
+        }
+        if (CanTryToCastSpell(me, pTotemSpell) && DoCastSpell(me, pTotemSpell) == SPELL_CAST_OK)
             return true;
     }
-
-    if (m_spells.shaman.pEarthTotem &&
-        !me->GetTotem(TOTEM_SLOT_EARTH) &&
-        CanTryToCastSpell(me, m_spells.shaman.pEarthTotem))
-    {
-        if (DoCastSpell(me, m_spells.shaman.pEarthTotem) == SPELL_CAST_OK)
-            return true;
-    }
-
-    if (m_spells.shaman.pFireTotem &&
-        !me->GetTotem(TOTEM_SLOT_FIRE) &&
-        CanTryToCastSpell(me, m_spells.shaman.pFireTotem))
-    {
-        if (DoCastSpell(me, m_spells.shaman.pFireTotem) == SPELL_CAST_OK)
-            return true;
-    }
-
-    if (m_spells.shaman.pWaterTotem &&
-        !me->GetTotem(TOTEM_SLOT_WATER) &&
-        CanTryToCastSpell(me, m_spells.shaman.pWaterTotem))
-    {
-        if (DoCastSpell(me, m_spells.shaman.pWaterTotem) == SPELL_CAST_OK)
-            return true;
-    }
-
     return false;
 }
 

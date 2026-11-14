@@ -6322,29 +6322,50 @@ bool PartyBotAI::UpdateThreatDrop()
     return true;
 }
 
-// 20b (user 2026-11-14 09:45): a shaman whose party (raid subgroup) has a slotted tank drops Windfury
-// (else Grace of Air); any other party gets Tranquil Air (-20% threat). Unknown totems: as before.
-SpellEntry const* PartyBotAI::ChooseAirTotem() const
+// 20b (user 2026-11-14 09:45, 10:58): totems by the shaman's party (raid subgroup).
+// Air: a slotted tank in the party -> Windfury, else Grace of Air; no tank -> Tranquil Air (-20% threat).
+// Earth: a tank or melee damage dealer -> Strength of Earth; else Stoneskin. Never Earthbind/Tremor/
+// Stoneclaw (no use on a raid boss). Water: any mana user -> Mana Spring, else Healing Stream (Mana Tide
+// stays when the stock code drops it). Fire: none - only Flametongue / Frost Resistance are allowed (no
+// damaging fire totems) and Flametongue overwrites Windfury and rogue poisons. A change is logged once.
+SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
 {
-    bool tankInParty = false;
+    bool tank = false, melee = false, mana = false;
+    std::string party;
     if (Group* pGroup = me->GetGroup())
         for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
             if (Player* pMember = itr->getSource())
-                if (pMember->GetSubGroup() == me->GetSubGroup() && GetSlotOf(GetTankSlots(), pMember) != PB_TANK_SLOT_NONE)
+                if (pMember->GetSubGroup() == me->GetSubGroup())
                 {
-                    tankInParty = true;
-                    break;
+                    PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+                    bool const isTank = GetSlotOf(GetTankSlots(), pMember) != PB_TANK_SLOT_NONE;
+                    tank = tank || isTank;
+                    melee = melee || isTank || (pAI ? pAI->m_role == ROLE_MELEE_DPS :
+                        (pMember->GetClass() == CLASS_WARRIOR || pMember->GetClass() == CLASS_ROGUE));
+                    mana = mana || pMember->GetPowerType() == POWER_MANA;
                 }
-    if (tankInParty)
+    SpellEntry const* pAir = tank ? (m_spells.shaman.pWindfuryTotem ? m_spells.shaman.pWindfuryTotem : m_spells.shaman.pGraceOfAirTotem) :
+        m_spells.shaman.pTranquilAirTotem;
+    SpellEntry const* pEarth = (tank || melee) ? m_spells.shaman.pStrengthOfEarthTotem : m_spells.shaman.pStoneskinTotem;
+    SpellEntry const* pWater = mana ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
+    if (!pWater)
+        pWater = m_spells.shaman.pManaSpringTotem ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
+
+    std::string const choice = std::string(pAir ? pAir->SpellName[0] : "no air") + ", " + (pEarth ? pEarth->SpellName[0] : "no earth") +
+        ", " + (pWater ? pWater->SpellName[0] : "no water") + ", no fire";
+    if (choice != m_totemChoiceLogged)
     {
-        if (m_spells.shaman.pWindfuryTotem)
-            return m_spells.shaman.pWindfuryTotem;
-        if (m_spells.shaman.pGraceOfAirTotem)
-            return m_spells.shaman.pGraceOfAirTotem;
+        m_totemChoiceLogged = choice;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Totem] %s: party %u (tank %s, melee %s, mana users %s): %s", me->GetName(),
+            uint32(me->GetSubGroup()) + 1, tank ? "yes" : "no", melee ? "yes" : "no", mana ? "yes" : "no", choice.c_str());
     }
-    else if (m_spells.shaman.pTranquilAirTotem)
-        return m_spells.shaman.pTranquilAirTotem;
-    return m_spells.shaman.pAirTotem;
+    switch (slot)
+    {
+        case TOTEM_SLOT_AIR: return pAir;
+        case TOTEM_SLOT_EARTH: return pEarth;
+        case TOTEM_SLOT_WATER: return pWater;
+        default: return nullptr;
+    }
 }
 
 void PartyBotAI::EndThreatCap(char const* why)
@@ -6365,7 +6386,7 @@ bool PartyBotAI::UpdateThreatCap()
 {
     uint8 stopPct = 0, startPct = 0;
     if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || !me->IsInCombat() ||
-        !sPlayerBotMgr.GetThreatCap(m_leaderGuid, stopPct, startPct))
+        !sPlayerBotMgr.GetThreatCap(stopPct, startPct))
     {
         EndThreatCap("cap off or not fighting");
         return false;
@@ -6416,15 +6437,23 @@ bool PartyBotAI::UpdateThreatCap()
     }
     float const pct = myThreat * 100.0f / reference;
     char const* refName = backup > 0.0f ? backupName.c_str() : anyName.c_str();
+    // 20b (user 2026-11-14 10:58): while the boss is not on a tank, or a tank is still bringing him back
+    // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
+    // hitting while the boss killed the ranged and the tanks ran him back).
+    bool const bossLoose = GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE || !pBoss->CanReachWithMeleeAutoAttack(pHolder);
 
-    if (!m_threatCapped && pct >= stopPct)
+    if (!m_threatCapped && (pct >= stopPct || bossLoose))
     {
         m_threatCapped = true;
         m_threatCapSince = WorldTimer::getMSTime();
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: threat %.0f = %.0f%% of %s (%.0f; boss on %s)",
-            me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName, reference, pHolder->GetName());
+        if (bossLoose && pct < stopPct)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back, %s is on %s (%s)", me->GetName(), GetLogName(pBoss).c_str(),
+                pHolder->GetName(), GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE ? "not a tank" : "tank not in melee yet");
+        else
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: threat %.0f = %.0f%% of %s (%.0f; boss on %s)",
+                me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName, reference, pHolder->GetName());
     }
-    else if (m_threatCapped && pct <= startPct)
+    else if (m_threatCapped && pct <= startPct && !bossLoose)
     {
         char why[128];
         snprintf(why, sizeof(why), "threat %.0f = %.0f%% of %s", myThreat, pct, refName);

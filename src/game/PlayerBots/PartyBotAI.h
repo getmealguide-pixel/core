@@ -319,7 +319,8 @@ public:
     bool UpdateThreatCap();                       // true while this damage dealer holds back for threat
     bool UpdateThreatDrop();
     uint32 m_threatFeignTime = 0;                 // 20b: Feign Death cast for threat at (ms), 0 = none                      // 20b: Feint / Fade / Feign Death / Vanish / Ice Block on bosses
-    SpellEntry const* ChooseAirTotem() const override;
+    SpellEntry const* ChooseTotem(TotemSlot slot) const override;
+    mutable std::string m_totemChoiceLogged;     // 20b: last logged totem choice
     void EndThreatCap(char const* why);
     void HandOverCamp(ObjectGuid deviceGuid, uint32 dbGuid);
     bool IsBossOnTankNear() const;

@@ -166,7 +166,18 @@ public:
     // Healing order among injured group members: higher first (e.g. main tank 2, off-tanks 1).
     virtual uint8 GetHealPriority(Unit const* /*pUnit*/) const { return 0; }
     bool SummonShamanTotems();
-    virtual SpellEntry const* ChooseAirTotem() const { return m_spells.shaman.pAirTotem; } // 20b: party bots pick by group
+    // 20b: totem per element (party bots pick by party); base: the element's totem chosen at spell setup.
+    virtual SpellEntry const* ChooseTotem(TotemSlot slot) const
+    {
+        switch (slot)
+        {
+            case TOTEM_SLOT_AIR: return m_spells.shaman.pAirTotem;
+            case TOTEM_SLOT_EARTH: return m_spells.shaman.pEarthTotem;
+            case TOTEM_SLOT_FIRE: return m_spells.shaman.pFireTotem;
+            case TOTEM_SLOT_WATER: return m_spells.shaman.pWaterTotem;
+            default: return nullptr;
+        }
+    }
     SpellCastResult CastWeaponBuff(SpellEntry const* pSpellEntry, EquipmentSlots slot);
     bool UseTrinketEffects(bool onlyToBreakCC = false);
     bool UseItemEffect(Item* pItem, bool onlyToBreakCC = false);
@@ -410,6 +421,10 @@ public:
             SpellEntry const* pTranquilAirTotem; // 20b: groups without a tank
             SpellEntry const* pWindfuryTotem;    // 20b: groups with a tank
             SpellEntry const* pGraceOfAirTotem;  // 20b: groups with a tank, no Windfury
+            SpellEntry const* pStrengthOfEarthTotem; // 20b: groups with a tank or melee
+            SpellEntry const* pStoneskinTotem;       // 20b: caster / healer groups
+            SpellEntry const* pManaSpringTotem;      // 20b: groups with mana users
+            SpellEntry const* pHealingStreamTotem;   // 20b: groups without mana users
             SpellEntry const* pEarthTotem;
             SpellEntry const* pFireTotem;
             SpellEntry const* pWaterTotem;
