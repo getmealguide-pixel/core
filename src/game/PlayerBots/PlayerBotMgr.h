@@ -16,6 +16,7 @@
 class PlayerBotAI;
 class WorldSession;
 class Player;
+class Item;
 
 enum PlayerBotAutoEquip
 {
@@ -99,6 +100,9 @@ class PlayerBotMgr
         void OnBotLogout(PlayerBotEntry *e);
         void OnBotLogin(PlayerBotEntry *e);
         void OnPlayerInWorld(Player* pPlayer);
+        // 23: command buttons without macro slots (items 90001-90099, commands in the item description).
+        static bool UseCommandItem(Player* pPlayer, Item* pItem);
+        static void GiveCommandItems(Player* pPlayer);
         void AddTempBot(uint32 account, uint32 time);
         void RefreshTempBot(uint32 account);
 

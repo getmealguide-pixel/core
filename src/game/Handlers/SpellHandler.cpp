@@ -56,6 +56,10 @@ void WorldSession::HandleUseItemOpcode(WorldPackets::Spell::UseItem const& packe
         return;
     }
 
+    // Project 23: command buttons run their chat commands instead of a spell.
+    if (PlayerBotMgr::UseCommandItem(pUser, pItem))
+        return;
+
     if (packet.spellSlot >= MAX_ITEM_PROTO_SPELLS ||
         proto->Spells[packet.spellSlot].SpellId == 0 ||
         proto->Spells[packet.spellSlot].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)

@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "Policies/SingletonImp.h"
 #include "PlayerBotMgr.h"
+#include "MasterPlayer.h"
 #include "ObjectMgr.h"
 #include "World.h"
 #include "WorldSession.h"
@@ -192,6 +193,58 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
         player->SetAI(e->ai.get());
         e->ai->SetPlayer(player);
         e->ai->OnPlayerLogin();
+    }
+    else
+        GiveCommandItems(player);
+}
+
+// 23 (user 2026-11-14): command buttons that need no macro slot (the client allows 18 + 18 macros).
+// Items PB_CMD_ITEM_FIRST..LAST ("1 Teleport", ...) carry their chat commands in the item description
+// (";" between commands); using one runs them as if typed. A real player gets every command item his
+// action bars show, on entering the world, so a bar row of them works without dragging anything.
+#define PB_CMD_ITEM_FIRST 90001
+#define PB_CMD_ITEM_LAST 90099
+
+bool PlayerBotMgr::UseCommandItem(Player* pPlayer, Item* pItem)
+{
+    ItemPrototype const* pProto = pItem->GetProto();
+    if (pItem->GetEntry() < PB_CMD_ITEM_FIRST || pItem->GetEntry() > PB_CMD_ITEM_LAST || !pProto->Description)
+        return false;
+
+    ChatHandler handler(pPlayer->GetSession());
+    std::stringstream commands(pProto->Description);
+    std::string command;
+    while (std::getline(commands, command, ';'))
+    {
+        command.erase(0, command.find_first_not_of(' '));
+        command.erase(command.find_last_not_of(' ') + 1);
+        if (command.empty())
+            continue;
+        if (command[0] != '.')
+            command = "." + command;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: %s -> %s", pPlayer->GetName(), pProto->Name1, command.c_str());
+        handler.ParseCommands(command.c_str());
+    }
+    return true;
+}
+
+void PlayerBotMgr::GiveCommandItems(Player* pPlayer)
+{
+    MasterPlayer* pMaster = pPlayer->GetSession()->GetMasterPlayer();
+    if (!pMaster)
+        return;
+    for (auto const& itr : pMaster->GetActionButtons())
+    {
+        uint32 const entry = itr.second.GetAction();
+        if (itr.second.GetType() != ACTION_BUTTON_ITEM || entry < PB_CMD_ITEM_FIRST || entry > PB_CMD_ITEM_LAST ||
+            pPlayer->HasItemCount(entry, 1, true) || !sObjectMgr.GetItemPrototype(entry))
+            continue;
+        ItemPosCountVec dest;
+        if (pPlayer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, 1) == EQUIP_ERR_OK && pPlayer->StoreNewItem(dest, entry, true))
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: gets command button %s (bar button %u)", pPlayer->GetName(),
+                sObjectMgr.GetItemPrototype(entry)->Name1, uint32(itr.first));
+        else
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: NO room in the bags for command button %u", pPlayer->GetName(), entry);
     }
 }
 
