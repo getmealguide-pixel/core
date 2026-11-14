@@ -1594,13 +1594,29 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
         }
         PSendSysMessage("Spots of %s:", owner.c_str());
         std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
+        // 23: with a boss profile on, each spot also shows whether the boss sees it and its height
+        // against him (more than PB_SPOT_FLOOR_TOLERANCE = another floor). Only reports, moves nothing.
+        float const bossSearchRange = 100.0f;
+        PartyBotBossProfile profile;
+        bool const inProfile = PartyBotAI::GetActiveBossProfile(pPlayer->GetObjectGuid(), profile) && profile.mapId == pPlayer->GetMapId();
+        Creature const* pBoss = inProfile ? pPlayer->FindNearestCreature(profile.entry, bossSearchRange, true) : nullptr;
         bool const hasStaging = std::any_of(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
         for (auto const& spot : spots)
         {
             // Also logged, so the list can be read from PlayerBots.log.
             char line[512];
-            snprintf(line, sizeof(line), "Spot %s (%.1f %.1f %.1f, %.0f yd from you): %s.", spot.name.c_str(), spot.x, spot.y,
-                spot.z, pPlayer->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), DescribeDevicesReaching(devices, spot.name).c_str());
+            char bossPart[160] = "";
+            if (pBoss)
+            {
+                float const dz = spot.z - pBoss->GetPositionZ();
+                snprintf(bossPart, sizeof(bossPart), " %s: %s, %.0f yd from him, height %+.1f (%s)", pBoss->GetName(),
+                    pBoss->IsWithinLOS(spot.x, spot.y, spot.z) ? "in sight" : "NOT IN SIGHT",
+                    pBoss->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), dz,
+                    std::fabs(dz) > PB_SPOT_FLOOR_TOLERANCE ? "OTHER FLOOR" : "same floor");
+            }
+            snprintf(line, sizeof(line), "Spot %s (%.1f %.1f %.1f, %.0f yd from you):%s %s.", spot.name.c_str(), spot.x, spot.y,
+                spot.z, pPlayer->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None), bossPart,
+                DescribeDevicesReaching(devices, spot.name).c_str());
             SendSysMessage(line);
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info: %s", line);
             if (hasStaging && spot.name != PB_STAGING_SPOT)
@@ -1613,6 +1629,14 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
         }
         if (!hasStaging)
             SendSysMessage("No staging spot yet: walks are not checked.");
+        if (inProfile && !pBoss)
+        {
+            char line[160];
+            snprintf(line, sizeof(line), "Boss of profile %s not alive within %.0f yd: sight and height not checked.", profile.name.c_str(),
+                bossSearchRange);
+            SendSysMessage(line);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] info: %s", line);
+        }
         return true;
     }
     return false;
