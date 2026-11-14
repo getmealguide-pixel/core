@@ -1769,6 +1769,63 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
     return true;
 }
 
+// .partybot raid [name] (default bwl): adds every bot listed in raid_<name>.txt (server folder), one
+// ".partybot add" line per bot (e.g. "warrior tank orc male"), in file order (first tank = MT).
+bool ChatHandler::HandlePartyBotRaidCommand(char* args)
+{
+    std::string name = "bwl";
+    if (char* word = ExtractArg(&args))
+        name = word;
+    std::string const file = "raid_" + name + ".txt";
+    FILE* pFile = fopen(file.c_str(), "r");
+    if (!pFile)
+    {
+        PSendSysMessage("No roster file %s in the server folder.", file.c_str());
+        SetSentErrorMessage(true);
+        return false;
+    }
+    uint32 added = 0, failed = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), pFile))
+    {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#')
+            continue;
+        if (HandlePartyBotAddCommand(line))
+            ++added;
+        else
+            ++failed;
+    }
+    fclose(pFile);
+    SetSentErrorMessage(false);
+    PSendSysMessage("Raid %s: %u bot(s) added, %u failed.", name.c_str(), added, failed);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: raid %s: %u added, %u failed", GetSession()->GetPlayer()->GetName(),
+        name.c_str(), added, failed);
+    return true;
+}
+
+// .partybot stealth [off]: every rogue bot in the group gets stealthed (Vanish in combat) and attacks
+// nothing until "off", an attack order or the walk to its role spot after a tank pull.
+bool ChatHandler::HandlePartyBotStealthCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    bool const on = !(args && std::string(args).find("off") != std::string::npos);
+    std::string names;
+    if (Group* pGroup = pPlayer->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->GetClass() == CLASS_ROGUE)
+                    if (PartyBotAI* pAI = GetCommandedPartyBotAI(pMember))
+                    {
+                        pAI->SetStealthOrder(on);
+                        names += (names.empty() ? "" : ", ") + std::string(pMember->GetName());
+                    }
+    PSendSysMessage("Stealth %s: %s.", on ? "on" : "off", names.empty() ? "no rogue bots" : names.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: stealth %s for %s", pPlayer->GetName(), on ? "on" : "off",
+        names.empty() ? "no rogue bots" : names.c_str());
+    return true;
+}
+
 // .partybot slay [yards] (GM helper, default 30, max 60): instantly kills enemies around the player
 // on the same floor (height within 5 yd) and in line of sight; never world bosses (rank 3).
 bool ChatHandler::HandlePartyBotSlayCommand(char* args)
@@ -1848,19 +1905,6 @@ bool ChatHandler::HandlePartyBotSpotPullHelper(bool tank, char* args)
         SetSentErrorMessage(true);
         return false;
     }
-
-    // 20b: no pull while rogues still sweep devices (the boss would go for a rogue near him).
-    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-        if (Player* pMember = itr->getSource())
-            if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
-                if (pMember->IsAlive() && pAI->HasDeviceJob())
-                {
-                    PSendSysMessage("Sweep still running (%s). Pull when the rogues are back at staging.", pMember->GetName());
-                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull refused, sweep still running (%s)",
-                        pPlayer->GetName(), kind, pMember->GetName());
-                    SetSentErrorMessage(true);
-                    return false;
-                }
 
     // Candidates: hunter bots in group order, or tank bots by tank slot (MT, OT1, ...; unslotted last).
     std::vector<std::pair<uint8, Player*>> candidates;

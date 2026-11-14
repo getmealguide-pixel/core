@@ -107,6 +107,8 @@ ChatCommand * ChatHandler::getCommandTable()
         { "sweep",      SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotSweepCommand,       "", nullptr },
         { "slay",       SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotSlayCommand,        "", nullptr },
         { "gear",       SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotGearCommand,        "", nullptr },
+        { "stealth",    SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotStealthCommand,     "", nullptr },
+        { "raid",       SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotRaidCommand,        "", nullptr },
         { "hunterpull", SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotHunterPullCommand,  "", nullptr },
         { "tankpull",   SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotTankPullCommand,    "", nullptr },
         { "attackstart",SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotAttackStartCommand, "", nullptr },

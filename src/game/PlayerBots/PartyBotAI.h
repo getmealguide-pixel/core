@@ -317,6 +317,9 @@ public:
     // 20b: a sweep rogue camps the device that reaches a role spot and disarms it whenever it re-arms.
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
     bool IsCamping() const { return !m_campGuid.IsEmpty(); }
+    void SetStealthOrder(bool on) { m_stealthOrder = on; }
+    bool PetMayAttack(Unit const* pVictim) const;  // 20b: never near an idle world boss
+    void RecallPetFromIdleBoss();
     bool UpdateCampJob();                         // true while camping (encounter layer)
     void EndCamp(char const* why);
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.
@@ -476,6 +479,7 @@ public:
     ObjectGuid m_campGuid;                       // 20b: device this rogue camps (empty = none)
     uint32 m_campDbGuid = 0;
     bool m_campReported = false;                 // sweep part reported as "camps"
+    bool m_stealthOrder = false;                 // .partybot stealth: rogue stays stealthed, no attacks
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;

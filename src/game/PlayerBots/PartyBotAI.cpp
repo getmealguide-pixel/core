@@ -1217,6 +1217,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         UpdateForcedAoE();
 
         CheckAmmoBagHaste();
+
+        RecallPetFromIdleBoss();
     }
 
     m_updateTimer.Update(diff);
@@ -1471,6 +1473,27 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 20b: a rogue camping a device (after the sweep) stays there and disarms it again.
     if (UpdateCampJob())
         return;
+    // .partybot stealth: the rogue gets stealthed (Vanish in combat) and attacks nothing (it still
+    // follows the leader); ends with .partybot stealth off, an attack order or the walk to its spot.
+    if (m_stealthOrder)
+    {
+        SpellEntry const* pStealth = m_spells.rogue.pStealth;
+        if (pStealth && !me->HasAura(pStealth->Id))
+        {
+            if (!me->IsInCombat() && CanTryToCastSpell(me, pStealth) && DoCastSpell(me, pStealth) == SPELL_CAST_OK)
+                return;
+            if (me->IsInCombat() && m_spells.rogue.pVanish && CanTryToCastSpell(me, m_spells.rogue.pVanish) &&
+                DoCastSpell(me, m_spells.rogue.pVanish) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: Vanish for the stealth order (in combat)", me->GetName());
+                return;
+            }
+        }
+        if (me->GetVictim())
+            me->AttackStop(true);
+        SetActiveLayer(PB_LAYER_COMMAND);
+        return;
+    }
 
     if (!m_rangedPullGuid.IsEmpty() && UpdateRangedPull())
         return;
@@ -1786,6 +1809,7 @@ void PartyBotAI::OrderStay()
 
 void PartyBotAI::OrderAttack(Unit* pTarget, bool overrideCC, bool ranged)
 {
+    m_stealthOrder = false;
     EndPullWait("attack order");
     EndForcedAoE(overrideCC ? "attack order" : "pull order");
     m_orderedTargetGuid = pTarget->GetObjectGuid();
@@ -2473,8 +2497,48 @@ bool PartyBotAI::UpdateGroundFire()
 
 // Ranged damage dealers and healers do not chase (move to range or sight) while enemy ground fire
 // is within PB_FIRE_NO_CHASE_RANGE: a chase walked them back into the fire they had just left.
-bool PartyBotAI::MayChase(Unit* /*pVictim*/) const
+// Nearest live world boss (rank 3) within range of pObj, or nullptr.
+static Creature* FindWorldBossNear(WorldObject const* pObj, float range)
 {
+    std::list<Unit*> units;
+    MaNGOS::AnyUnitInObjectRangeCheck check(pObj, range);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+    Cell::VisitAllObjects(pObj, searcher, range);
+    Creature* pBest = nullptr;
+    for (Unit* pUnit : units)
+        if (Creature* pCreature = pUnit->ToCreature())
+            if (pCreature->IsAlive() && pCreature->IsWorldBoss() &&
+                (!pBest || pObj->GetDistance(pCreature, SizeFactor::None) < pObj->GetDistance(pBest, SizeFactor::None)))
+                pBest = pCreature;
+    return pBest;
+}
+
+#define PB_IDLE_BOSS_KEEP_AWAY 47.0f // 20b: no chasing / pet attacks on targets this close to an idle boss
+
+// 20b: whelps flying around Broodlord's room were chased by bots and pets into his aggro range.
+bool PartyBotAI::PetMayAttack(Unit const* pVictim) const
+{
+    Creature const* pBoss = FindWorldBossNear(pVictim, PB_IDLE_BOSS_KEEP_AWAY);
+    return !pBoss || pBoss->IsInCombat() || pBoss == pVictim;
+}
+
+void PartyBotAI::RecallPetFromIdleBoss()
+{
+    Pet* pPet = me->GetPet();
+    if (!pPet || !pPet->IsAlive() || !pPet->GetVictim() || !pPet->GetCharmInfo() || PetMayAttack(pPet->GetVictim()))
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: pet %s called back from %s (near an idle boss)", me->GetName(),
+        GetLogName(pPet).c_str(), GetLogName(pPet->GetVictim()).c_str());
+    pPet->AttackStop();
+    pPet->GetCharmInfo()->SetCommandState(COMMAND_FOLLOW);
+    pPet->GetMotionMaster()->MoveFollow(me, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+}
+
+bool PartyBotAI::MayChase(Unit* pVictim) const
+{
+    // 20b: never run after a target near an idle boss (it stays where it is and hits what comes).
+    if (pVictim && !PetMayAttack(pVictim))
+        return false;
     if ((m_role != ROLE_RANGE_DPS && m_role != ROLE_HEALER) || (!me->IsInCombat() && !m_groupFighting))
         return true;
     std::vector<PartyBotGroundDanger> dangers;
@@ -4983,7 +5047,7 @@ void PartyBotAI::MaintainHunterPet()
 void PartyBotAI::CommandPetAttack(Unit* pVictim)
 {
     Pet* pPet = me->GetPet();
-    if (!pPet || !pPet->IsAlive() || pPet->GetVictim() == pVictim || !pPet->GetCharmInfo())
+    if (!pPet || !pPet->IsAlive() || pPet->GetVictim() == pVictim || !pPet->GetCharmInfo() || !PetMayAttack(pVictim))
         return;
 
     pPet->GetCharmInfo()->SetIsCommandAttack(true);
@@ -5847,6 +5911,11 @@ void PartyBotAI::GoToRoleSpot()
 {
     if (IsCamping())
         return; // the camp beats the role spot
+    if (m_stealthOrder)
+    {
+        m_stealthOrder = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: stealth order ends (walks to its spot)", me->GetName());
+    }
     std::string name;
     switch (m_role)
     {
@@ -7762,7 +7831,10 @@ void PartyBotAI::UpdateOutOfCombatAI_Warlock()
     {
         if (Pet* pPet = me->GetPet())
         {
-            if (!pPet->GetVictim())
+            // 20b: passive like hunter pets (no running off after whelps), attacks only on this order.
+            if (!pPet->HasReactState(REACT_PASSIVE))
+                pPet->SetReactState(REACT_PASSIVE);
+            if (!pPet->GetVictim() && pPet->GetCharmInfo() && PetMayAttack(pVictim))
             {
                 pPet->GetCharmInfo()->SetIsCommandAttack(true);
                 pPet->AI()->AttackStart(pVictim);

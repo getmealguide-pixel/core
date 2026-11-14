@@ -298,6 +298,8 @@ class ChatHandler
         bool HandlePartyBotSweepCommand(char * args);
         bool HandlePartyBotSlayCommand(char * args);
         bool HandlePartyBotGearCommand(char * args);
+        bool HandlePartyBotStealthCommand(char * args);
+        bool HandlePartyBotRaidCommand(char * args);
         bool HandlePartyBotOnOffHelper(char* args, char const* name, uint8 setting);
         bool HandlePartyBotAttackStartCommand(char * args);
         bool HandlePartyBotAttackStopCommand(char * args);
