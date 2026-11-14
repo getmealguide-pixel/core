@@ -315,7 +315,7 @@ public:
     bool UpdateSpotGrab();                        // true while running out / chasing
     void StartSpotGrab(Unit* pBoss, std::string const& spotName, float x, float y, float z);
     void EndSpotGrab(char const* why, bool backToSpot);
-    Unit* FindTauntImmuneBossOnOtherTank(PartyBotTankSlotMap const& slots) const;
+    Unit* FindTauntImmuneBossFighting() const;
     bool IsBossOnTankNear() const;
     // 20b: a sweep rogue camps the device that reaches a role spot and disarms it whenever it re-arms.
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);

@@ -4168,7 +4168,7 @@ bool PartyBotAI::UpdateTankDuty()
     // it, so after Knock Away (-50% threat on the holder) the next highest threat is a tank, not a
     // damage dealer. Loose adds go to OT3+.
     if (mySlot >= PB_TANK_SLOT_MT && mySlot <= PB_TANK_SLOT_OT1 + 1)
-        if (Unit* pBoss = FindTauntImmuneBossOnOtherTank(slots))
+        if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
             {
@@ -6077,6 +6077,23 @@ bool PartyBotAI::UpdateSpotGrab()
         uint8 const mySlot = GetSlotOf(slots, me);
         if (mySlot == PB_TANK_SLOT_NONE)
             return false;
+        // 20b (user 2026-11-14 08:50): a taunt-immune boss out of reach: MT, OT1 and OT2 all run after
+        // him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the ranged).
+        // Not while an off-tank still waits its attack delay.
+        if (mySlot <= PB_TANK_SLOT_OT1 + 1 && (m_otDelayBossGuid.IsEmpty() || m_otAttackFree))
+            if (Unit* pImmune = FindTauntImmuneBossFighting())
+                if (!me->CanReachWithMeleeAutoAttack(pImmune))
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): runs after taunt-immune %s (on %s, %.1f yd away)",
+                        me->GetName(), GetTankSlotName(mySlot).c_str(), GetLogName(pImmune).c_str(),
+                        GetLogName(pImmune->GetVictim()).c_str(), me->GetDistance(pImmune, SizeFactor::None));
+                    StartSpotGrab(pImmune, m_roleSpotName, m_holdX, m_holdY, m_holdZ);
+                }
+    }
+
+    if (m_grabBossGuid.IsEmpty())
+    {
+        uint8 const mySlot = GetSlotOf(slots, me);
         // Only the top live slotted tank (MT, else the lowest OT) runs out.
         Unit* pBoss = nullptr;
         for (GroupReference* itr = me->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
@@ -6111,7 +6128,11 @@ bool PartyBotAI::UpdateSpotGrab()
         return false;
     }
     Unit* pVictim = pBoss->GetVictim();
-    if (pVictim && pVictim != me && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+    // 20b: a taunt-immune boss held by another tank: keep running after him and hitting him (backup
+    // threat for the next Knock Away). Free melee until he is on this tank (then build, walk back).
+    Creature const* pBossCreature = pBoss->ToCreature();
+    bool const keepBackup = pBossCreature && pBossCreature->HasImmunityFlag(CREATURE_IMMUNITY_TAUNT);
+    if (pVictim && pVictim != me && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE && !keepBackup)
     {
         EndSpotGrab("boss on another tank", true);
         return false;
@@ -6165,8 +6186,8 @@ void PartyBotAI::StartSpotGrab(Unit* pBoss, std::string const& spotName, float x
     me->Attack(pBoss, true);
 }
 
-// 20b: a living, fighting, taunt-immune boss whose victim is a slotted tank other than this bot.
-Unit* PartyBotAI::FindTauntImmuneBossOnOtherTank(PartyBotTankSlotMap const& slots) const
+// 20b: a living, fighting, taunt-immune boss within 60 yd whose victim is a group member other than this bot.
+Unit* PartyBotAI::FindTauntImmuneBossFighting() const
 {
     Group* pGroup = me->GetGroup();
     if (!pGroup)
@@ -6174,15 +6195,14 @@ Unit* PartyBotAI::FindTauntImmuneBossOnOtherTank(PartyBotTankSlotMap const& slot
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* pMember = itr->getSource();
-        if (!pMember || pMember == me || !pMember->IsAlive() || !pMember->IsInMap(me) ||
-            GetSlotOf(slots, pMember) == PB_TANK_SLOT_NONE)
+        if (!pMember || pMember == me || !pMember->IsAlive() || !pMember->IsInMap(me))
             continue;
         for (auto const pAttacker : pMember->GetAttackers())
         {
             Creature const* pCreature = pAttacker->ToCreature();
             if (pCreature && pAttacker->GetVictim() == pMember && pAttacker->IsAlive() && IsBossTarget(pAttacker) &&
                 pCreature->HasImmunityFlag(CREATURE_IMMUNITY_TAUNT) && IsValidHostileTarget(pAttacker) &&
-                me->IsWithinDistInMap(pAttacker, 40.0f))
+                me->IsWithinDistInMap(pAttacker, 60.0f))
                 return pAttacker;
         }
     }
@@ -8257,6 +8277,13 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
         // Sunder Armor: stack to the maximum (5), then refresh shortly before it runs out.
         // While a Sunder is due and the tank is in reach, rage is saved for it (see below).
         bool saveRageForSunder = false;
+        // 20b (user 2026-11-14 08:50): a tank hitting a boss that attacks someone else spends all rage
+        // on threat: Shield Slam, else Sunder Armor every time (also at 5/5), nothing else (08:43 test:
+        // OT1/OT2 at rage 8-27 used Rend, Sunder only as a refresh).
+        bool const bossBackup = m_role == ROLE_TANK && IsBossTarget(pVictim) && pVictim->GetVictim() != me;
+        if (bossBackup && m_spells.warrior.pShieldSlam && me->GetShapeshiftForm() == FORM_DEFENSIVESTANCE && IsWearingShield(me) &&
+            CanTryToCastSpell(pVictim, m_spells.warrior.pShieldSlam) && DoCastSpell(pVictim, m_spells.warrior.pShieldSlam) == SPELL_CAST_OK)
+            return;
         if (m_spells.warrior.pSunderArmor && m_role == ROLE_TANK)
         {
             uint32 stacks = 0;
@@ -8268,7 +8295,7 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
             }
             uint32 const maxStacks = std::max<uint32>(1, m_spells.warrior.pSunderArmor->GetStackAmount());
 
-            bool const sunderDue = stacks < maxStacks || remaining < PB_SUNDER_REFRESH_MS;
+            bool const sunderDue = stacks < maxStacks || remaining < PB_SUNDER_REFRESH_MS || bossBackup;
             saveRageForSunder = sunderDue && me->CanReachWithMeleeAutoAttack(pVictim) &&
                 me->GetPower(POWER_RAGE) < Spell::CalculatePowerCost(m_spells.warrior.pSunderArmor, me);
 
