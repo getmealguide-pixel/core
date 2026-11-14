@@ -6390,8 +6390,18 @@ static int32 GetItemFireResistance(Item const* pItem)
     for (uint32 e = 0; e < MAX_ENCHANTMENT_SLOT; ++e)
         if (SpellItemEnchantmentEntry const* pEnchant = sSpellItemEnchantmentStore.LookupEntry(pItem->GetEnchantmentId(EnchantmentSlot(e))))
             for (uint32 i = 0; i < 3; ++i)
+            {
                 if (pEnchant->type[i] == ITEM_ENCHANTMENT_TYPE_RESISTANCE && pEnchant->spellid[i] == SPELL_SCHOOL_FIRE)
                     value += int32(pEnchant->amount[i]);
+                // 21b: 1.12 resistance enchants (cloak +7 FR 2463, arcanum +20 FR 1505) are "equip spell" enchants:
+                // a hidden aura spell adds the resistance while the item is worn.
+                else if (pEnchant->type[i] == ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL)
+                    if (SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(pEnchant->spellid[i]))
+                        for (uint32 j = 0; j < MAX_EFFECT_INDEX; ++j)
+                            if (pSpell->EffectApplyAuraName[j] == SPELL_AURA_MOD_RESISTANCE &&
+                                (pSpell->EffectMiscValue[j] & SPELL_SCHOOL_MASK_FIRE))
+                                value += pSpell->CalculateSimpleValue(SpellEffectIndex(j));
+            }
     return value;
 }
 
