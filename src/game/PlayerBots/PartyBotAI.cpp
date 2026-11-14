@@ -1143,6 +1143,31 @@ void PartyBotAI::AddToPlayerGroup()
         }
         if (!group->AddMember(me->GetObjectGuid(), me->GetName()))
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: could not join %s's group (full?)", me->GetName(), pPlayer->GetName());
+        else if (group->isRaidGroup() && m_role == ROLE_HEALER)
+        {
+            // 23 (Vael test 00:22): party heals (Prayer of Healing, Tranquility, totems) reach only the own
+            // raid group; all priests sat in groups 5-6 and the melee groups died to Fire Nova. A joining
+            // healer moves to the group with the fewest healers that has room (ties: the lowest group).
+            uint8 healers[MAX_RAID_SUBGROUPS] = {};
+            for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != me)
+                        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                            if (pAI->GetRole() == ROLE_HEALER && group->GetMemberGroup(pMember->GetObjectGuid()) < MAX_RAID_SUBGROUPS)
+                                ++healers[group->GetMemberGroup(pMember->GetObjectGuid())];
+            uint8 const current = group->GetMemberGroup(me->GetObjectGuid());
+            uint8 best = current;
+            for (uint8 sub = 0; sub < MAX_RAID_SUBGROUPS; ++sub)
+                if ((sub == current || group->HasFreeSlotSubGroup(sub)) &&
+                    (best >= MAX_RAID_SUBGROUPS || healers[sub] < healers[best]))
+                    best = sub;
+            if (best < MAX_RAID_SUBGROUPS && best != current)
+            {
+                group->ChangeMembersGroup(me->GetObjectGuid(), best);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: healer moves to raid group %u (%u healer(s) there before)",
+                    me->GetName(), uint32(best) + 1, uint32(healers[best]));
+            }
+        }
     }
 }
 
@@ -9872,8 +9897,10 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
             // distance is PB_HUNTER_SPOT_COMBAT_DIST (in sight of the boss; else up to 30 deg to a side).
             if (m_holdPosition && !pVictim->IsMoving())
             {
+                // Centre-to-centre distance (GetDistance2d subtracts the sizes: the 00:22 test moved 0 yd).
                 float const back = PB_HUNTER_SPOT_COMBAT_DIST - me->GetCombatDistance(pVictim);
-                float const dist = me->GetDistance2d(pVictim) + back;
+                float const dist = std::sqrt(std::pow(me->GetPositionX() - pVictim->GetPositionX(), 2.0f) +
+                    std::pow(me->GetPositionY() - pVictim->GetPositionY(), 2.0f)) + back;
                 float const baseAngle = pVictim->GetAngle(me);
                 static float const offsets[] = { 0.0f, M_PI_F / 12, -M_PI_F / 12, M_PI_F / 6, -M_PI_F / 6 };
                 for (float offset : offsets)
@@ -9885,7 +9912,7 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
                     if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pVictim->IsWithinLOS(x, y, z))
                         continue;
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: too close to shoot %s: hold point %.1f yd further back",
-                        me->GetName(), GetLogName(pVictim).c_str(), me->GetDistance2d(x, y));
+                        me->GetName(), GetLogName(pVictim).c_str(), back);
                     m_holdX = x; m_holdY = y; m_holdZ = z;
                     break;
                 }
