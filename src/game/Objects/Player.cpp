@@ -20573,16 +20573,20 @@ void Player::_LoadSkills(std::unique_ptr<QueryResult> result)
             uint16 max      = fields[2].GetUInt16();
 
             SkillLineEntry const* pSkill = sSkillLineStore.LookupEntry(skill);
+            // 24f: a skill that is not loaded must also leave the DB: learned again later (e.g. the trainer spells
+            // of .partybot me) it is saved as a new row, and the duplicate INSERT rolled back the whole save.
             if (!pSkill)
             {
-                sLog.Out(LOG_BASIC, LOG_LVL_ERROR, "Character %u has skill %u that does not exist.", GetGUIDLow(), skill);
+                sLog.Out(LOG_BASIC, LOG_LVL_ERROR, "Character %u has skill %u that does not exist (row deleted).", GetGUIDLow(), skill);
+                CharacterDatabase.PExecute("DELETE FROM `character_skills` WHERE `guid` = '%u' AND `skill` = '%u'", GetGUIDLow(), uint32(skill));
                 continue;
             }
 
             SkillRaceClassInfoEntry const* rcEntry = GetSkillRaceClassInfo(skill, GetRace(), GetClass());
             if (!rcEntry)
             {
-                sLog.Out(LOG_BASIC, LOG_LVL_ERROR, "Character %u has forbidden skill %u for his race/class combination", GetGUIDLow(), skill);
+                sLog.Out(LOG_BASIC, LOG_LVL_ERROR, "Character %u has forbidden skill %u for his race/class combination (row deleted)", GetGUIDLow(), skill);
+                CharacterDatabase.PExecute("DELETE FROM `character_skills` WHERE `guid` = '%u' AND `skill` = '%u'", GetGUIDLow(), uint32(skill));
                 continue;
             }
 
