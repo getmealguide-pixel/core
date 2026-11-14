@@ -134,6 +134,7 @@ ChatCommand * ChatHandler::getCommandTable()
         { "toggle",     SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotToggleCommand,      "", nullptr },
         { "comestay",   SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotComeStayCommand,    "", nullptr },
         { "moveto",     SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotMoveToCommand,      "", nullptr },
+        { "models",     SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotModelsCommand,      "", nullptr },
         { "unequip",    SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotUnequipCommand,     "", nullptr },
         { "remove",     SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotRemoveCommand,      "", nullptr },
         { nullptr,      0,                      false, nullptr,                                        "", nullptr },

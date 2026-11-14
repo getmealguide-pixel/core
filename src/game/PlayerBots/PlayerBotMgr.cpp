@@ -2908,6 +2908,60 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
     return true;
 }
 
+// .partybot models [16|112]: item looks of patch 1.6 or 1.12 for the items listed in the world table
+// custom_item_model_16 (entry, patch_row = the item_template row the server uses, display_16,
+// display_112). Changes that row and the loaded item data at once (kept over restarts); clients see it
+// after a full client restart with the client Cache folder deleted. Stats are untouched.
+bool ChatHandler::HandlePartyBotModelsCommand(char* args)
+{
+    std::string const arg = args ? std::string(args) : std::string();
+    bool const to112 = arg.find("112") != std::string::npos;
+    bool const to16 = !to112 && arg.find("16") != std::string::npos;
+    std::unique_ptr<QueryResult> result(WorldDatabase.Query("SELECT `entry`, `patch_row`, `display_16`, `display_112` FROM `custom_item_model_16`"));
+    if (!result)
+    {
+        SendSysMessage("Models: table custom_item_model_16 is missing or empty.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    uint32 total = 0, now16 = 0, changed = 0;
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 const entry = fields[0].GetUInt32();
+        uint32 const patchRow = fields[1].GetUInt32();
+        uint32 const display16 = fields[2].GetUInt32();
+        uint32 const display112 = fields[3].GetUInt32();
+        ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(entry);
+        if (!pProto)
+            continue;
+        ++total;
+        if (to16 || to112)
+        {
+            uint32 const wanted = to16 ? display16 : display112;
+            if (pProto->DisplayInfoID != wanted)
+            {
+                const_cast<ItemPrototype*>(pProto)->DisplayInfoID = wanted;
+                WorldDatabase.PExecute("UPDATE `item_template` SET `display_id`=%u WHERE `entry`=%u AND `patch`=%u", wanted, entry, patchRow);
+                ++changed;
+            }
+        }
+        if (pProto->DisplayInfoID == display16)
+            ++now16;
+    } while (result->NextRow());
+
+    if (to16 || to112)
+    {
+        PSendSysMessage("Models: %u of %u items changed, now %s looks. To see it: exit WoW fully, delete the Cache folder in the WoW folder, start WoW again.",
+            changed, total, to16 ? "patch 1.6" : "patch 1.12");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: models %s, %u of %u items changed", m_session->GetPlayer()->GetName(),
+            to16 ? "1.6" : "1.12", changed, total);
+    }
+    else
+        PSendSysMessage("Models: %u of %u items have the 1.6 look. Use .partybot models 16 or .partybot models 112.", now16, total);
+    return true;
+}
+
 void PlayerBotMgr::SetMoveHereChoice(ObjectGuid leaderGuid, MoveHereChoice const& choice)
 {
     std::lock_guard<std::mutex> guard(m_moveHereLock);
