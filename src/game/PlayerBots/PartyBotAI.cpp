@@ -1230,8 +1230,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         CheckAmmoBagHaste();
 
-        // No bot pets in raids (user 2026-11-14): an existing pet is put away (kept for outside).
-        if (me->GetPet() && me->GetMap()->IsRaid())
+        // Raids: no warlock pets (an existing one is put away); hunter pets stay (passive).
+        if (me->GetPet() && me->GetClass() != CLASS_HUNTER && me->GetMap()->IsRaid())
         {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: pet put away (raid)", me->GetName());
             me->RemovePet(PET_SAVE_AS_CURRENT);
@@ -5058,6 +5058,14 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
     Pet* pPet = me->GetPet();
     if (!pPet || !pPet->IsAlive() || pPet->GetVictim() == pVictim || !pPet->GetCharmInfo() || !PetMayAttack(pVictim))
         return;
+    // Raids: the pet is sent only at a world boss that is on a tank (never at whelps / trash).
+    if (me->GetMap()->IsRaid())
+    {
+        Creature const* pBoss = pVictim->ToCreature();
+        if (!pBoss || !pBoss->IsWorldBoss() || !pBoss->GetVictim() ||
+            GetSlotOf(GetTankSlots(), pBoss->GetVictim()) == PB_TANK_SLOT_NONE)
+            return;
+    }
 
     pPet->GetCharmInfo()->SetIsCommandAttack(true);
     pPet->AI()->AttackStart(pVictim);

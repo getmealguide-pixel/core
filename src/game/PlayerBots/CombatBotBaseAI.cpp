@@ -2412,8 +2412,8 @@ Player* CombatBotBaseAI::SelectDispelTarget(SpellEntry const* pSpellEntry) const
 
 void CombatBotBaseAI::SummonPetIfNeeded()
 {
-    // No bot pets in raids (user 2026-11-14: pets ran all over Broodlord's room).
-    if (me->GetMap() && me->GetMap()->IsRaid())
+    // Raids: only hunters keep a pet (passive, sent only at a boss on a tank); no warlock pets.
+    if (me->GetMap() && me->GetMap()->IsRaid() && me->GetClass() != CLASS_HUNTER)
         return;
 
     if (me->GetClass() == CLASS_HUNTER)
