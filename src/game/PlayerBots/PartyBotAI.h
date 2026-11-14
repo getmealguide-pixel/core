@@ -319,7 +319,6 @@ public:
     bool IsCamping() const { return !m_campGuid.IsEmpty(); }
     void SetStealthOrder(bool on) { m_stealthOrder = on; }
     bool PetMayAttack(Unit const* pVictim) const;  // 20b: never near an idle world boss
-    void RecallPetFromIdleBoss();
     bool UpdateCampJob();                         // true while camping (encounter layer)
     void EndCamp(char const* why);
     // Loose enemies: any, bosses only (claims by other tanks ignored), or no bosses.

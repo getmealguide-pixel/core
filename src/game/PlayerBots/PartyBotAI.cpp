@@ -642,6 +642,10 @@ Unit* PartyBotAI::SelectPartyAttackTarget() const
             // We already checked self.
             if (pMember == me)
                 continue;
+            // 20b: a sweeping / camping rogue being hit does not pull the group into a fight.
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                if (pAI->HasDeviceJob() || pAI->IsCamping())
+                    continue;
 
             for (const auto pAttacker : pMember->GetAttackers())
             {
@@ -1226,7 +1230,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         CheckAmmoBagHaste();
 
-        RecallPetFromIdleBoss();
+        // No bot pets in raids (user 2026-11-14): an existing pet is put away (kept for outside).
+        if (me->GetPet() && me->GetMap()->IsRaid())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: pet put away (raid)", me->GetName());
+            me->RemovePet(PET_SAVE_AS_CURRENT);
+        }
     }
 
     m_updateTimer.Update(diff);
@@ -2528,18 +2537,6 @@ bool PartyBotAI::PetMayAttack(Unit const* pVictim) const
 {
     Creature const* pBoss = FindWorldBossNear(pVictim, PB_IDLE_BOSS_KEEP_AWAY);
     return !pBoss || pBoss->IsInCombat() || pBoss == pVictim;
-}
-
-void PartyBotAI::RecallPetFromIdleBoss()
-{
-    Pet* pPet = me->GetPet();
-    if (!pPet || !pPet->IsAlive() || !pPet->GetVictim() || !pPet->GetCharmInfo() || PetMayAttack(pPet->GetVictim()))
-        return;
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: pet %s called back from %s (near an idle boss)", me->GetName(),
-        GetLogName(pPet).c_str(), GetLogName(pPet->GetVictim()).c_str());
-    pPet->AttackStop();
-    pPet->GetCharmInfo()->SetCommandState(COMMAND_FOLLOW);
-    pPet->GetMotionMaster()->MoveFollow(me, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
 }
 
 bool PartyBotAI::MayChase(Unit* pVictim) const
@@ -3897,6 +3894,10 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
         Player* pMember = itr->getSource();
         if (!pMember || pMember == me || GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE)
             continue;
+        // 20b: tanks do not run out for enemies on a sweeping / camping rogue.
+        if (PartyBotAI const* pRogueAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+            if (pRogueAI->HasDeviceJob() || pRogueAI->IsCamping())
+                continue;
 
         for (auto const pAttacker : pMember->GetAttackers())
         {

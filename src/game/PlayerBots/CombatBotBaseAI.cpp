@@ -1751,13 +1751,9 @@ void CombatBotBaseAI::PopulateSpellData()
             if (!earthTotems.empty())
                 m_spells.shaman.pEarthTotem = SelectRandomContainerElement(earthTotems);
 
+            // No damaging fire totems (Fire Nova, Magma, Searing): they attack whelps / packs on their
+            // own and pull (user 2026-11-14).
             std::vector<SpellEntry const*> fireTotems;
-            if (pFireNovaTotem)
-                fireTotems.push_back(pFireNovaTotem);
-            if (pMagmaTotem)
-                fireTotems.push_back(pMagmaTotem);
-            if (pSearingTotem)
-                fireTotems.push_back(pSearingTotem);
             if (pFlametongueTotem)
                 fireTotems.push_back(pFlametongueTotem);
             if (pFrostResistanceTotem)
@@ -2416,6 +2412,10 @@ Player* CombatBotBaseAI::SelectDispelTarget(SpellEntry const* pSpellEntry) const
 
 void CombatBotBaseAI::SummonPetIfNeeded()
 {
+    // No bot pets in raids (user 2026-11-14: pets ran all over Broodlord's room).
+    if (me->GetMap() && me->GetMap()->IsRaid())
+        return;
+
     if (me->GetClass() == CLASS_HUNTER)
     {
         if (me->GetCharmGuid())
