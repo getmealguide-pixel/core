@@ -1966,6 +1966,23 @@ void Group::ChangeMembersGroup(ObjectGuid guid, uint8 group)
 }
 
 // only for online members
+// Project 23: two online members trade raid groups (both groups may be full).
+void Group::SwapMembersSubGroups(Player* pFirst, Player* pSecond)
+{
+    if (!pFirst || !pSecond || !isRaidGroup() || pFirst->GetGroup() != this || pSecond->GetGroup() != this)
+        return;
+    uint8 const first = GetMemberGroup(pFirst->GetObjectGuid()), second = GetMemberGroup(pSecond->GetObjectGuid());
+    if (first == second || first >= MAX_RAID_SUBGROUPS || second >= MAX_RAID_SUBGROUPS)
+        return;
+    if (!_setMembersGroup(pFirst->GetObjectGuid(), second) || !_setMembersGroup(pSecond->GetObjectGuid(), first))
+        return;
+    SubGroupCounterDecrease(first);
+    SubGroupCounterDecrease(second);
+    pFirst->GetGroupRef().setSubGroup(second);
+    pSecond->GetGroupRef().setSubGroup(first);
+    SendUpdate();
+}
+
 void Group::ChangeMembersGroup(Player* player, uint8 group)
 {
     if (!player || !isRaidGroup() || group >= MAX_RAID_SUBGROUPS)

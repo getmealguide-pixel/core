@@ -1155,17 +1155,31 @@ void PartyBotAI::AddToPlayerGroup()
                         if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
                             if (pAI->GetRole() == ROLE_HEALER && group->GetMemberGroup(pMember->GetObjectGuid()) < MAX_RAID_SUBGROUPS)
                                 ++healers[group->GetMemberGroup(pMember->GetObjectGuid())];
+            // Healers join after the damage dealers (00:45 test: groups 1-6 were full, all 11 healers
+            // landed in groups 7-8): a full group trades a non-healer bot for this healer.
             uint8 const current = group->GetMemberGroup(me->GetObjectGuid());
             uint8 best = current;
             for (uint8 sub = 0; sub < MAX_RAID_SUBGROUPS; ++sub)
-                if ((sub == current || group->HasFreeSlotSubGroup(sub)) &&
-                    (best >= MAX_RAID_SUBGROUPS || healers[sub] < healers[best]))
+                if (best >= MAX_RAID_SUBGROUPS || healers[sub] < healers[best])
                     best = sub;
-            if (best < MAX_RAID_SUBGROUPS && best != current)
+            if (best < MAX_RAID_SUBGROUPS && best != current && healers[best] < healers[current])
             {
-                group->ChangeMembersGroup(me->GetObjectGuid(), best);
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: healer moves to raid group %u (%u healer(s) there before)",
-                    me->GetName(), uint32(best) + 1, uint32(healers[best]));
+                Player* pTrade = nullptr;
+                if (!group->HasFreeSlotSubGroup(best))
+                    for (GroupReference* itr = group->GetFirstMember(); itr != nullptr && !pTrade; itr = itr->next())
+                        if (Player* pMember = itr->getSource())
+                            if (group->GetMemberGroup(pMember->GetObjectGuid()) == best)
+                                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                                    if (pAI->GetRole() != ROLE_HEALER)
+                                        pTrade = pMember;
+                if (group->HasFreeSlotSubGroup(best))
+                    group->ChangeMembersGroup(me->GetObjectGuid(), best);
+                else if (pTrade)
+                    group->SwapMembersSubGroups(me, pTrade);
+                if (group->GetMemberGroup(me->GetObjectGuid()) == best)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: healer moves to raid group %u (%u healer(s) there before)%s%s",
+                        me->GetName(), uint32(best) + 1, uint32(healers[best]), pTrade ? ", trades places with " : "",
+                        pTrade ? pTrade->GetName() : "");
             }
         }
     }
