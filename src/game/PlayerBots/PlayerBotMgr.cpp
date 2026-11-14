@@ -1807,6 +1807,60 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
     return true;
 }
 
+// .partybot me <tank|heal|dps> [gear level] (24): your own test character (select yourself or nothing) gets
+// what a new max-level bot of that role gets: level, trainer/quest spells, class books, role talents, the gear
+// level outfit (default: the bots' gear level), weapon skills, bags, reagents, hunter quiver + ammo, First Aid.
+// Worn items go to your bags (mailed when full). Refused without changes: a role the class cannot do, no
+// outfit for that gear level, dead, in combat.
+bool ChatHandler::HandlePartyBotMeCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    auto refuse = [this, pPlayer](std::string const& text)
+    {
+        SendSysMessage(text.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Me] %s: refused: %s", pPlayer->GetName(), text.c_str());
+        SetSentErrorMessage(true);
+        return false;
+    };
+    Player* pSelected = GetSelectedPlayer();
+    if (pSelected && pSelected != pPlayer)
+        return refuse("Select yourself or nothing: .partybot me only changes your own character.");
+
+    std::string word;
+    if (char* arg = ExtractArg(&args))
+        word = arg;
+    std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    CombatBotRoles role = ROLE_INVALID;
+    if (word == "tank")
+        role = ROLE_TANK;
+    else if (word == "heal" || word == "healer")
+        role = ROLE_HEALER;
+    else if (word == "dps")
+        role = GetDpsRoleForClass(pPlayer->GetClass());
+    else
+        return refuse("Usage: .partybot me tank|heal|dps [gear level 1-9] (default: the bots' gear level). Sets up your own test character like a bot of that role.");
+
+    uint32 gearLevel = CombatBotBaseAI::GetDefaultGearLevel();
+    if (char* arg = ExtractArg(&args))
+    {
+        gearLevel = uint32(atoi(arg));
+        if (gearLevel < 1 || gearLevel > 9)
+            return refuse("Gear level: a number from 1 to 9, e.g. .partybot me tank 2");
+    }
+    if (!CombatBotBaseAI::CanClassDoRole(pPlayer->GetClass(), role))
+        return refuse(std::string("Your class cannot be ") + (word == "dps" ? "damage" : word) + " (bots cannot either). Nothing was changed.");
+    if (!pPlayer->IsAlive())
+        return refuse("You are dead. Nothing was changed.");
+    if (pPlayer->IsInCombat())
+        return refuse("You are in combat. Nothing was changed.");
+
+    std::string const reply = PartyBotAI::SetUpPlayerLikeBot(pPlayer, role, uint8(gearLevel));
+    if (!reply.empty() && reply[0] == '!')
+        return refuse(reply.substr(1));
+    SendSysMessage(reply.c_str());
+    return true;
+}
+
 // .partybot raid [name] (default bwl): adds every bot listed in raid_<name>.txt (server folder), one
 // ".partybot add" line per bot (e.g. "warrior tank orc male"), in file order (first tank = MT).
 bool ChatHandler::HandlePartyBotRaidCommand(char* args)

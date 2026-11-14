@@ -3040,6 +3040,16 @@ void CombatBotBaseAI::SetDefaultGearLevel(uint8 level)
     }
 }
 
+PlayerPremadeGearTemplate const* CombatBotBaseAI::FindGearLevelOutfit(uint8 playerClass, CombatBotRoles role, uint8 level, uint8 gearLevel)
+{
+    std::string const tag = gearLevel <= 1 ? "preraid" : "gl" + std::to_string(gearLevel);
+    for (auto const& itr : sObjectMgr.GetPlayerPremadeGearTemplates())
+        if (itr.second.requiredClass == playerClass && itr.second.role == role && itr.second.level == level &&
+            itr.second.name.find(tag) != std::string::npos)
+            return &itr.second;
+    return nullptr;
+}
+
 void CombatBotBaseAI::EquipRoleGear(uint8 gearLevel)
 {
     LearnArmorProficiencies();
@@ -3122,7 +3132,8 @@ void CombatBotBaseAI::EquipRoleGear(uint8 gearLevel)
             }
             return false;
         };
-        if (level >= 2 && applyOutfit("gl2"))
+        // 24: any gear level N >= 2 uses the outfits named "glN" (GL3+ work as soon as their rows exist).
+        if (level >= 2 && applyOutfit(("gl" + std::to_string(level)).c_str()))
             return;
         if (level >= 2)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: no gear level %u outfit for this class/role, pre-raid set instead",

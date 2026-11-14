@@ -424,6 +424,11 @@ public:
     bool IsLevelSynced() const { return m_race && m_class && m_cloneGuid.IsEmpty(); }
     void SyncLevelWithLeader(Player const* pLeader);
     void LearnSpellsAndTalentsForLevel(bool resetTalents);
+    // 24 .partybot me: sets a real player (test character) up like a new max-level bot of that role -
+    // the same steps, run on the player through a temporary helper object (no AI is attached to the
+    // player). Worn items go to the bags (mailed when the bags are full). Returns the chat reply;
+    // refusals start with '!'.
+    static std::string SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role, uint8 gearLevel);
     // Class book spells up to the bot's level (Prayer of Fortitude, Gift of the Wild...), raid-drop
     // books skipped. Log "[Book]".
     void LearnClassBookSpells();

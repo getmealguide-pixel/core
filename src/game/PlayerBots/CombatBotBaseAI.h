@@ -5,6 +5,8 @@
 #include "SpellEntry.h"
 #include "Player.h"
 
+struct PlayerPremadeGearTemplate;
+
 struct HealSpellCompare
 {
     bool operator() (SpellEntry const* const lhs, SpellEntry const* const rhs) const
@@ -100,6 +102,8 @@ public:
     bool IsUsableGearCandidate(ItemPrototype const* pProto, bool onlyPvE, uint8 honorRank) const;
     // Scored gear for the bot's class, role and level; replaces everything equipped.
     void EquipRoleGear(uint8 gearLevel = 0);     // max level: outfit of that gear level (0 = default level)
+    // 24: outfit rows of a gear level (1 = names with "preraid", N >= 2 = names with "glN"); nullptr = none.
+    static PlayerPremadeGearTemplate const* FindGearLevelOutfit(uint8 playerClass, CombatBotRoles role, uint8 level, uint8 gearLevel);
     static uint8 GetDefaultGearLevel();          // gear level for new bots (gearlevel.txt, default 1)
     static void SetDefaultGearLevel(uint8 level);
     // Score of an item for the bot's class and role; negative = unsuitable.

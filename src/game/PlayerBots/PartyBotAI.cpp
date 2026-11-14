@@ -3683,6 +3683,93 @@ void PartyBotAI::RespecForRole()
     m_resetSpellData = true;
 }
 
+// 24 .partybot me (user 2026-11-14): a test character gets what a new max-level bot of the role gets, in
+// the bot's order (PartyBotAI spawn): level, premade spec, role talents + quest/trainer spells + class books,
+// weapon/armour skills, bags, the gear level outfit, spell reagents, quiver + ammo, First Aid. The steps
+// run through a temporary PartyBotAI whose "me" is the player; it is never attached to him.
+std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role, uint8 gearLevel)
+{
+    uint32 const maxLevel = sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL);
+    if (!FindGearLevelOutfit(pPlayer->GetClass(), role, uint8(maxLevel), gearLevel))
+    {
+        std::string levels;
+        for (uint8 level = 1; level <= 9; ++level)
+            if (FindGearLevelOutfit(pPlayer->GetClass(), role, uint8(maxLevel), level))
+                levels += (levels.empty() ? "" : ", ") + std::to_string(level);
+        return "!No gear level " + std::to_string(gearLevel) + " outfit for your class and role " + GetRoleName(role) +
+            ". Gear levels that exist for it: " + (levels.empty() ? "none" : levels) + ". Nothing was changed.";
+    }
+
+    PartyBotAI tool(pPlayer, nullptr, role, pPlayer->GetRace(), pPlayer->GetClass(), uint8(maxLevel), pPlayer->GetMapId(),
+        pPlayer->GetInstanceId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation());
+    tool.SetPlayer(pPlayer);
+
+    uint32 const oldLevel = pPlayer->GetLevel();
+    size_t const oldSpells = pPlayer->GetSpellMap().size();
+    if (oldLevel < maxLevel)
+    {
+        pPlayer->GiveLevel(maxLevel);
+        pPlayer->InitTalentForLevel();
+        pPlayer->SetUInt32Value(PLAYER_XP, 0);
+    }
+    tool.LearnPremadeSpecForClass();
+    tool.LearnSpellsAndTalentsForLevel(true);
+    pPlayer->UpdateSkillsToMaxSkillsForLevel();
+    tool.FillEmptyBagSlots();
+
+    // Old gear: into the bags, mailed to the player when they are full (nothing is destroyed).
+    uint32 bagged = 0;
+    std::string mailed;
+    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+    {
+        Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!pItem)
+            continue;
+        ItemPosCountVec dest;
+        uint8 bagSlot = 0;
+        bool const fits = pPlayer->CanStoreItem(NULL_BAG, NULL_SLOT, dest, pItem, bagSlot, false) == EQUIP_ERR_OK;
+        std::string const name = pItem->GetProto()->Name1;
+        pPlayer->AutoUnequipItemFromSlot(slot);
+        if (fits)
+            ++bagged;
+        else
+            mailed += (mailed.empty() ? "" : ", ") + name;
+    }
+
+    tool.EquipRoleGear(gearLevel);
+    pPlayer->UpdateSkillsToMaxSkillsForLevel(); // weapon types of the outfit
+    tool.ResetSpellData();
+    tool.PopulateSpellData();
+    tool.AddAllSpellReagents();
+    tool.EquipAmmoBag();
+    tool.AddRangedAmmo();
+    tool.UpdateFirstAid();
+
+    PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(pPlayer->GetClass(), role, uint8(maxLevel), gearLevel);
+    uint32 wanted = 0, worn = 0;
+    std::string missing;
+    for (auto const& item : pOutfit->items)
+    {
+        if (item.requiredTeam && item.requiredTeam != uint32(pPlayer->GetTeam()))
+            continue;
+        ++wanted;
+        if (pPlayer->HasItemWithIdEquipped(item.itemId))
+            ++worn;
+        else if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(item.itemId))
+            missing += (missing.empty() ? "" : ", ") + std::string(pProto->Name1);
+    }
+    PlayerPremadeSpecTemplate const* pSpec = tool.GetRoleSpec();
+    char text[1024];
+    snprintf(text, sizeof(text), "Set up as %s: level %u -> %u, spell book %+d, talents %s (%u unspent), gear level %u outfit '%s' "
+        "%u of %u worn%s%s; old gear: %u item(s) in your bags%s%s.%s", GetRoleName(role), oldLevel, pPlayer->GetLevel(),
+        int32(pPlayer->GetSpellMap().size()) - int32(oldSpells), pSpec ? pSpec->name.c_str() : "none (no spec for this role)",
+        pPlayer->GetFreeTalentPoints(), uint32(gearLevel), pOutfit->name.c_str(), worn, wanted, missing.empty() ? "" : ", NOT worn: ",
+        missing.c_str(), bagged, mailed.empty() ? "" : ", mailed to you (bags full): ", mailed.c_str(),
+        pPlayer->GetClass() == CLASS_HUNTER ? " Quiver/pouch and ammo added." : "");
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Me] %s: %s", pPlayer->GetName(), text);
+    return text;
+}
+
 void PartyBotAI::SyncLevelWithLeader(Player const* pLeader)
 {
     uint32 const oldLevel = me->GetLevel();
