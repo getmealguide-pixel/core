@@ -5758,6 +5758,8 @@ static PartyBotSwapFill const s_tankFireFill[] =
     { 19164, EQUIPMENT_SLOT_HANDS,    0 },                      // Dark Iron Gauntlets
     { 17014, EQUIPMENT_SLOT_WRISTS,   0 },                      // Dark Iron Bracers
     { 18638, EQUIPMENT_SLOT_TRINKET2, 0 },                      // Hyper-Radiant Flame Reflector (needs Engineering)
+    { 12602, EQUIPMENT_SLOT_OFFHAND,  0 },                      // Draconian Deflector (user 2026-11-14), keeps the shield enchant
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet (user 2026-11-14)
 };
 // Pairs: the second slot first, so a single FR ring/trinket replaces the second one (draft: trinket 2).
 static uint8 const s_fireSwapSlots[] =
@@ -5765,6 +5767,7 @@ static uint8 const s_fireSwapSlots[] =
     EQUIPMENT_SLOT_HEAD, EQUIPMENT_SLOT_NECK, EQUIPMENT_SLOT_SHOULDERS, EQUIPMENT_SLOT_BACK, EQUIPMENT_SLOT_CHEST,
     EQUIPMENT_SLOT_WRISTS, EQUIPMENT_SLOT_HANDS, EQUIPMENT_SLOT_WAIST, EQUIPMENT_SLOT_LEGS, EQUIPMENT_SLOT_FEET,
     EQUIPMENT_SLOT_FINGER2, EQUIPMENT_SLOT_FINGER1, EQUIPMENT_SLOT_TRINKET2, EQUIPMENT_SLOT_TRINKET1,
+    EQUIPMENT_SLOT_OFFHAND, // shields only: a worn shield for an owned shield with more fire resistance
 };
 
 static int32 GetItemFireResistance(Item const* pItem)
@@ -5843,11 +5846,14 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill)
         Item const* pWorn = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
         if (swap == PB_GEAR_SWAP_ONYXIA && pWorn && pWorn->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK)
             continue;
+        bool const shieldSlot = slot == EQUIPMENT_SLOT_OFFHAND;
+        if (shieldSlot && (!pWorn || pWorn->GetProto()->InventoryType != INVTYPE_SHIELD))
+            continue;
         int32 best = pWorn ? GetItemFireResistance(pWorn) : 0;
         Item* pBest = nullptr;
         for (Item* pItem : owned)
         {
-            if (used.count(pItem))
+            if (used.count(pItem) || (shieldSlot && pItem->GetProto()->InventoryType != INVTYPE_SHIELD))
                 continue;
             if (swap == PB_GEAR_SWAP_ONYXIA ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemFireResistance(pItem) <= best)
                 continue;
