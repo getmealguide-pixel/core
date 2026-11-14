@@ -2,6 +2,8 @@
 #include "Policies/SingletonImp.h"
 #include "PlayerBotMgr.h"
 #include "MasterPlayer.h"
+#include "GossipDef.h"
+#include "GameObject.h"
 #include "ObjectMgr.h"
 #include "World.h"
 #include "WorldSession.h"
@@ -204,6 +206,117 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
 // action bars show, on entering the world, so a bar row of them works without dragging anything.
 #define PB_CMD_ITEM_FIRST 90001
 #define PB_CMD_ITEM_LAST 90099
+#define PB_SPOT_MENU_GO 900001       // gameobject_template "Spot Menu" (gossip source next to the player)
+
+// 23 (user 2026-11-15): the Spot Menu: every spot save on one click list. Entries run partybot
+// subcommands (";" between several); "#target" / "#cleartarget" use the selected bot's name.
+struct SpotMenuEntry { char const* label; char const* commands; };
+static SpotMenuEntry const s_spotMenu[] =
+{
+    { "Save MT spot",                               "spot save mt" },
+    { "Save OT1 spot",                              "spot save ot1" },
+    { "Save OT2 spot",                              "spot save ot2" },
+    { "Save OT3 spot",                              "spot save ot3" },
+    { "Save OT4 spot",                              "spot save ot4" },
+    { "Save ALL 4 OT spots here",                   "spot save ot1;spot save ot2;spot save ot3;spot save ot4" },
+    { "Save Melee spot (they stand around it)",     "spot save melee close" },
+    { "Save Ranged + Healer spots (run, 3 yd)",     "spot run ranged+healer 3" },
+    { "Save Ranged spot (around it)",               "spot save ranged close" },
+    { "Save Healer spot (around it)",               "spot save healer close" },
+    { "Save Bomb spot",                             "spot save bomb" },
+    { "Save Bomb2 spot",                            "spot save bomb2" },
+    { "Save HUNTER spot (around it)",               "spot save hunter close" },
+    { "Save MAGE spot (around it)",                 "spot save mage close" },
+    { "Save WARLOCK spot (around it)",              "spot save warlock close" },
+    { "Save PRIEST spot (around it)",               "spot save priest close" },
+    { "Save SHAMAN spot (around it)",               "spot save shaman close" },
+    { "Save DRUID spot (around it)",                "spot save druid close" },
+    { "Save ROGUE spot (around it)",                "spot save rogue close" },
+    { "Save WARRIOR (dps) spot (around it)",        "spot save warrior close" },
+    { "Save spot for your TARGETED bot",            "#target" },
+    { "Clear spot of your TARGETED bot",            "#cleartarget" },
+    { "Clear all CLASS spots (back to role spots)", "spot clear hunter;spot clear mage;spot clear warlock;spot clear priest;spot clear shaman;spot clear druid;spot clear rogue;spot clear warrior" },
+    { "Spot info (check all spots)",                "spot info" },
+    { "All bots to their spots NOW",                "spot go" },
+};
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_spotMenuPending; // player -> menu object, send time
+
+void PlayerBotMgr::ShowSpotMenu(Player* pPlayer)
+{
+    // The menu needs an object next to the player as its source: a small book that lasts 5 minutes.
+    float const angle = pPlayer->GetOrientation();
+    float const x = pPlayer->GetPositionX() + std::cos(angle), y = pPlayer->GetPositionY() + std::sin(angle);
+    GameObject* pBook = pPlayer->SummonGameObject(PB_SPOT_MENU_GO, x, y, pPlayer->GetPositionZ(), angle, 0.0f, 0.0f, 0.0f, 0.0f, 300000);
+    if (!pBook)
+    {
+        ChatHandler(pPlayer).SendSysMessage("Spot Menu could not open (menu object missing).");
+        return;
+    }
+    // Sent on the next world ticks, after the client knows the book.
+    s_spotMenuPending[pPlayer->GetObjectGuid()] = { pBook->GetObjectGuid(), WorldTimer::getMSTime() };
+}
+
+static void SendSpotMenu(Player* pPlayer, ObjectGuid bookGuid)
+{
+    pPlayer->PlayerTalkClass->ClearMenus();
+    for (uint32 i = 0; i < sizeof(s_spotMenu) / sizeof(s_spotMenu[0]); ++i)
+        pPlayer->PlayerTalkClass->GetGossipMenu().AddMenuItem(0, s_spotMenu[i].label, 1, i + 1);
+    pPlayer->PlayerTalkClass->SendGossipMenu(DEFAULT_GOSSIP_MESSAGE, bookGuid);
+}
+
+static void UpdateSpotMenus()
+{
+    for (auto itr = s_spotMenuPending.begin(); itr != s_spotMenuPending.end();)
+    {
+        if (WorldTimer::getMSTimeDiffToNow(itr->second.second) < 400)
+        {
+            ++itr;
+            continue;
+        }
+        if (Player* pPlayer = ObjectAccessor::FindPlayer(itr->first))
+            SendSpotMenu(pPlayer, itr->second.first);
+        itr = s_spotMenuPending.erase(itr);
+    }
+}
+
+bool PlayerBotMgr::OnSpotMenuSelect(Player* pPlayer, GameObject* pBook, uint32 action)
+{
+    if (pBook->GetEntry() != PB_SPOT_MENU_GO)
+        return false;
+    if (action >= 1 && action <= sizeof(s_spotMenu) / sizeof(s_spotMenu[0]))
+    {
+        SpotMenuEntry const& entry = s_spotMenu[action - 1];
+        std::vector<std::string> commands;
+        std::string const special = entry.commands;
+        if (special == "#target" || special == "#cleartarget")
+        {
+            Player* pTarget = ObjectAccessor::FindPlayer(pPlayer->GetSelectionGuid());
+            if (!pTarget || pTarget == pPlayer)
+                ChatHandler(pPlayer).SendSysMessage("Target a bot first, then choose this again.");
+            else
+            {
+                std::string botName = pTarget->GetName();
+                std::transform(botName.begin(), botName.end(), botName.begin(), ::tolower);
+                commands.push_back(special == "#target" ? "spot save " + botName + " close" : "spot clear " + botName);
+            }
+        }
+        else
+        {
+            std::stringstream list(special);
+            for (std::string command; std::getline(list, command, ';');)
+                commands.push_back(command);
+        }
+        ChatHandler handler(pPlayer->GetSession());
+        for (auto const& command : commands)
+        {
+            std::string const full = ".partybot " + command;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: Spot Menu \"%s\" -> %s", pPlayer->GetName(), entry.label, full.c_str());
+            handler.ParseCommands(full.c_str());
+        }
+    }
+    SendSpotMenu(pPlayer, pBook->GetObjectGuid()); // stays open for the next save
+    return true;
+}
 
 bool PlayerBotMgr::UseCommandItem(Player* pPlayer, Item* pItem)
 {
@@ -261,6 +374,7 @@ std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
 
 void PlayerBotMgr::Update(uint32 diff)
 {
+    UpdateSpotMenus();
     // F3: kite path recordings follow their leader every world tick (bots not needed).
     PartyBotAI::UpdateKitePathRecordings();
     // 23a: spread recordings (.partybot spot run) follow their leader every world tick.
@@ -1594,6 +1708,13 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
     std::string action, name;
     in >> action >> name;
     std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+
+    // 23 (user 2026-11-15): .partybot spot menu = a click list of every spot save (one button, no slots).
+    if (action == "menu")
+    {
+        PlayerBotMgr::ShowSpotMenu(pPlayer);
+        return true;
+    }
 
     if (action == "save" && !name.empty() && name != "all")
     {

@@ -7759,6 +7759,20 @@ void PartyBotAI::GoToRoleSpot()
 
 std::string PartyBotAI::GetRoleSpotName() const
 {
+    // 23 (user 2026-11-15): a spot saved under this bot's name, then under its class (hunter, mage, ..),
+    // beats its role spot. Tanks keep their slot spots (mt, ot1..).
+    if (m_role != ROLE_TANK)
+    {
+        std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+        std::string own = me->GetName();
+        std::transform(own.begin(), own.end(), own.begin(), ::tolower);
+        if (FindSpot(spots, own.c_str()))
+            return own;
+        static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+        if (me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) && *classNames[me->GetClass()] &&
+            FindSpot(spots, classNames[me->GetClass()]))
+            return classNames[me->GetClass()];
+    }
     std::string name;
     switch (m_role)
     {
