@@ -1238,6 +1238,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 if (pBoss->IsInCombat())
                     WakeUp();
 
+        // 23: a running chase stops once a big target is in melee reach (it would end inside his body).
+        if ((GetRole() == ROLE_MELEE_DPS || m_role == ROLE_TANK) &&
+            me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+            if (Unit* pChased = me->GetVictim())
+                if (IsBigMeleeTarget(pChased) && me->CanReachWithMeleeAutoAttack(pChased))
+                    StepIntoBigMeleeReach(pChased);
+
         // Entering combat (attacked, or the group pulled): think on the next tick, not after
         // the rest of the update interval.
         bool const inCombat = me->IsInCombat();
@@ -7751,7 +7758,9 @@ bool PartyBotAI::UpdateSpotGrab()
         if (!m_grabOnMeSince)
             m_grabOnMeSince = WorldTimer::getMSTime();
         // Boss coming at this tank (right after a tank pull): meet him instead of waiting.
-        if (!me->CanReachWithMeleeAutoAttack(pBoss) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+        if (!me->CanReachWithMeleeAutoAttack(pBoss) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE &&
+            !(me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE && me->IsMoving()) &&
+            !StepIntoBigMeleeReach(pBoss))
             me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
         float const lead = GetThreatLead(pBoss, true);
         uint32 const onMe = WorldTimer::getMSTimeDiffToNow(m_grabOnMeSince);
@@ -7779,10 +7788,13 @@ bool PartyBotAI::UpdateSpotGrab()
         me->Attack(pBoss, true);
     if (!me->CanReachWithMeleeAutoAttack(pBoss))
     {
-        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE &&
+            !(me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE && me->IsMoving()) &&
+            !StepIntoBigMeleeReach(pBoss))
             me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
         return true;
     }
+    StepIntoBigMeleeReach(pBoss); // in reach: a chase still running into a big boss stops here
     // In reach: taunt; if no taunt is ready, the tank rotation builds threat (role duty).
     return TauntIfAllowed(pBoss, slots, false);
 }

@@ -3878,8 +3878,47 @@ void CombatBotBaseAI::BeginChasing(Unit* pVictim) const
     else if (me->HasDistanceCasterMovement())
         me->SetCasterChaseDistance(0.0f);
 
+    // 23 (user 2026-11-14 22:30): a chase ends at the target's body, not at its melee reach: the main tank
+    // stood inside Vaelastrasz. A melee chaser of a big target stands still in reach or steps in only just.
+    if (!me->HasDistanceCasterMovement() && StepIntoBigMeleeReach(pVictim))
+        return;
+
     // we use dist = 1 always so we can specify angle, instead of spreading around target like mobs
     me->GetMotionMaster()->MoveChase(pVictim, 1.0f, m_role == ROLE_MELEE_DPS ? M_PI_F : 0.0f);
+}
+
+bool CombatBotBaseAI::IsBigMeleeTarget(Unit const* pVictim) const
+{
+    return pVictim && me->GetCombatReachToTarget(pVictim, false, 0.0f, true) > BIG_MELEE_REACH;
+}
+
+// 23: big target in melee reach: stop and face it. Out of reach: walk straight toward it to just inside the
+// reach (from where the bot stands, no circling behind a dragon's tail). False: not a big target.
+bool CombatBotBaseAI::StepIntoBigMeleeReach(Unit* pVictim) const
+{
+    if (!IsBigMeleeTarget(pVictim))
+        return false;
+    if (me->CanReachWithMeleeAutoAttack(pVictim))
+    {
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+            me->GetMotionMaster()->MoveIdle();
+        if (me->IsMoving())
+            me->StopMoving();
+        me->SetFacingToObject(pVictim);
+        return true;
+    }
+    float const reach = me->GetCombatReachToTarget(pVictim, false, 0.0f, true);
+    float const stand = std::max(1.0f, reach - BIG_MELEE_STEP_IN_MARGIN);
+    float const angle = pVictim->GetAngle(me);
+    float const x = pVictim->GetPositionX() + stand * std::cos(angle);
+    float const y = pVictim->GetPositionY() + stand * std::sin(angle);
+    float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
+    if (z <= INVALID_HEIGHT)
+        z = pVictim->GetPositionZ();
+    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: steps in to %.1f yd of %s (melee reach %.1f yd, was %.1f yd; no chase into him)",
+        me->GetName(), stand, GetLogName(pVictim).c_str(), reach, me->GetDistance(pVictim, SizeFactor::None));
+    return true;
 }
 
 bool CombatBotBaseAI::SummonShamanTotems()

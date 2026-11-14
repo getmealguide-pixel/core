@@ -168,6 +168,11 @@ public:
     uint8 GetHighestHonorRankFromEquippedItems() const;
     void UpdateVisualHonorRankBasedOnItems();
     void BeginChasing(Unit* pVictim) const;
+    // 23: a target whose melee reach is this long (Vaelastrasz ~18 yd) is not chased into its body.
+    static constexpr float BIG_MELEE_REACH = 6.0f;
+    static constexpr float BIG_MELEE_STEP_IN_MARGIN = 1.5f;
+    bool IsBigMeleeTarget(Unit const* pVictim) const;
+    bool StepIntoBigMeleeReach(Unit* pVictim) const;
     virtual bool MayChase(Unit* /*pVictim*/) const { return true; } // F6: party bots, ground fire near
     // False while a higher-priority order (e.g. "stay") forbids the bot from moving on its own.
     virtual bool CanMoveOnOwn() const { return true; }
