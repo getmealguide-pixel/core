@@ -6145,120 +6145,84 @@ static PartyBotSwapFill const s_tankFireFill[] =
     { 12602, EQUIPMENT_SLOT_OFFHAND,  0 },                      // Draconian Deflector (user 2026-11-14), keeps the shield enchant
     { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet (user 2026-11-14)
 };
-// 21b (user 2026-11-14): healer/DPS FR sets per armour class; weapons, off-hand and wand always stay.
-// Gear level 1 = no Molten Core/Onyxia items. Wildfire Cape gets +7 FR; other pieces copy the worn enchant.
-#define PB_ITEM_WARD_OF_THE_ELEMENTS 12065      // trinket 8 FR (BRD quest)
-#define PB_ITEM_ONYXIA_BLOOD_TALISMAN 18406     // trinket 15 FR (Onyxia quest; one reward per character)
-// Cloth (mage, warlock, priest): option A, full armour + jewellery.
-static PartyBotSwapFill const s_clothFireFillGl1[] =
+// 21b (user 2026-11-14, revised): healers/DPS keep their own gear (Tier 1 set bonus kept: at most one Tier 1
+// piece swapped; the Tier 2 legs slot is free) and add a few FR pieces with stats for their role plus one FR ring;
+// only tanks wear heavy FR. Weapons, off-hand, wand, neck and trinkets stay (outfits already carry Onyxia Tooth
+// Pendant / Royal Seal of Eldre'Thalas where they fit). Back: gear level 1 Wildfire Cape (+7 FR, created only),
+// gear level 2+ the Onyxia Scale Cloak (+7, filled for every bot above). Gear level 1 = no Molten Core/Onyxia
+// items. Pieces copy the worn slot's enchant.
+#define PB_FILL_WILDFIRE_CAPE { 12905, EQUIPMENT_SLOT_BACK, PB_ENCHANT_FR_CLOAK }
+#define PB_FILL_OCEANS_BREEZE { 18399, EQUIPMENT_SLOT_FINGER1, 0 }   // ring 15 FR, 7 agi 4 str 4 sta (MC Hydraxian quest)
+#define PB_FILL_TIDAL_LOOP    { 18398, EQUIPMENT_SLOT_FINGER1, 0 }   // ring 15 FR, 7 int 4 spi 4 sta (same quest)
+// Black Dragon Mail: 2 pieces +1% hit (hunter, fury warrior).
+static PartyBotSwapFill const s_blackDragonFillGl1[] =
 {
-    { 14130, EQUIPMENT_SLOT_HEAD,     0 },                      // Wizardweave Turban 18 (tailoring)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15 (UBRS quest)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7 (UBRS)
-    { 12609, EQUIPMENT_SLOT_CHEST,    0 },                      // Polychromatic Visionwrap 20 (UBRS)
-    { 11768, EQUIPMENT_SLOT_WRISTS,   0 },                      // Incendic Bracers 14 (BRD)
-    { 14132, EQUIPMENT_SLOT_LEGS,     0 },                      // Wizardweave Leggings 16 (tailoring)
-    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15 (Stratholme)
-    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10 (UBRS key quest)
-    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10 (Stratholme quest)
-    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+    PB_FILL_WILDFIRE_CAPE,
+    { 15050, EQUIPMENT_SLOT_CHEST,    0 },                      // Black Dragonscale Breastplate 12 (+50 AP)
+    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13 (+54 AP)
 };
-static PartyBotSwapFill const s_clothFireFill[] =
+static PartyBotSwapFill const s_blackDragonFill[] =
 {
-    { 14130, EQUIPMENT_SLOT_HEAD,     0 },                      // Wizardweave Turban 18
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 16980, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Flarecore Mantle 24 (tailoring, MC)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 12609, EQUIPMENT_SLOT_CHEST,    0 },                      // Polychromatic Visionwrap 20
-    { 11768, EQUIPMENT_SLOT_WRISTS,   0 },                      // Incendic Bracers 14
-    { 16979, EQUIPMENT_SLOT_HANDS,    0 },                      // Flarecore Gloves 25 (tailoring, MC)
-    { 14132, EQUIPMENT_SLOT_LEGS,     0 },                      // Wizardweave Leggings 16
-    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15
-    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15 (MC Hydraxian quest)
-    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10 (Onyxia)
+    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13 (+54 AP; Tier 2 legs slot)
+    { 16984, EQUIPMENT_SLOT_FEET,     0 },                      // Black Dragonscale Boots 24 (+28 AP; MC materials)
+    PB_FILL_OCEANS_BREEZE,
 };
-// Leather (rogue, druid): option A, leather only.
-static PartyBotSwapFill const s_leatherFireFillGl1[] =
+static PartyBotSwapFill const s_mageFireFillGl1[] =
 {
-    { 18325, EQUIPMENT_SLOT_HEAD,     0 },                      // Felhide Cap 8 (Dire Maul)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 15055, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Volcanic Shoulders 18 (leatherworking)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 15053, EQUIPMENT_SLOT_CHEST,    0 },                      // Volcanic Breastplate 20 (leatherworking)
-    { 11764, EQUIPMENT_SLOT_WRISTS,   0 },                      // Cinderhide Armsplints 10 (BRD)
-    { 12464, EQUIPMENT_SLOT_HANDS,    0 },                      // Bloodfire Talons 10 (Sunken Temple)
-    { 13526, EQUIPMENT_SLOT_WAIST,    0 },                      // Flamescarred Girdle 20 (Stratholme)
-    { 15054, EQUIPMENT_SLOT_LEGS,     0 },                      // Volcanic Leggings 20 (leatherworking)
-    { 18043, EQUIPMENT_SLOT_FEET,     0 },                      // Coal Miner Boots 10 (BRD)
-    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10
-    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10
-    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+    PB_FILL_WILDFIRE_CAPE,
+    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15 (+29 fire damage, Stratholme)
 };
-static PartyBotSwapFill const s_leatherFireFill[] =
+static PartyBotSwapFill const s_mageFireFill[] =
 {
-    { 16983, EQUIPMENT_SLOT_HEAD,     0 },                      // Molten Helm 29 (leatherworking, MC)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 19139, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fireguard Shoulders 22 (MC Majordomo cache)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 15053, EQUIPMENT_SLOT_CHEST,    0 },                      // Volcanic Breastplate 20
-    { 11764, EQUIPMENT_SLOT_WRISTS,   0 },                      // Cinderhide Armsplints 10
-    { 12464, EQUIPMENT_SLOT_HANDS,    0 },                      // Bloodfire Talons 10
-    { 19149, EQUIPMENT_SLOT_WAIST,    0 },                      // Lava Belt 26 (leatherworking, MC)
-    { 15054, EQUIPMENT_SLOT_LEGS,     0 },                      // Volcanic Leggings 20
-    { 16982, EQUIPMENT_SLOT_FEET,     0 },                      // Corehound Boots 24 (leatherworking, MC)
-    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15
-    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10
+    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15 (+29 fire damage)
+    { 19165, EQUIPMENT_SLOT_LEGS,     0 },                      // Flarecore Leggings 16 (+43 spell damage; MC)
+    PB_FILL_TIDAL_LOOP,
 };
-// Mail (hunter, shaman): option B, mail with leather in the gaps (GL1 head + waist, GL2 head).
-static PartyBotSwapFill const s_mailFireFillGl1[] =
+static PartyBotSwapFill const s_casterFireFillGl1[] =             // warlock, priest (gear level 1)
 {
-    { 18325, EQUIPMENT_SLOT_HEAD,     0 },                      // Felhide Cap 8 (leather, Dire Maul)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 13133, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Drakesfire Epaulets 10 (world drop)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 8367,  EQUIPMENT_SLOT_CHEST,    0 },                      // Dragonscale Breastplate 13 (leatherworking)
-    { 11765, EQUIPMENT_SLOT_WRISTS,   0 },                      // Pyremail Wristguards 10 (BRD)
-    { 11814, EQUIPMENT_SLOT_HANDS,    0 },                      // Molten Fists 10 (BRD)
-    { 13526, EQUIPMENT_SLOT_WAIST,    0 },                      // Flamescarred Girdle 20 (leather, Stratholme)
-    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13 (leatherworking)
-    { 18047, EQUIPMENT_SLOT_FEET,     0 },                      // Flame Walkers 18 (UBRS)
-    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10
-    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10
-    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+    PB_FILL_WILDFIRE_CAPE,
 };
-static PartyBotSwapFill const s_mailFireFill[] =
+static PartyBotSwapFill const s_warlockFireFill[] =               // warlock, shadow priest
 {
-    { 16983, EQUIPMENT_SLOT_HEAD,     0 },                      // Molten Helm 29 (leather, MC)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 16988, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fiery Chain Shoulders 25 (blacksmithing, MC)
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 8367,  EQUIPMENT_SLOT_CHEST,    0 },                      // Dragonscale Breastplate 13
-    { 11765, EQUIPMENT_SLOT_WRISTS,   0 },                      // Pyremail Wristguards 10
-    { 11814, EQUIPMENT_SLOT_HANDS,    0 },                      // Molten Fists 10
-    { 16989, EQUIPMENT_SLOT_WAIST,    0 },                      // Fiery Chain Girdle 24 (blacksmithing, MC)
-    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13
-    { 16984, EQUIPMENT_SLOT_FEET,     0 },                      // Black Dragonscale Boots 24 (leatherworking, MC)
-    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15
-    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10
+    { 16979, EQUIPMENT_SLOT_HANDS,    0 },                      // Flarecore Gloves 25 (14 int; MC materials)
+    { 19165, EQUIPMENT_SLOT_LEGS,     0 },                      // Flarecore Leggings 16 (+43 spell damage)
+    PB_FILL_TIDAL_LOOP,
 };
-// Plate DPS (fury warrior): option D, only pieces with 15+ FR; no rings, trinkets or green Thorium/Runic items.
-static PartyBotSwapFill const s_plateFireFillGl1[] =
+static PartyBotSwapFill const s_priestHealFireFill[] =
 {
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 11604, EQUIPMENT_SLOT_CHEST,    0 },                      // Dark Iron Plate 19 (blacksmithing, BRD materials)
-    { 13527, EQUIPMENT_SLOT_FEET,     0 },                      // Lavawalker Greaves 20 (Stratholme)
+    { 16980, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Flarecore Mantle 24 (10 int, 10 spirit; MC)
+    PB_FILL_TIDAL_LOOP,
 };
-static PartyBotSwapFill const s_plateFireFill[] =
+static PartyBotSwapFill const s_rogueFireFillGl1[] =
 {
-    { 19148, EQUIPMENT_SLOT_HEAD,     0 },                      // Dark Iron Helm 35 (keeps the normal head's enchant)
-    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
-    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
-    { 11604, EQUIPMENT_SLOT_CHEST,    0 },                      // Dark Iron Plate 19
-    { 17014, EQUIPMENT_SLOT_WRISTS,   0 },                      // Dark Iron Bracers 18 (user 2026-11-14)
-    { 19164, EQUIPMENT_SLOT_HANDS,    0 },                      // Dark Iron Gauntlets 28
-    { 17013, EQUIPMENT_SLOT_LEGS,     0 },                      // Dark Iron Leggings 30 (keeps the normal legs' enchant)
-    { 20039, EQUIPMENT_SLOT_FEET,     0 },                      // Dark Iron Boots 28
+    PB_FILL_WILDFIRE_CAPE,
+    { 18325, EQUIPMENT_SLOT_HEAD,     0 },                      // Felhide Cap 8 (21 agi, Dire Maul)
+};
+static PartyBotSwapFill const s_rogueFireFill[] =
+{
+    { 19163, EQUIPMENT_SLOT_WAIST,    0 },                      // Molten Belt 12 (28 agi; MC materials)
+    PB_FILL_OCEANS_BREEZE,
+};
+static PartyBotSwapFill const s_druidFireFillGl1[] =
+{
+    PB_FILL_WILDFIRE_CAPE,
+    { 12464, EQUIPMENT_SLOT_HANDS,    0 },                      // Bloodfire Talons 10 (int, spirit, +18 spell damage)
+};
+static PartyBotSwapFill const s_druidFireFill[] =
+{
+    { 18875, EQUIPMENT_SLOT_LEGS,     0 },                      // Salamander Scale Pants 10 (+51 healing; MC)
+    { 19162, EQUIPMENT_SLOT_WAIST,    0 },                      // Corehound Belt 12 (+62 healing; MC materials)
+    PB_FILL_TIDAL_LOOP,
+};
+static PartyBotSwapFill const s_shamanFireFillGl1[] =
+{
+    PB_FILL_WILDFIRE_CAPE,
+    { 15047, EQUIPMENT_SLOT_CHEST,    0 },                      // Red Dragonscale Breastplate 12 (+66 healing)
+};
+static PartyBotSwapFill const s_shamanFireFill[] =
+{
+    { 16988, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fiery Chain Shoulders 25 (14 int; MC materials)
+    PB_FILL_TIDAL_LOOP,
 };
 
 // The FR test set of a role/class at a gear level (3+ use the gear level 2 set, like the outfits).
@@ -6267,56 +6231,28 @@ static std::vector<PartyBotSwapFill> GetFireFill(uint8 playerClass, CombatBotRol
     std::vector<PartyBotSwapFill> fill;
     bool const gl2 = gearLevel >= 2;
     auto add = [&fill](PartyBotSwapFill const* pFirst, size_t count) { fill.insert(fill.end(), pFirst, pFirst + count); };
-#define PB_ADD_FILL(list) add(list, sizeof(list) / sizeof(list[0]))
+#define PB_ADD_FILL(gl1List, gl2List) gl2 ? add(gl2List, sizeof(gl2List) / sizeof(gl2List[0])) : add(gl1List, sizeof(gl1List) / sizeof(gl1List[0]))
     if (role == ROLE_TANK)
+        PB_ADD_FILL(s_tankFireFillGl1, s_tankFireFill);
+    else switch (playerClass)
     {
-        if (gl2)
-            PB_ADD_FILL(s_tankFireFill);
-        else
-            PB_ADD_FILL(s_tankFireFillGl1);
-        return fill;
-    }
-    // Gear level 2 trinket: the Onyxia Blood Talisman, unless the class's outfit already took the Onyxia quest's
-    // pendant (hunter, rogue: Onyxia Tooth Pendant) - then the Ward of the Elements.
-    bool const onyxiaPendant = playerClass == CLASS_HUNTER || playerClass == CLASS_ROGUE;
-    switch (playerClass)
-    {
-        case CLASS_MAGE:
-        case CLASS_WARLOCK:
+        case CLASS_MAGE:    PB_ADD_FILL(s_mageFireFillGl1, s_mageFireFill); break;
+        case CLASS_WARLOCK: PB_ADD_FILL(s_casterFireFillGl1, s_warlockFireFill); break;
         case CLASS_PRIEST:
-            if (gl2)
-                PB_ADD_FILL(s_clothFireFill);
+            if (role == ROLE_HEALER)
+                PB_ADD_FILL(s_casterFireFillGl1, s_priestHealFireFill);
             else
-                PB_ADD_FILL(s_clothFireFillGl1);
+                PB_ADD_FILL(s_casterFireFillGl1, s_warlockFireFill);
             break;
-        case CLASS_ROGUE:
-        case CLASS_DRUID:
-            if (gl2)
-                PB_ADD_FILL(s_leatherFireFill);
-            else
-                PB_ADD_FILL(s_leatherFireFillGl1);
-            break;
+        case CLASS_ROGUE:   PB_ADD_FILL(s_rogueFireFillGl1, s_rogueFireFill); break;
+        case CLASS_DRUID:   PB_ADD_FILL(s_druidFireFillGl1, s_druidFireFill); break;
+        case CLASS_SHAMAN:  PB_ADD_FILL(s_shamanFireFillGl1, s_shamanFireFill); break;
         case CLASS_HUNTER:
-        case CLASS_SHAMAN:
-            if (gl2)
-                PB_ADD_FILL(s_mailFireFill);
-            else
-                PB_ADD_FILL(s_mailFireFillGl1);
-            break;
         case CLASS_WARRIOR:
-        case CLASS_PALADIN:
-            if (gl2)
-                PB_ADD_FILL(s_plateFireFill);
-            else
-                PB_ADD_FILL(s_plateFireFillGl1);
-            return fill; // plate DPS: no trinket
-        default:
-            return fill;
+        case CLASS_PALADIN: PB_ADD_FILL(s_blackDragonFillGl1, s_blackDragonFill); break;
+        default: break;
     }
 #undef PB_ADD_FILL
-    if (gl2)
-        fill.push_back({ onyxiaPendant ? uint32(PB_ITEM_WARD_OF_THE_ELEMENTS) : uint32(PB_ITEM_ONYXIA_BLOOD_TALISMAN),
-            EQUIPMENT_SLOT_TRINKET2, 0 });
     return fill;
 }
 
