@@ -2412,10 +2412,6 @@ Player* CombatBotBaseAI::SelectDispelTarget(SpellEntry const* pSpellEntry) const
 
 void CombatBotBaseAI::SummonPetIfNeeded()
 {
-    // Raids: only hunters keep a pet (passive, sent only at a boss on a tank); no warlock pets.
-    if (me->GetMap() && me->GetMap()->IsRaid() && me->GetClass() != CLASS_HUNTER)
-        return;
-
     if (me->GetClass() == CLASS_HUNTER)
     {
         if (me->GetCharmGuid())

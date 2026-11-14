@@ -1230,12 +1230,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         CheckAmmoBagHaste();
 
-        // Raids: no warlock pets (an existing one is put away); hunter pets stay (passive).
-        if (me->GetPet() && me->GetClass() != CLASS_HUNTER && me->GetMap()->IsRaid())
-        {
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: pet put away (raid)", me->GetName());
-            me->RemovePet(PET_SAVE_AS_CURRENT);
-        }
+        // Warlock pets passive from the moment they exist (they attack only on the warlock's order).
+        if (Pet* pPet = me->GetPet())
+            if (pPet->GetPetType() == SUMMON_PET && pPet->IsAlive() && !pPet->HasReactState(REACT_PASSIVE))
+                pPet->SetReactState(REACT_PASSIVE);
+
     }
 
     m_updateTimer.Update(diff);
@@ -7873,14 +7872,12 @@ void PartyBotAI::UpdateOutOfCombatAI_Warlock()
     {
         if (Pet* pPet = me->GetPet())
         {
-            // 20b: passive like hunter pets (no running off after whelps), attacks only on this order.
+            // 20b: passive like hunter pets (no running off after whelps); same attack rules as the
+            // hunter pet (raids: only a boss that is on a tank).
             if (!pPet->HasReactState(REACT_PASSIVE))
                 pPet->SetReactState(REACT_PASSIVE);
-            if (!pPet->GetVictim() && pPet->GetCharmInfo() && PetMayAttack(pVictim))
-            {
-                pPet->GetCharmInfo()->SetIsCommandAttack(true);
-                pPet->AI()->AttackStart(pVictim);
-            }
+            if (!pPet->GetVictim())
+                CommandPetAttack(pVictim);
         }
 
         UpdateInCombatAI_Warlock();
