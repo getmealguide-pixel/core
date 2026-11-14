@@ -41,6 +41,7 @@
 #include "MasterPlayer.h"
 #include "PlayerBroadcaster.h"
 #include "PlayerBotMgr.h"
+#include "PartyBotAI.h"
 #include "MapManager.h"
 #include "AccountMgr.h"
 
@@ -573,6 +574,10 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder *holder)
 
     pCurrChar->SendInitialPacketsBeforeAddToMap();
     GetMasterPlayer()->SendInitialActionButtons();
+
+    // 24e: a new character of a real player joins the bot guild (botguild.txt) on its first login.
+    if (pCurrChar->m_playedTime[PLAYED_TIME_TOTAL] == 0 && !GetBot())
+        PartyBotAI::JoinBotGuildOnFirstLogin(pCurrChar);
 
     // Show cinematic at the first time that player login
     if (pCurrChar->m_playedTime[PLAYED_TIME_TOTAL] == 0 && !sWorld.getConfig(CONFIG_BOOL_SKIP_CINEMATICS))

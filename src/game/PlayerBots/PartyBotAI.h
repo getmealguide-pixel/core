@@ -441,6 +441,13 @@ public:
     // last .partybot me, else tank when he holds a tank slot). The record of his own items lives in memory
     // until normal (lost on a server restart; the items stay in his bags). Reply; refusals start with '!'.
     static std::string PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap);
+    // 24e guild (user 2026-11-14, option B): server folder botguild.txt names a guild (e.g. Panacea). Bots of its
+    // faction show it (name + rank field only, not in the roster) and wear the Guild Tabard; a real player's new
+    // character joins it as a real member on its first login. No file / unknown guild = off.
+    static Guild* GetBotGuild(Team team);
+    void ApplyBotGuild();
+    static void EquipGuildTabard(Player* pPlayer);   // the Guild Tabard on a guild member (owned one, else a new one)
+    static void JoinBotGuildOnFirstLogin(Player* pPlayer);
     // Class book spells up to the bot's level (Prayer of Fortitude, Gift of the Wild...), raid-drop
     // books skipped. Log "[Book]".
     void LearnClassBookSpells();

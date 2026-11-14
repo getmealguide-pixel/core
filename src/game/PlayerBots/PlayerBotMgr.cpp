@@ -1787,6 +1787,7 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         pAI->RestoreGearSwap("new gear level"); // 22: the outfit replaces what is worn; originals first
         pAI->EquipRoleGear(uint8(level));
         pAI->RemoveOtherLevelFireTestItems(uint8(level)); // 24d
+        PartyBotAI::EquipGuildTabard(pBot);               // 24e: the regear took it off
         // Same follow-up as a level-up regear: max weapon skills for new weapon types, spell data
         // (ranged weapon type), quiver/pouch and ammo for a bow <-> gun change.
         pBot->UpdateSkillsToMaxSkillsForLevel();

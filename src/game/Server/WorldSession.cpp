@@ -769,13 +769,13 @@ void WorldSession::LogoutPlayer(bool Save)
         // If the player is in a guild, update the guild roster and broadcast a logout message to other guild members
         if (Guild* guild = sGuildMgr.GetGuildById(_player->GetGuildId()))
         {
+            // Only roster members announce their logout (bots only show the guild name, task 24e).
             if (MemberSlot* slot = guild->GetMemberSlot(_player->GetObjectGuid()))
             {
                 slot->SetMemberStats(_player);
                 slot->UpdateLogoutTime();
+                guild->BroadcastEvent(GE_SIGNED_OFF, _player->GetObjectGuid(), _player->GetName());
             }
-
-            guild->BroadcastEvent(GE_SIGNED_OFF, _player->GetObjectGuid(), _player->GetName());
         }
 
         // Remove pet

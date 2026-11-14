@@ -17,6 +17,8 @@
 #include "PartyBotAI.h"
 #include "Player.h"
 #include "Bag.h"
+#include "Guild.h"
+#include "GuildMgr.h"
 #include "CreatureAI.h"
 #include "MotionMaster.h"
 #include "ObjectMgr.h"
@@ -1325,6 +1327,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         FillEmptyBagSlots();
         AddRangedAmmo();
         UpdateFirstAid();
+        ApplyBotGuild(); // 24e
         if (spawnInCombat)
         {
             me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
@@ -3892,7 +3895,8 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {
         Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (!pItem || claimed.count(slot))
+        // 24e: shirt and tabard are not gear: they stay.
+        if (!pItem || claimed.count(slot) || slot == EQUIPMENT_SLOT_BODY || slot == EQUIPMENT_SLOT_TABARD)
             continue;
         ItemPosCountVec dest;
         uint8 bagSlot = 0;
@@ -3908,6 +3912,7 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
         pPlayer->GetName(), uint32(gearLevel), pOutfit->name.c_str(), kept, switched, created, notWorn.empty() ? "" : ", NOT worn: ",
         notWorn.c_str());
     pPlayer->UpdateSkillsToMaxSkillsForLevel(); // weapon types of the outfit
+    EquipGuildTabard(pPlayer); // 24e: in a guild -> the Guild Tabard
     tool.ResetSpellData();
     tool.PopulateSpellData();
     tool.AddAllSpellReagents();
@@ -3939,6 +3944,113 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     return text;
 }
 
+// ---------------------------------------------------------------------------------------------
+// 24e bot guild. The guild's faction is its leader's.
+#define PB_ITEM_GUILD_TABARD 5976
+
+Guild* PartyBotAI::GetBotGuild(Team team)
+{
+    std::ifstream file("botguild.txt");
+    std::string name;
+    if (!file || !std::getline(file, name))
+        return nullptr;
+    while (!name.empty() && (name.back() == '\r' || name.back() == ' '))
+        name.pop_back();
+    Guild* pGuild = name.empty() ? nullptr : sGuildMgr.GetGuildByName(name);
+    if (!pGuild || sObjectMgr.GetPlayerTeamByGUID(pGuild->GetLeaderGuid()) != team)
+        return nullptr;
+    return pGuild;
+}
+
+void PartyBotAI::EquipGuildTabard(Player* pPlayer)
+{
+    if (!pPlayer->GetGuildId() || !pPlayer->IsAlive())
+        return;
+    Item const* pWorn = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_TABARD);
+    if (pWorn && pWorn->GetEntry() == PB_ITEM_GUILD_TABARD)
+        return;
+    uint16 const pos = uint16((INVENTORY_SLOT_BAG_0 << 8) | EQUIPMENT_SLOT_TABARD);
+    bool const inCombat = pPlayer->IsInCombat();
+    if (inCombat)
+        pPlayer->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+    char const* how = "";
+    if (!pWorn)
+    {
+        uint16 dest = 0;
+        if (pPlayer->CanEquipNewItem(EQUIPMENT_SLOT_TABARD, dest, PB_ITEM_GUILD_TABARD, false) == EQUIP_ERR_OK &&
+            pPlayer->EquipNewItem(dest, PB_ITEM_GUILD_TABARD, true))
+            how = "new";
+    }
+    else
+    {
+        // Another tabard is worn: an owned Guild Tabard (else a new one in the bags) takes its place.
+        Item* pTabard = nullptr;
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END && !pTabard; ++slot)
+            if (Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (pItem->GetEntry() == PB_ITEM_GUILD_TABARD)
+                    pTabard = pItem;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END && !pTabard; ++bag)
+            if (Bag* pBag = dynamic_cast<Bag*>(pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                for (uint32 slot = 0; slot < pBag->GetBagSize() && !pTabard; ++slot)
+                    if (Item* pItem = pBag->GetItemByPos(uint8(slot)))
+                        if (pItem->GetEntry() == PB_ITEM_GUILD_TABARD)
+                            pTabard = pItem;
+        how = "from the bags";
+        if (!pTabard)
+        {
+            ItemPosCountVec dest;
+            if (pPlayer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, PB_ITEM_GUILD_TABARD, 1) == EQUIP_ERR_OK)
+                pTabard = pPlayer->StoreNewItem(dest, PB_ITEM_GUILD_TABARD, true);
+            how = "new";
+        }
+        if (pTabard)
+            pPlayer->SwapItem(pTabard->GetPos(), pos);
+    }
+    if (inCombat)
+        pPlayer->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
+    Item const* pNow = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_TABARD);
+    if (pNow && pNow->GetEntry() == PB_ITEM_GUILD_TABARD)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Guild] %s: puts on the Guild Tabard (%s)", pPlayer->GetName(), how);
+    else
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Guild] %s: could NOT put on the Guild Tabard (bags full?)", pPlayer->GetName());
+}
+
+void PartyBotAI::ApplyBotGuild()
+{
+    Guild* pGuild = GetBotGuild(me->GetTeam());
+    if (!pGuild)
+        return;
+    if (me->GetGuildId() != pGuild->GetId())
+    {
+        me->SetInGuild(pGuild->GetId());
+        me->SetRank(pGuild->GetLowestRank());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Guild] %s: shows guild %s (not in the roster)", me->GetName(), pGuild->GetName().c_str());
+    }
+    EquipGuildTabard(me);
+}
+
+void PartyBotAI::JoinBotGuildOnFirstLogin(Player* pPlayer)
+{
+    if (pPlayer->GetGuildId())
+        return;
+    Guild* pGuild = GetBotGuild(pPlayer->GetTeam());
+    if (!pGuild)
+        return;
+    GuildAddStatus const status = pGuild->AddMember(pPlayer->GetObjectGuid(), pGuild->GetLowestRank());
+    if (status != GuildAddStatus::OK)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Guild] %s: new character could NOT join %s (status %u)", pPlayer->GetName(),
+            pGuild->GetName().c_str(), uint32(status));
+        return;
+    }
+    pPlayer->SetInGuild(pGuild->GetId());
+    pPlayer->SetRank(pGuild->GetLowestRank());
+    ChatHandler(pPlayer).PSendSysMessage("New character: you joined the guild %s (leave any time with /gquit; you will not be added again).",
+        pGuild->GetName().c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Guild] %s: new character joins %s on its first login", pPlayer->GetName(),
+        pGuild->GetName().c_str());
+}
+
 void PartyBotAI::SyncLevelWithLeader(Player const* pLeader)
 {
     uint32 const oldLevel = me->GetLevel();
@@ -3955,6 +4067,7 @@ void PartyBotAI::SyncLevelWithLeader(Player const* pLeader)
     me->UpdateSkillsToMaxSkillsForLevel();
     if (sWorld.getConfig(CONFIG_UINT32_PARTY_BOT_AUTO_EQUIP) != PLAYER_BOT_AUTO_EQUIP_STARTING_GEAR)
         EquipRoleGear(); // regear for the new level
+    EquipGuildTabard(me); // 24e: the regear took it off
 
     ResetSpellData();
     PopulateSpellData();
