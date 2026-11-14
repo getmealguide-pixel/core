@@ -6482,10 +6482,23 @@ bool PartyBotAI::UpdateThreatCap()
 // 20b: the camper of a device died: the nearest living rogue bot of the group takes the device over.
 void PartyBotAI::HandOverCamp(ObjectGuid deviceGuid, uint32 dbGuid)
 {
+    // 11:20 test: a silent early return here left trap 3 without a camper. The dead camper lies at the
+    // device, so its position is used when the device object is not found; every outcome is logged.
     Group* pGroup = me->GetGroup();
-    GameObject* pGo = me->GetMap()->GetGameObject(deviceGuid);
-    if (!pGroup || !pGo)
+    if (!pGroup)
+        if (Player* pLeader = ObjectAccessor::FindPlayer(m_leaderGuid))
+            pGroup = pLeader->GetGroup();
+    if (!pGroup)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: died camping %u, no group found: nobody takes it over", me->GetName(), dbGuid);
         return;
+    }
+    WorldObject const* pGo = me->GetMap()->GetGameObject(deviceGuid);
+    if (!pGo)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: device %u object not found, hands over by own position", me->GetName(), dbGuid);
+        pGo = me;
+    }
     PartyBotAI* pBest = nullptr;
     Player* pBestPlayer = nullptr;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
