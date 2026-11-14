@@ -2856,6 +2856,58 @@ bool ChatHandler::HandlePartyBotComeStayCommand(char* args)
     return HandlePartyBotMoveOrderHelper(args, PB_ORDER_COMESTAY);
 }
 
+void PlayerBotMgr::SetThreatCap(ObjectGuid leaderGuid, uint8 stopPct, uint8 startPct)
+{
+    std::lock_guard<std::mutex> guard(m_moveHereLock);
+    if (!stopPct)
+        m_threatCaps.erase(leaderGuid);
+    else
+        m_threatCaps[leaderGuid] = { stopPct, startPct };
+}
+
+bool PlayerBotMgr::GetThreatCap(ObjectGuid leaderGuid, uint8& stopPct, uint8& startPct)
+{
+    std::lock_guard<std::mutex> guard(m_moveHereLock);
+    auto const itr = m_threatCaps.find(leaderGuid);
+    if (itr == m_threatCaps.end())
+        return false;
+    stopPct = itr->second.first;
+    startPct = itr->second.second;
+    return true;
+}
+
+// .partybot threatcap [stop% [start%]] | off: on bosses (rank 3) every damage-dealer bot of the leader
+// stops attacking at stop% of the best off-tank's threat and starts again at start% (default 80 60).
+bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    if (args && std::string(args).find("off") != std::string::npos)
+    {
+        sPlayerBotMgr.SetThreatCap(pPlayer->GetObjectGuid(), 0, 0);
+        SendSysMessage("Threat cap OFF: damage dealers attack freely.");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap off", pPlayer->GetName());
+        return true;
+    }
+    uint32 stop = 80, start = 60;
+    if (args && *args)
+    {
+        if (!ExtractUInt32(&args, stop))
+            stop = 0;
+        if (!ExtractUInt32(&args, start))
+            start = stop >= 20 ? stop - 20 : 0;
+    }
+    if (stop < 10 || stop > 150 || start >= stop)
+    {
+        SendSysMessage("Usage: .partybot threatcap [stop% [start%]] (default 80 60), or .partybot threatcap off");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    sPlayerBotMgr.SetThreatCap(pPlayer->GetObjectGuid(), uint8(stop), uint8(start));
+    PSendSysMessage("Threat cap ON (bosses only): damage dealers stop at %u%% of the best off-tank's threat, start again at %u%%.", stop, start);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: threat cap on, stop %u%%, start %u%%", pPlayer->GetName(), stop, start);
+    return true;
+}
+
 void PlayerBotMgr::SetMoveHereChoice(ObjectGuid leaderGuid, MoveHereChoice const& choice)
 {
     std::lock_guard<std::mutex> guard(m_moveHereLock);

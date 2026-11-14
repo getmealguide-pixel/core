@@ -1448,6 +1448,15 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (UpdateSpotPull())
         return;
 
+    // 20b threat cap (user 2026-11-14): a damage dealer too close to the off-tanks' boss threat holds
+    // back like during a pull wait (survival, fire dodge, kite above still run). Before the casting
+    // check so a running cast on the boss is stopped.
+    if (UpdateThreatCap())
+    {
+        UpdatePullWait();
+        return;
+    }
+
     if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
     {
         // Stop auto shot if no target.
@@ -5786,7 +5795,12 @@ void PartyBotAI::UpdateDeviceMonitor()
         ClearDeviceJob("died");
     }
     if (IsCamping() && me->IsDead())
+    {
+        ObjectGuid const deviceGuid = m_campGuid;
+        uint32 const dbGuid = m_campDbGuid;
         EndCamp("died");
+        HandOverCamp(deviceGuid, dbGuid);
+    }
 
     for (auto itr = m_deviceWatch.begin(); itr != m_deviceWatch.end();)
     {
@@ -6216,6 +6230,143 @@ bool PartyBotAI::IsBossOnTankNear() const
     return pBoss && pBoss->IsInCombat() && pBoss->GetVictim() &&
         GetSlotOf(GetTankSlots(), pBoss->GetVictim()) != PB_TANK_SLOT_NONE &&
         pBoss->CanReachWithMeleeAutoAttack(pBoss->GetVictim());
+}
+
+void PartyBotAI::EndThreatCap(char const* why)
+{
+    if (!m_threatCapped)
+        return;
+    m_threatCapped = false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: attacks again (%s, held %.1f s)", me->GetName(), why,
+        WorldTimer::getMSTimeDiffToNow(m_threatCapSince) / 1000.0f);
+}
+
+// 20b threat cap (.partybot threatcap): only damage dealers, only while a world boss (rank 3) fights.
+// My threat on him (plus the damage still to come from my damage-over-time spells on him) against the
+// best slotted tank that is not his current target (after Knock Away that tank should take him); with
+// no such tank, the best tank at all. Stop at stop%, attack again at start% (gap: no one-spell stutter).
+// An attack order on the boss and no tank threat at all (tanks dead) switch it off for this bot.
+bool PartyBotAI::UpdateThreatCap()
+{
+    uint8 stopPct = 0, startPct = 0;
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || !me->IsInCombat() ||
+        !sPlayerBotMgr.GetThreatCap(m_leaderGuid, stopPct, startPct))
+    {
+        EndThreatCap("cap off or not fighting");
+        return false;
+    }
+    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
+    {
+        EndThreatCap("no boss fighting");
+        return false;
+    }
+    if (m_orderedTargetGuid == pBoss->GetObjectGuid())
+    {
+        EndThreatCap("attack order on the boss");
+        return false;
+    }
+
+    float myThreat = pBoss->GetThreatManager().getThreat(me);
+    for (Aura const* pAura : pBoss->GetAurasByType(SPELL_AURA_PERIODIC_DAMAGE))
+        if (pAura->GetCasterGuid() == me->GetObjectGuid() && pAura->GetModifier()->periodictime > 0)
+            myThreat += pAura->GetModifier()->m_amount * float(pAura->GetAuraDuration() / pAura->GetModifier()->periodictime);
+
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Unit const* pHolder = pBoss->GetVictim();
+    float backup = 0.0f, anyTank = 0.0f;
+    std::string backupName, anyName;
+    for (auto const* pRef : pBoss->GetThreatManager().getThreatList())
+    {
+        Unit const* pUnit = me->GetMap()->GetUnit(pRef->getUnitGuid());
+        if (!pUnit || !pUnit->IsAlive() || GetSlotOf(slots, pUnit) == PB_TANK_SLOT_NONE)
+            continue;
+        float const threat = pRef->getThreat();
+        if (threat > anyTank)
+        {
+            anyTank = threat;
+            anyName = pUnit->GetName();
+        }
+        if (pUnit != pHolder && threat > backup)
+        {
+            backup = threat;
+            backupName = pUnit->GetName();
+        }
+    }
+    float const reference = backup > 0.0f ? backup : anyTank;
+    if (reference <= 0.0f)
+    {
+        EndThreatCap("no tank threat on the boss");
+        return false;
+    }
+    float const pct = myThreat * 100.0f / reference;
+    char const* refName = backup > 0.0f ? backupName.c_str() : anyName.c_str();
+
+    if (!m_threatCapped && pct >= stopPct)
+    {
+        m_threatCapped = true;
+        m_threatCapSince = WorldTimer::getMSTime();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: threat %.0f = %.0f%% of %s (%.0f; boss on %s)",
+            me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName, reference, pHolder->GetName());
+    }
+    else if (m_threatCapped && pct <= startPct)
+    {
+        char why[128];
+        snprintf(why, sizeof(why), "threat %.0f = %.0f%% of %s", myThreat, pct, refName);
+        EndThreatCap(why);
+    }
+    if (!m_threatCapped)
+        return false;
+
+    // Holding back: no swings, no auto shot / wand, no cast running on the boss.
+    if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
+    if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+        if (pSpell->m_targets.getUnitTarget() == pBoss)
+            me->InterruptSpell(CURRENT_GENERIC_SPELL, true);
+    if (Spell* pSpell = me->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+        if (pSpell->m_targets.getUnitTarget() == pBoss || !pSpell->m_spellInfo->IsPositiveSpell())
+            me->InterruptSpell(CURRENT_CHANNELED_SPELL, true);
+    if (me->GetVictim())
+        me->AttackStop(true);
+    if (Pet* pPet = me->GetPet())
+        if (pPet->GetVictim() == pBoss)
+            pPet->AttackStop(true);
+    return true;
+}
+
+// 20b: the camper of a device died: the nearest living rogue bot of the group takes the device over.
+void PartyBotAI::HandOverCamp(ObjectGuid deviceGuid, uint32 dbGuid)
+{
+    Group* pGroup = me->GetGroup();
+    GameObject* pGo = me->GetMap()->GetGameObject(deviceGuid);
+    if (!pGroup || !pGo)
+        return;
+    PartyBotAI* pBest = nullptr;
+    Player* pBestPlayer = nullptr;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == me || !pMember->IsAlive() || !pMember->IsInMap(me) || pMember->GetClass() != CLASS_ROGUE)
+            continue;
+        PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI());
+        if (!pAI || pAI->IsCamping() || pAI->HasDeviceJob())
+            continue;
+        if (!pBestPlayer || pMember->GetDistance(pGo, SizeFactor::None) < pBestPlayer->GetDistance(pGo, SizeFactor::None))
+        {
+            pBest = pAI;
+            pBestPlayer = pMember;
+        }
+    }
+    if (!pBest)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: died camping %u, no living rogue bot to take it over", me->GetName(), dbGuid);
+        return;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Device] %s: takes over camping device %u from %s (died, %.1f yd away)",
+        pBestPlayer->GetName(), dbGuid, me->GetName(), pBestPlayer->GetDistance(pGo, SizeFactor::None));
+    pBest->SetCampDevice(deviceGuid, dbGuid);
+    pBest->m_campReported = true; // no sweep part to report
 }
 
 void PartyBotAI::EndSpotGrab(char const* why, bool backToSpot)

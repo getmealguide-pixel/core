@@ -316,6 +316,9 @@ public:
     void StartSpotGrab(Unit* pBoss, std::string const& spotName, float x, float y, float z);
     void EndSpotGrab(char const* why, bool backToSpot);
     Unit* FindTauntImmuneBossFighting() const;
+    bool UpdateThreatCap();                       // true while this damage dealer holds back for threat
+    void EndThreatCap(char const* why);
+    void HandOverCamp(ObjectGuid deviceGuid, uint32 dbGuid);
     bool IsBossOnTankNear() const;
     // 20b: a sweep rogue camps the device that reaches a role spot and disarms it whenever it re-arms.
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
@@ -484,6 +487,8 @@ public:
     bool m_campBossTanked = false;               // 20b: boss has been on a tank this fight (camper may leave staging)
     bool m_pullWaitWalked = false;               // 20b: walked to the role spot during the pull wait
     ObjectGuid m_tauntImmuneLoggedGuid;          // 20b: taunt-immune boss already logged
+    bool m_threatCapped = false;                 // 20b: threat cap holds this damage dealer back
+    uint32 m_threatCapSince = 0;                 // 20b: hold start (ms)
     bool m_stealthOrder = false;                 // .partybot stealth: rogue stays stealthed, no attacks
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;

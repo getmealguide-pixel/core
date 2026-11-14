@@ -117,6 +117,9 @@ class PlayerBotMgr
         };
         void SetMoveHereChoice(ObjectGuid leaderGuid, MoveHereChoice const& choice);
         void OrderMoveHere(Player* pLeader, float x, float y, float z);
+        // 20b threat cap per leader (percent of the best off-tank's boss threat); stop 0 = off.
+        void SetThreatCap(ObjectGuid leaderGuid, uint8 stopPct, uint8 startPct);
+        bool GetThreatCap(ObjectGuid leaderGuid, uint8& stopPct, uint8& startPct);
 
         uint32 GenBotAccountId() { return ++m_maxAccountId; }
         PlayerBotStats& GetStats(){ return m_stats; }
@@ -145,6 +148,7 @@ class PlayerBotMgr
 
         std::mutex m_moveHereLock;  // commands and map threads
         std::map<ObjectGuid, MoveHereChoice> m_moveHereChoices;
+        std::map<ObjectGuid, std::pair<uint8, uint8>> m_threatCaps; // under m_moveHereLock
 };
 
 #define PB_SPELL_MOVE_HERE 30758 // "aedm": instant ground-target spell known by the 1.12 client
