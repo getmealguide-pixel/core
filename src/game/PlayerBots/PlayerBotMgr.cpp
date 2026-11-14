@@ -3386,10 +3386,13 @@ static Creature* GetStateBoss(Player* pLeader, BossProfileState const& state)
 
 static char const* PullText(PartyBotBossProfile const& profile)
 {
-    static char text[64];
+    static char text[128];
+    std::string const otWait = profile.otWaitSeconds < 0 ? std::string("3 s or 1.5x threat") : std::to_string(profile.otWaitSeconds) + " s";
     if (profile.pull == PB_BOSS_PULL_NONE)
-        return "none";
-    snprintf(text, sizeof(text), "%s, timer %u s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile", profile.pullSeconds);
+        snprintf(text, sizeof(text), "none, off-tanks wait %s", otWait.c_str());
+    else
+        snprintf(text, sizeof(text), "%s, DPS wait %u s, off-tanks wait %s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile",
+            profile.pullSeconds, otWait.c_str());
     return text;
 }
 
@@ -3724,6 +3727,48 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             pPlayer->GetName(), profile.name.c_str(), opening.empty() ? "none" : opening.c_str(), PullText(profile),
             ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear),
             spots.empty() ? "none" : spots.c_str());
+        return true;
+    }
+
+    // 23: .partybot boss dpswait <s> | otwait <s|default>: timings saved in the active profile, used from
+    // the next pull. dpswait = the pull timer of the others (pull tank/hostile); otwait = off-tanks attack
+    // once he is on a tank that long (default: 3 s or the tank's 1.5x threat lead).
+    if (word == "dpswait" || word == "otwait")
+    {
+        if (!active)
+        {
+            SendSysMessage("No boss profile is active: .partybot boss <name> first.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        std::string value;
+        if (char* arg = ExtractArg(&args))
+            value = arg;
+        std::transform(value.begin(), value.end(), value.begin(), ::tolower);
+        bool const dps = word == "dpswait";
+        int32 seconds = -3;
+        if (!dps && value == "default")
+            seconds = -1;
+        else if (!value.empty() && std::all_of(value.begin(), value.end(), ::isdigit))
+            seconds = std::atoi(value.c_str());
+        if (dps ? (seconds < 1 || seconds > 120) : (seconds < -1 || seconds > 25))
+        {
+            SendSysMessage(dps ? "Use .partybot boss dpswait <1-120 seconds>." : "Use .partybot boss otwait <0-25 seconds> (or default).");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        if (!PartyBotAI::SetActiveBossWaits(leaderGuid, dps ? seconds : -2, dps ? -2 : seconds))
+        {
+            SendSysMessage("Could not write the profile file.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        PartyBotAI::GetActiveBossProfile(leaderGuid, profile);
+        char line[256];
+        snprintf(line, sizeof(line), "Boss profile %s: %s. Used from the next pull.%s", profile.name.c_str(), PullText(profile),
+            dps && profile.pull == PB_BOSS_PULL_NONE ? " (pull is none: the DPS wait is not used)" : "");
+        SendSysMessage(line);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), line);
         return true;
     }
 

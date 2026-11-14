@@ -204,6 +204,7 @@ enum PartyBotSpells
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
+#define PB_OT_WAIT_MAX 25            // 23: profile otwait limit (s), below PB_OT_DELAY_TIMEOUT
 #define PB_GRAB_THREAT_LEAD 1.5f     // 20b: grabbing tank walks the boss back at this threat lead ...
 #define PB_GRAB_MAX_BUILD 8000       // 20b: ... or after the boss was on it this long (ms)
 #define PB_URGENT_HEAL_PCT 50.0f   // healers heal before crowd control below this (19d)
@@ -5863,6 +5864,14 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("pull needs tank <seconds>, hostile <seconds> or none");
         }
+        else if (key == "otwait")
+        {
+            int32 seconds = -1;
+            if (in >> seconds && seconds >= 0 && seconds <= PB_OT_WAIT_MAX)
+                profile.otWaitSeconds = seconds;
+            else
+                problem("otwait needs seconds 0 to " + std::to_string(PB_OT_WAIT_MAX) + " (kept default)");
+        }
         else if (key == "threat")
         {
             std::string mode;
@@ -5950,6 +5959,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# opening = steps of .partybot boss go before the pull: comestay stealth sweep (any of them, in order).\n"
             "# pull tank <s> (a tank pulls from spot pull, the others wait <s>) | hostile <s> (tanks on their spots,\n"
             "#   timer starts when he fights) | none. You as main tank: no bot pull, timer from your first hit.\n"
+            "# otwait <s>: off-tanks attack once he is on a tank <s> seconds (no line: 3 s or tank 1.5x threat).\n"
             "# threat cap <stop%> <start%> | offtank (hold only while he is off a tank) | off.\n"
             "# curses on|off (warlock boss curses). camp on|off (a sweep rogue camps the device near the role spots).\n"
             "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
@@ -5968,6 +5978,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     if (profile.pull != PB_BOSS_PULL_NONE)
         file << ' ' << profile.pullSeconds;
     file << '\n';
+    if (profile.otWaitSeconds >= 0)
+        file << "otwait " << profile.otWaitSeconds << '\n';
     if (profile.threat == PB_THREAT_CAP)
         file << "threat cap " << uint32(profile.capStop) << ' ' << uint32(profile.capStart) << '\n';
     else
@@ -6078,6 +6090,26 @@ bool PartyBotAI::GetBossCurses(ObjectGuid leaderGuid)
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
     return itr == s_activeBoss.end() || itr->second.curses;
+}
+
+int32 PartyBotAI::GetBossOtWait(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr == s_activeBoss.end() ? -1 : itr->second.otWaitSeconds;
+}
+
+bool PartyBotAI::SetActiveBossWaits(ObjectGuid leaderGuid, int32 dpsSeconds, int32 otSeconds)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    if (itr == s_activeBoss.end())
+        return false;
+    if (dpsSeconds != -2)
+        itr->second.pullSeconds = uint32(dpsSeconds);
+    if (otSeconds != -2)
+        itr->second.otWaitSeconds = otSeconds;
+    return WriteBossProfile(itr->second);
 }
 
 bool PartyBotAI::GetBossCamp(ObjectGuid leaderGuid)
@@ -8168,8 +8200,10 @@ void PartyBotAI::StartOffTankDelay(Unit* pBoss)
     m_otAttackFree = false;
     if (me->GetVictim())
         me->AttackStop(true);
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank holds until %s is pulled, then walks to its spot; attacks once he is on the main tank for %.0f s",
-        me->GetName(), GetLogName(pBoss).c_str(), PB_OT_THREAT_DELAY / 1000.0f);
+    int32 const otWait = GetBossOtWait(m_leaderGuid);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank holds until %s is pulled, then walks to its spot; attacks once he is on the main tank for %.0f s%s",
+        me->GetName(), GetLogName(pBoss).c_str(), otWait < 0 ? PB_OT_THREAT_DELAY / 1000.0f : float(otWait),
+        otWait < 0 ? " (or the tank has 1.5x threat)" : " (profile otwait)");
 }
 
 // Off-tank on a tank pull: no attacks (stands on its spot) until the boss has been in melee of
@@ -8236,7 +8270,10 @@ bool PartyBotAI::UpdateOffTankDelay()
                 else
                     othersMax = std::max(othersMax, pRef->getThreat());
             }
-        if (pVictim && pVictim != me && holderThreat >= PB_GRAB_THREAT_LEAD * othersMax)
+        // 23: a profile otwait is exact (the user tries timings): no early start on the threat lead.
+        int32 const otWait = GetBossOtWait(m_leaderGuid);
+        uint32 const waitMs = otWait < 0 ? PB_OT_THREAT_DELAY : uint32(otWait) * IN_MILLISECONDS;
+        if (otWait < 0 && pVictim && pVictim != me && holderThreat >= PB_GRAB_THREAT_LEAD * othersMax)
         {
             char buffer[128];
             snprintf(buffer, sizeof(buffer), "%s has %.1fx threat", pVictim->GetName(), holderThreat / othersMax);
@@ -8246,8 +8283,8 @@ bool PartyBotAI::UpdateOffTankDelay()
         {
             if (!m_otDelayOnTankSince)
                 m_otDelayOnTankSince = WorldTimer::getMSTime();
-            else if (WorldTimer::getMSTimeDiffToNow(m_otDelayOnTankSince) >= PB_OT_THREAT_DELAY)
-                end = std::string("boss on ") + pVictim->GetName() + " for " + std::to_string(PB_OT_THREAT_DELAY / 1000) + " s";
+            else if (WorldTimer::getMSTimeDiffToNow(m_otDelayOnTankSince) >= waitMs)
+                end = std::string("boss on ") + pVictim->GetName() + " for " + std::to_string(waitMs / 1000) + " s";
         }
         else
             m_otDelayOnTankSince = 0;

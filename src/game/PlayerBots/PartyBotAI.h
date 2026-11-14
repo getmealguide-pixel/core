@@ -152,6 +152,7 @@ struct PartyBotBossProfile
     std::vector<std::string> opening;     // .partybot boss go steps before the pull: comestay, stealth, sweep
     PartyBotBossPull pull = PB_BOSS_PULL_TANK;
     uint32 pullSeconds = 10;              // pull timer of the others
+    int32 otWaitSeconds = -1;             // 23: off-tanks attack once he is on a tank this long; -1 = 3 s or tank 1.5x threat
     PartyBotThreatMode threat = PB_THREAT_CAP;
     uint8 capStop = 80, capStart = 60;
     bool curses = true;                   // warlock boss curses (20b)
@@ -364,6 +365,9 @@ public:
     static bool HasActiveBossProfile(ObjectGuid leaderGuid);
     static bool GetBossCurses(ObjectGuid leaderGuid);
     static bool GetBossCamp(ObjectGuid leaderGuid);
+    static int32 GetBossOtWait(ObjectGuid leaderGuid);  // seconds, -1 = default (no active profile or no otwait line)
+    // 23: .partybot boss dpswait|otwait: seconds into the active profile (-2 = leave as is); false = none / file error.
+    static bool SetActiveBossWaits(ObjectGuid leaderGuid, int32 dpsSeconds, int32 otSeconds);
     ObjectGuid GetLeaderGuid() const { return m_leaderGuid; }
     // 22 profile gear swap: the bot puts on the pieces chosen for the swap (test gear levels fill missing
     // ones from the DB first) and remembers the exact items it took off; restore puts those back.
