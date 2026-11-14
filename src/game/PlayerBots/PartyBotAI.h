@@ -419,6 +419,8 @@ public:
     void LeaveRoleSpot(char const* why);          // logged; back to following
     bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
     void UpdateMeleeLeash();
+    void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb/bomb2
+    bool m_bombSpotMissingLogged = false;
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
     void StartOffTankDelay(Unit* pBoss);
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)

@@ -199,6 +199,9 @@ enum PartyBotSpells
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
 #define PB_FOLLOW_ORDER_NO_SIT_MS 10000
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
+#define PB_BOMB_SPOT "bomb"          // 23: Burning Adrenaline walk-out spot (.partybot spot save bomb)
+#define PB_BOMB_SPOT_2 "bomb2"       // 23: ... when another bombed bot stands on "bomb"
+#define PB_LAST_STAND_HEALTH_PCT 25.0f // 23 (was 20): tank Last Stand below this health
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
@@ -1228,6 +1231,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         UpdateKiteMovement();
 
+        // 23: the hostile-pull main tank thinks on the very world tick the boss starts fighting
+        // (Vaelastrasz turns hostile on his talker; he must not face the raid).
+        if (!m_hostilePullGuid.IsEmpty())
+            if (Unit* pBoss = me->GetMap()->GetUnit(m_hostilePullGuid))
+                if (pBoss->IsInCombat())
+                    WakeUp();
+
         // Entering combat (attacked, or the group pulled): think on the next tick, not after
         // the rest of the update interval.
         bool const inCombat = me->IsInCombat();
@@ -1468,6 +1478,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // (the kiter is left out while it kites).
     if (UpdateGroundFire())
         return;
+
+    // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
+    UpdateBombWalk();
 
     // F3: a kiter with a boss runs its path (beats casts in progress, orders and stay).
     if (UpdateKite())
@@ -8333,6 +8346,42 @@ void PartyBotAI::UpdateMeleeLeash()
     }
 }
 
+// 23 Vaelastrasz Burning Adrenaline: a bombed bot that nothing is attacking (the bombed main tank holds
+// the boss and stays) walks to the saved spot "bomb" (another bot there already: "bomb2") and holds it,
+// still casting from there, so the explosion (10 yd) hits nobody else. No bomb spot: stays (logged once).
+void PartyBotAI::UpdateBombWalk()
+{
+    if (!me->IsAlive() || !IsDoomedToDie(me) || m_roleSpotName == PB_BOMB_SPOT || m_roleSpotName == PB_BOMB_SPOT_2)
+        return;
+    for (Unit const* pAttacker : me->GetAttackers())
+        if (pAttacker->GetVictim() == me)
+            return;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pBomb = FindSpot(spots, PB_BOMB_SPOT);
+    if (!pBomb)
+    {
+        if (!m_bombSpotMissingLogged)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: Burning Adrenaline, but no spot \"bomb\" saved: stays", me->GetName());
+        m_bombSpotMissingLogged = true;
+        return;
+    }
+    bool taken = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pMember != me && pMember->IsAlive() && pAI->m_roleSpotName == PB_BOMB_SPOT)
+                        taken = true;
+    PartyBotSpot const* pSecond = FindSpot(spots, PB_BOMB_SPOT_2);
+    PartyBotSpot const* pSpot = taken && pSecond ? pSecond : pBomb;
+    OrderHoldSpot(me->GetMapId(), pSpot->x, pSpot->y, pSpot->z);
+    m_roleSpotName = pSpot->name;
+    m_roleSpotLeash = false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: Burning Adrenaline: walks to spot %s (%.1f yd)%s, fights from there",
+        me->GetName(), pSpot->name.c_str(), me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None),
+        taken && !pSecond ? " (bomb taken, no bomb2 saved)" : "");
+}
+
 // Walks to x y z (point movement, started once); true when there.
 static bool WalkToPoint(Player* pBot, float x, float y, float z)
 {
@@ -10341,6 +10390,21 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
 
     if (Unit* pVictim = me->GetVictim())
     {
+        // 23 Vaelastrasz: a bombed tank (Burning Adrenaline) dies at the explosion anyway: every
+        // defensive cooldown now, so it surely holds the boss until then.
+        if (m_role == ROLE_TANK && IsDoomedToDie(me))
+        {
+            for (SpellEntry const* pSpell : { m_spells.warrior.pShieldWall, m_spells.warrior.pLastStand })
+            {
+                if (pSpell && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: Burning Adrenaline: %s (health %.0f%%)", me->GetName(),
+                        pSpell->SpellName[0].c_str(), me->GetHealthPercent());
+                    return;
+                }
+            }
+        }
+
         // Tank short of rage in a real fight: Bloodrage for early threat (B13).
         if (m_role == ROLE_TANK && m_spells.warrior.pBloodrage && me->IsInCombat() &&
             me->GetPower(POWER_RAGE) < PB_BLOODRAGE_MAX_RAGE &&
@@ -10369,11 +10433,14 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
         }
 
         if (m_spells.warrior.pLastStand &&
-            me->GetHealthPercent() < 20.0f &&
+            me->GetHealthPercent() < PB_LAST_STAND_HEALTH_PCT &&
             CanTryToCastSpell(me, m_spells.warrior.pLastStand))
         {
             if (DoCastSpell(me, m_spells.warrior.pLastStand) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: Last Stand (health %.0f%%)", me->GetName(), me->GetHealthPercent());
                 return;
+            }
         }
 
         if (m_spells.warrior.pConcussionBlow &&
@@ -10464,7 +10531,10 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
                     CanTryToCastSpell(me, m_spells.warrior.pShieldWall))
                 {
                     if (DoCastSpell(me, m_spells.warrior.pShieldWall) == SPELL_CAST_OK)
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: Shield Wall (health %.0f%%)", me->GetName(), me->GetHealthPercent());
                         return;
+                    }
                 }
             }
 

@@ -2053,6 +2053,7 @@ bool CombatBotBaseAI::HealInjuredTargetDirect(Unit* pTarget)
 bool CombatBotBaseAI::IsValidHealTarget(Unit const* pTarget, float healthPercent) const
 {
     return (pTarget->GetHealthPercent() < healthPercent) &&
+            !IsDoomedToDie(pTarget) &&
             me->IsValidHelpfulTarget(pTarget) &&
             me->IsWithinLOSInMap(pTarget) &&
             me->IsWithinDist(pTarget, HEAL_TARGET_RANGE);
@@ -2060,7 +2061,7 @@ bool CombatBotBaseAI::IsValidHealTarget(Unit const* pTarget, float healthPercent
 
 Unit* CombatBotBaseAI::SelectHealTarget(float selfHealPercent, float groupHealPercent) const
 {
-    if (me->GetHealthPercent() < selfHealPercent)
+    if (me->GetHealthPercent() < selfHealPercent && !IsDoomedToDie(me))
         return me;
 
     if (IsInDuel())
@@ -2115,7 +2116,7 @@ Unit* CombatBotBaseAI::SelectHealTarget(float selfHealPercent, float groupHealPe
 
 Unit* CombatBotBaseAI::SelectPeriodicHealTarget(float selfHealPercent, float groupHealPercent) const
 {
-    if (me->GetHealthPercent() < selfHealPercent &&
+    if (me->GetHealthPercent() < selfHealPercent && !IsDoomedToDie(me) &&
        !me->HasAuraType(SPELL_AURA_PERIODIC_HEAL))
         return me;
 

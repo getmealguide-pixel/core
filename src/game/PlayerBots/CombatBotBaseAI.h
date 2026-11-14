@@ -119,6 +119,10 @@ public:
     Player* SelectBuffTarget(SpellEntry const* pSingleSpellEntry, SpellEntry const* pGroupSpellEntry, SpellEntry const*& pSelectedSpellEntry) const;
     Player* SelectDispelTarget(SpellEntry const* pSpellEntry) const;
     bool IsValidBuffTarget(Unit const* pTarget, SpellEntry const* pSpellEntry) const;
+    // 23 Vaelastrasz Burning Adrenaline: the player explodes and dies at the end whatever his health,
+    // so heals on him are wasted (a bombed party bot also walks away, PartyBotAI::UpdateBombWalk).
+    static constexpr uint32 SPELL_BURNING_ADRENALINE = 23620;
+    static bool IsDoomedToDie(Unit const* pUnit) { return pUnit->HasAura(SPELL_BURNING_ADRENALINE); }
     static constexpr float HEAL_TARGET_RANGE = 40.0f; // heal spell range (was 30 yd: tanks 30-40 yd away were skipped)
     bool IsValidHealTarget(Unit const* pTarget, float healthPercent = 100.0f) const;
     bool IsValidHostileTarget(Unit const* pTarget) const;
