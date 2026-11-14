@@ -199,6 +199,7 @@ enum PartyBotSpells
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
 #define PB_FOLLOW_ORDER_NO_SIT_MS 10000
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
+#define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
@@ -8273,13 +8274,24 @@ void PartyBotAI::UpdateMeleeLeash()
     if (!IsLeashTargetNear())
         return;
     Unit* pVictim = me->GetVictim();
-    if (me->CanReachWithMeleeAutoAttack(pVictim) || me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+    if (me->CanReachWithMeleeAutoAttack(pVictim) ||
+       (me->IsMoving() && me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE))
         return;
-    me->GetMotionMaster()->MoveChase(pVictim, 1.0f, M_PI_F);
+    // 23a: step straight in from the own place toward the target, only just into melee reach (no chase
+    // around it: behind a dragon is his tail). A moving target gets a new point once this one is reached.
+    float const reach = std::max(1.0f, me->GetCombatReachToTarget(pVictim, false, 0.0f, true) - PB_MELEE_STEP_IN_MARGIN);
+    float const angle = pVictim->GetAngle(m_holdX, m_holdY);
+    float const x = pVictim->GetPositionX() + reach * std::cos(angle);
+    float const y = pVictim->GetPositionY() + reach * std::sin(angle);
+    float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
+    if (z <= INVALID_HEIGHT)
+        z = pVictim->GetPositionZ();
+    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
     if (!m_leashSteppedOut)
     {
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: steps out of spot %s to hit %s (%.1f yd from the spot)", me->GetName(),
-            m_roleSpotName.c_str(), GetLogName(pVictim).c_str(), pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: steps in from spot %s toward %s to reach him (%.1f yd from the spot, stands %.1f yd from him)",
+            me->GetName(), m_roleSpotName.c_str(), GetLogName(pVictim).c_str(),
+            pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None), reach);
         m_leashSteppedOut = true;
     }
 }
@@ -8660,8 +8672,11 @@ static char const* GetKitePhaseName(PartyBotKitePhase phase)
 
 // ---------------------------------------------------------------------------------------------
 // 23a spread recording (.partybot spot run <names> <yards>). Each world tick: a point drops where the
-// leader stands once he is <yards> from every earlier point, on the floor where he started and in the
-// boss's line of sight; chat confirms each point; done (saved) at one point per bot.
+// leader stands once he is <yards> from the last point (rough spacing; running back along the same line
+// works) and not on top of any point, on the floor where he started and in the boss's line of sight;
+// chat confirms each point; done (saved) at one point per bot.
+#define PB_SPOT_RUN_MIN_GAP 1.0f        // 23a: a new point never closer than this to any earlier one
+
 struct PartyBotSpotRunRecording
 {
     uint32 mapId = 0;
@@ -8740,8 +8755,10 @@ void PartyBotAI::UpdateSpotRunRecordings()
             continue;
         }
         float const x = pLeader->GetPositionX(), y = pLeader->GetPositionY(), z = pLeader->GetPositionZ();
-        bool const tooClose = std::any_of(run.points.begin(), run.points.end(), [&](PartyBotSpotPoint const& p)
-            { return pLeader->GetDistance(p.x, p.y, p.z, SizeFactor::None) < run.yards; });
+        bool const tooClose = !run.points.empty() &&
+           (pLeader->GetDistance(run.points.back().x, run.points.back().y, run.points.back().z, SizeFactor::None) < run.yards ||
+            std::any_of(run.points.begin(), run.points.end(), [&](PartyBotSpotPoint const& p)
+                { return pLeader->GetDistance(p.x, p.y, p.z, SizeFactor::None) < PB_SPOT_RUN_MIN_GAP; }));
         if (!tooClose)
         {
             char const* why = nullptr;
