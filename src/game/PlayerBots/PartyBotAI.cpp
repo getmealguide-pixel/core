@@ -1454,7 +1454,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         RepairGear("revived");
     }
     // 22: a boss gear swap whose profile ended while this bot was dead (or away) is undone now.
-    if (HasGearSwap() && !HasActiveBossProfile(m_leaderGuid))
+    if (HasGearSwap() && m_gearSwapFromProfile && !HasActiveBossProfile(m_leaderGuid))
         RestoreGearSwap("boss profile ended");
 
     // Survival layer (16c): potions, mana gem, bandages; also ends/stops a running bandage.
@@ -3750,7 +3750,7 @@ std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
     {
         // Test characters: test pieces at any gear level; on "fr" other gear levels' pieces in the bags are
         // ignored ("onyxia" names its cloak: an owned one is used at any gear level).
-        std::set<uint32> const excluded = GetOtherGearLevelItems(pPlayer->GetClass(), role, gearLevel);
+        std::set<uint32> const excluded = GetOtherGearLevelItems(pPlayer->GetClass(), gearLevel);
         tool.ApplyGearSwap(swap, true, gearLevel, swap == PB_GEAR_SWAP_FR ? &excluded : nullptr, &detail);
     }
     {
@@ -6330,23 +6330,24 @@ std::set<uint32> PartyBotAI::GetFireTestItems(uint8 playerClass, CombatBotRoles 
     return items;
 }
 
-std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, uint8 gearLevel)
 {
     uint8 const maxLevel = uint8(sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL));
-    std::set<uint32> mine = GetFireTestItems(playerClass, role, gearLevel), others;
-    if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, gearLevel))
-        for (auto const& item : pOutfit->items)
-            mine.insert(item.itemId);
+    // 21b: outfits + test pieces of EVERY role of the class: other gear levels' items are excluded unless this
+    // gear level uses them too (a gear level 1 dps must not put on its gear level 2 tank outfit's Molten
+    // Core/Onyxia pieces from the bags; any role's pieces of its own gear level are fine).
+    static CombatBotRoles const s_roles[] = { ROLE_TANK, ROLE_HEALER, ROLE_MELEE_DPS, ROLE_RANGE_DPS };
+    std::set<uint32> mine, others;
     for (uint8 level = 1; level <= 9; ++level)
-    {
-        if (level == gearLevel)
-            continue;
-        for (uint32 itemId : GetFireTestItems(playerClass, role, level))
-            others.insert(itemId);
-        if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, level))
-            for (auto const& item : pOutfit->items)
-                others.insert(item.itemId);
-    }
+        for (CombatBotRoles const anyRole : s_roles)
+        {
+            std::set<uint32>& into = level == gearLevel ? mine : others;
+            for (uint32 itemId : GetFireTestItems(playerClass, anyRole, level))
+                into.insert(itemId);
+            if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, anyRole, maxLevel, level))
+                for (auto const& item : pOutfit->items)
+                    into.insert(item.itemId);
+        }
     for (uint32 itemId : mine)
         others.erase(itemId);
     return others;

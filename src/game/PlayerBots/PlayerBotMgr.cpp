@@ -1787,8 +1787,9 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
                 dead += (dead.empty() ? "" : ", ") + std::string(pBot->GetName());
                 continue;
             }
-            std::string const result = dynamic_cast<PartyBotAI*>(pBot->AI())->ApplyGearSwap(
-                fr ? PB_GEAR_SWAP_FR : PB_GEAR_SWAP_ONYXIA, gearLevel >= 2, gearLevel);
+            PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pBot->AI());
+            pAI->m_gearSwapFromProfile = false; // manual: stays on until .partybot gear normal
+            std::string const result = pAI->ApplyGearSwap(fr ? PB_GEAR_SWAP_FR : PB_GEAR_SWAP_ONYXIA, gearLevel >= 2, gearLevel);
             if (result == "ok")
                 ++changed;
             else
@@ -3271,6 +3272,7 @@ static std::string ApplyProfileGear(Player* pLeader, BossProfileState& state)
             dead += (dead.empty() ? "" : ", ") + std::string(bot.first->GetName());
             continue;
         }
+        bot.second->m_gearSwapFromProfile = true;
         std::string const result = bot.second->ApplyGearSwap(state.gear, testFill, CombatBotBaseAI::GetDefaultGearLevel());
         state.gearDone.insert(bot.first->GetObjectGuid());
         if (result == "ok")

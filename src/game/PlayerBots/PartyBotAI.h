@@ -348,7 +348,7 @@ public:
     // 24d: FR/Onyxia test pieces of a gear level for a role; items of the other gear levels (outfits + test pieces)
     // that this level does not use; bots dropping other levels' test pieces (".partybot gear N").
     static std::set<uint32> GetFireTestItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
-    static std::set<uint32> GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
+    static std::set<uint32> GetOtherGearLevelItems(uint8 playerClass, uint8 gearLevel);
     void RemoveOtherLevelFireTestItems(uint8 gearLevel);
     std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);
     bool HasGearSwap() const { return !m_gearSwapOriginals.empty(); }
@@ -608,6 +608,9 @@ public:
     ObjectGuid m_pullWaitArmedGuid;              // 22: timer starts once this boss fights (empty = running)
     ObjectGuid m_hostilePullGuid;                // 22: main tank grabs this boss once he fights (empty = none)
     std::map<uint8, ObjectGuid> m_gearSwapOriginals; // 22: equipment slot -> item worn before the swap
+    // 21b: the swap came from a boss profile (undone when no profile is active); a manual .partybot gear fr|onyxia
+    // stays on until .partybot gear normal (or a profile takes it over).
+    bool m_gearSwapFromProfile = false;
     uint32 m_healerPullCCStart = 0;              // healer: pull order time (CC marks at once)
     uint32 m_healerPullCCDuration = 0;           // healer: pull timer length (ms), 0 = none
     bool m_groupFighting = false;                // a group member nearby is attacked, this bot not yet
