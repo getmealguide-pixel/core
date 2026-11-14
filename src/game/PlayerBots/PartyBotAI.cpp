@@ -208,6 +208,7 @@ enum PartyBotSpells
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
+#define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_OT_HOLD_HIGH 0.9f         // 23: off-tank stops attacking at this share of the holding tank's boss threat
 #define PB_OT_HOLD_LOW 0.8f          // 23: ... and attacks again below this share
 #define PB_OT_WAIT_MAX 25            // 23: profile otwait limit (s), below PB_OT_DELAY_TIMEOUT
@@ -1238,7 +1239,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         // (Vaelastrasz turns hostile on his talker; he must not face the raid).
         if (!m_hostilePullGuid.IsEmpty())
             if (Unit* pBoss = me->GetMap()->GetUnit(m_hostilePullGuid))
-                if (pBoss->IsInCombat())
+                if (pBoss->IsInCombat() || (m_hostilePullWasFriendly && IsValidHostileTarget(pBoss)))
                     WakeUp();
 
         // 23: a running chase stops once a big target is in melee reach (it would end inside his body).
@@ -1669,7 +1670,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             m_hostilePullGuid.Clear();
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: hostile pull ends (boss gone)", me->GetName());
         }
-        else if (pBoss->IsInCombat() && IsValidHostileTarget(pBoss))
+        else if (IsValidHostileTarget(pBoss) && (pBoss->IsInCombat() || m_hostilePullWasFriendly))
         {
             m_hostilePullGuid.Clear();
             Unit const* pVictim = pBoss->GetVictim();
@@ -7638,6 +7639,9 @@ void PartyBotAI::StartHostilePull(Unit* pBoss)
     EndPullWait("hostile pull");
     GoToRoleSpot();
     m_hostilePullGuid = pBoss->GetObjectGuid();
+    // 23: a boss friendly at boss go (Vael asleep/talking) is grabbed the moment he turns hostile, before
+    // he picks a random target and walks off his spot (00:04 test: he went for a ranged bot 30 yd away).
+    m_hostilePullWasFriendly = !IsValidHostileTarget(pBoss);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: hostile pull on %s: holds spot %s, grabs him once he fights", me->GetName(),
         GetLogName(pBoss).c_str(), m_roleSpotName.empty() ? "(none saved: stays here)" : m_roleSpotName.c_str());
     WakeUp();
@@ -9839,7 +9843,32 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
         if (!me->HasSpell(PB_SPELL_AUTO_SHOT))
             snprintf(idle, sizeof(idle), "no Auto Shot spell");
         else if (!me->IsMoving() && me->GetCombatDistance(pVictim) <= 8.0f)
+        {
             snprintf(idle, sizeof(idle), "too close (%.1f yd combat distance)", me->GetCombatDistance(pVictim));
+            // 23 (00:04 test): a hunter holding a spot inside its dead zone of a big boss (Vael: 25 yd from
+            // his centre is still "too close") moves its hold point straight back until the combat
+            // distance is PB_HUNTER_SPOT_COMBAT_DIST (in sight of the boss; else up to 30 deg to a side).
+            if (m_holdPosition && !pVictim->IsMoving())
+            {
+                float const back = PB_HUNTER_SPOT_COMBAT_DIST - me->GetCombatDistance(pVictim);
+                float const dist = me->GetDistance2d(pVictim) + back;
+                float const baseAngle = pVictim->GetAngle(me);
+                static float const offsets[] = { 0.0f, M_PI_F / 12, -M_PI_F / 12, M_PI_F / 6, -M_PI_F / 6 };
+                for (float offset : offsets)
+                {
+                    float x = pVictim->GetPositionX() + dist * cos(baseAngle + offset);
+                    float y = pVictim->GetPositionY() + dist * sin(baseAngle + offset);
+                    float z = me->GetPositionZ();
+                    me->UpdateAllowedPositionZ(x, y, z);
+                    if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pVictim->IsWithinLOS(x, y, z))
+                        continue;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: too close to shoot %s: hold point %.1f yd further back",
+                        me->GetName(), GetLogName(pVictim).c_str(), me->GetDistance2d(x, y));
+                    m_holdX = x; m_holdY = y; m_holdZ = z;
+                    break;
+                }
+            }
+        }
         else if (!me->IsMoving() && !me->IsNonMeleeSpellCasted())
         {
             SpellCastResult const result = me->CastSpell(pVictim, PB_SPELL_AUTO_SHOT, false);

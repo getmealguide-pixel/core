@@ -614,6 +614,7 @@ public:
     bool m_leashSteppedOut = false;              // 20b: logged step-out (reset on return)
     ObjectGuid m_otDelayBossGuid;                // 20b: off-tank waits for the main tank's threat (empty = no)
     ObjectGuid m_otThreatHoldGuid;               // 23: boss this off-tank holds back on (threat near the holder's)
+    bool m_hostilePullWasFriendly = false;        // 23: hostile-pull boss was friendly at boss go (grab when hostile)
     ObjectGuid m_faceBossGuid;                   // 23: boss a bot on its spot faces (cached)
     std::string m_hunterIdleReason;              // 23: last reason a hunter did not start Auto Shot (logged on change)
     uint32 m_otDelayStart = 0;                   // 20b: wait start (ms)
