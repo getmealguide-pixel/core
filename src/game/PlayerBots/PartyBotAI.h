@@ -426,6 +426,8 @@ public:
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
     void StartOffTankDelay(Unit* pBoss, bool walkNow = false); // walkNow (23 hostile pull): to the slot spot at once
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
+    bool UpdateOffTankThreatHold();               // 23: true while an off-tank stays under the holding tank's threat
+    void FaceBossOnSpot();                        // 23: on its spot, no target: face the active profile's boss
     void ReleaseOffTankHold(char const* why);
     // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.
     bool UpdateSpotGrab();                        // true while running out / chasing
@@ -611,6 +613,9 @@ public:
     bool m_roleSpotLeash = false;                // 20b: melee may step out of the role spot to hit
     bool m_leashSteppedOut = false;              // 20b: logged step-out (reset on return)
     ObjectGuid m_otDelayBossGuid;                // 20b: off-tank waits for the main tank's threat (empty = no)
+    ObjectGuid m_otThreatHoldGuid;               // 23: boss this off-tank holds back on (threat near the holder's)
+    ObjectGuid m_faceBossGuid;                   // 23: boss a bot on its spot faces (cached)
+    std::string m_hunterIdleReason;              // 23: last reason a hunter did not start Auto Shot (logged on change)
     uint32 m_otDelayStart = 0;                   // 20b: wait start (ms)
     uint32 m_otDelayOnTankSince = 0;             // 20b: boss in melee of another tank since (ms), 0 = not
     bool m_otWalked = false;                     // 20b: off-tank left for its spot (after the boss was pulled)

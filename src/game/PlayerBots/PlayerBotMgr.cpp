@@ -3878,6 +3878,13 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             seconds = -1;
         else if (!value.empty() && std::all_of(value.begin(), value.end(), ::isdigit))
             seconds = std::atoi(value.c_str());
+        // 23 (user 2026-11-14): +N / -N changes the current value (buttons); otwait default counts as 3 s.
+        else if (value.size() > 1 && (value[0] == '+' || value[0] == '-') &&
+                 std::all_of(value.begin() + 1, value.end(), ::isdigit))
+        {
+            int32 const current = dps ? int32(profile.pullSeconds) : (profile.otWaitSeconds < 0 ? 3 : profile.otWaitSeconds);
+            seconds = std::max(dps ? 1 : 0, std::min(dps ? 120 : 25, current + std::atoi(value.c_str())));
+        }
         if (dps ? (seconds < 1 || seconds > 120) : (seconds < -1 || seconds > 25))
         {
             SendSysMessage(dps ? "Use .partybot boss dpswait <1-120 seconds>." : "Use .partybot boss otwait <0-25 seconds> (or default).");
@@ -4473,6 +4480,26 @@ bool ChatHandler::HandlePartyBotUnequipCommand(char* args)
 
 bool ChatHandler::HandlePartyBotRemoveCommand(char* args)
 {
+    // 23 (user 2026-11-14): .partybot remove all = every party bot of your group (was: only the selected one).
+    char* word = ExtractArg(&args);
+    if (word && std::string(word) == "all")
+    {
+        uint32 count = 0;
+        Player* pPlayer = GetSession()->GetPlayer();
+        if (Group* pGroup = pPlayer->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != pPlayer)
+                        if (PartyBotAI* pAI = GetCommandedPartyBotAI(pMember))
+                        {
+                            pAI->botEntry->requestRemoval = true;
+                            ++count;
+                        }
+        PSendSysMessage("%u party bot(s) removed.", count);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: remove all (%u bots)", pPlayer->GetName(), count);
+        return true;
+    }
+
     Player* pTarget = GetSelectedPlayer();
     if (!pTarget)
     {

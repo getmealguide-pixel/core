@@ -208,6 +208,8 @@ enum PartyBotSpells
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
+#define PB_OT_HOLD_HIGH 0.9f         // 23: off-tank stops attacking at this share of the holding tank's boss threat
+#define PB_OT_HOLD_LOW 0.8f          // 23: ... and attacks again below this share
 #define PB_OT_WAIT_MAX 25            // 23: profile otwait limit (s), below PB_OT_DELAY_TIMEOUT
 #define PB_GRAB_THREAT_LEAD 1.5f     // 20b: grabbing tank walks the boss back at this threat lead ...
 #define PB_GRAB_MAX_BUILD 8000       // 20b: ... or after the boss was on it this long (ms)
@@ -1709,8 +1711,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // Holding position: getting back to the spot comes before role duty.
     if (m_holdPosition && ReturnToHoldSpot())
         return;
+    FaceBossOnSpot();
     UpdateMeleeLeash();
     if (UpdateOffTankDelay())
+        return;
+    if (UpdateOffTankThreatHold())
         return;
 
     // The group is fighting (a member within 50 yd is attacked) but this bot is not hit yet:
@@ -2155,6 +2160,7 @@ void PartyBotAI::UpdatePullWait()
         me->GetMotionMaster()->Clear(false, true);
         me->GetMotionMaster()->MoveIdle();
     }
+    FaceBossOnSpot();
 
     // 23 (user 2026-11-14): waiting on its place before the fight (boss speech): eat/drink there
     // (22:49 test: mages waited the whole speech at 3-10% mana). UpdateAI stands it up once a
@@ -8495,6 +8501,71 @@ bool PartyBotAI::UpdateOffTankDelay()
     return true;
 }
 
+// 23 (Vael test 23:49): an off-tank on a boss another tank holds stops attacking at PB_OT_HOLD_HIGH of the
+// holder's threat and attacks again below PB_OT_HOLD_LOW (with Essence of the Red the off-tanks out-threatened
+// the main tank at 13 s; the boss turned and Breath + chained Cleave killed the melee). Not while the holder
+// is bombed (Burning Adrenaline): then the off-tanks build all they can to take over when he dies.
+bool PartyBotAI::UpdateOffTankThreatHold()
+{
+    if (m_role != ROLE_TANK)
+        return false;
+    Unit* pBoss = !m_otThreatHoldGuid.IsEmpty() ? me->GetMap()->GetUnit(m_otThreatHoldGuid) : me->GetVictim();
+    Unit* pHolder = pBoss && pBoss->IsAlive() && pBoss->IsInCombat() && pBoss->CanHaveThreatList() && IsBossTarget(pBoss) ?
+        pBoss->GetVictim() : nullptr;
+    char const* release = nullptr;
+    float myThreat = 0.0f, holderThreat = 0.0f;
+    if (!pHolder || pHolder == me || GetSlotOf(GetTankSlots(), pHolder) == PB_TANK_SLOT_NONE)
+        release = "boss not held by another tank";
+    else if (IsDoomedToDie(pHolder))
+        release = "the holding tank is bombed";
+    else
+    {
+        myThreat = pBoss->GetThreatManager().getThreat(me);
+        holderThreat = pBoss->GetThreatManager().getThreat(pHolder);
+        if (m_otThreatHoldGuid.IsEmpty() && myThreat < PB_OT_HOLD_HIGH * holderThreat)
+            return false;
+        if (!m_otThreatHoldGuid.IsEmpty() && myThreat < PB_OT_HOLD_LOW * holderThreat)
+            release = "threat low enough again";
+    }
+    if (release)
+    {
+        if (!m_otThreatHoldGuid.IsEmpty())
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: attacks again (%s)", me->GetName(), release);
+        m_otThreatHoldGuid.Clear();
+        return false;
+    }
+    if (m_otThreatHoldGuid.IsEmpty())
+    {
+        m_otThreatHoldGuid = pBoss->GetObjectGuid();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: holds back on %s (threat %.0f = %.0f%% of %s's)", me->GetName(),
+            GetLogName(pBoss).c_str(), myThreat, holderThreat > 0.0f ? 100.0f * myThreat / holderThreat : 0.0f, pHolder->GetName());
+    }
+    if (me->GetVictim())
+        me->AttackStop(true);
+    SetActiveLayer(PB_LAYER_ENCOUNTER);
+    return true;
+}
+
+// 23 (user 2026-11-14): a bot standing on its spot with a boss profile active and no target turns to
+// face the boss (it arrived facing the way it walked: the main tank showed Vael its back).
+void PartyBotAI::FaceBossOnSpot()
+{
+    if (!m_holdPosition || me->GetVictim() || me->IsMoving() || !HasActiveBossProfile(m_leaderGuid))
+        return;
+    Creature* pBoss = !m_faceBossGuid.IsEmpty() ? me->GetMap()->GetCreature(m_faceBossGuid) : nullptr;
+    if (!pBoss || !pBoss->IsAlive())
+    {
+        m_faceBossGuid.Clear();
+        PartyBotBossProfile profile;
+        if (!GetActiveBossProfile(m_leaderGuid, profile) ||
+            !(pBoss = me->FindNearestCreature(profile.entry, 150.0f, true)))
+            return;
+        m_faceBossGuid = pBoss->GetObjectGuid();
+    }
+    if (!me->HasInArc(pBoss, M_PI_F / 6))
+        me->SetFacingToObject(pBoss);
+}
+
 // Melee on its role spot: a target near the spot (PB_MELEE_LEASH) but out of melee reach is
 // chased; once it leaves that area ReturnToHoldSpot walks the bot back.
 void PartyBotAI::UpdateMeleeLeash()
@@ -9762,12 +9833,17 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
                 return;
         }
 
-        if (me->HasSpell(PB_SPELL_AUTO_SHOT) &&
-            !me->IsMoving() &&
-            (me->GetCombatDistance(pVictim) > 8.0f) &&
-            !me->IsNonMeleeSpellCasted())
+        // 23 (Vael tests 22:50 + 23:49): hunters on their ranged points never shot; why Auto Shot does not
+        // start is logged on every change of the reason.
+        char idle[160] = {};
+        if (!me->HasSpell(PB_SPELL_AUTO_SHOT))
+            snprintf(idle, sizeof(idle), "no Auto Shot spell");
+        else if (!me->IsMoving() && me->GetCombatDistance(pVictim) <= 8.0f)
+            snprintf(idle, sizeof(idle), "too close (%.1f yd combat distance)", me->GetCombatDistance(pVictim));
+        else if (!me->IsMoving() && !me->IsNonMeleeSpellCasted())
         {
-            switch (me->CastSpell(pVictim, PB_SPELL_AUTO_SHOT, false))
+            SpellCastResult const result = me->CastSpell(pVictim, PB_SPELL_AUTO_SHOT, false);
+            switch (result)
             {
                 case SPELL_FAILED_NEED_AMMO:
                 case SPELL_FAILED_NO_AMMO:
@@ -9775,7 +9851,20 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
                     AddRangedAmmo();
                     break;
                 }
+                default:
+                    break;
             }
+            if (result != SPELL_CAST_OK)
+                snprintf(idle, sizeof(idle), "Auto Shot fails (result %u), %.1f yd combat distance, sight %s, facing %s",
+                    uint32(result), me->GetCombatDistance(pVictim), me->IsWithinLOSInMap(pVictim) ? "yes" : "NO",
+                    me->HasInArc(pVictim, M_PI_F / 3) ? "yes" : "NO");
+        }
+        if (m_hunterIdleReason != idle)
+        {
+            m_hunterIdleReason = idle;
+            if (*idle)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hunter] %s: no Auto Shot on %s: %s", me->GetName(),
+                    GetLogName(pVictim).c_str(), idle);
         }
 
         if (m_spells.hunter.pConcussiveShot &&
