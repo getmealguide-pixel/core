@@ -189,6 +189,7 @@ enum PartyBotSpells
 #define PB_FOLLOW_ORDER_NO_SIT_MS 10000
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
+#define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_GRAB_THREAT_LEAD 1.5f     // 20b: grabbing tank walks the boss back at this threat lead ...
@@ -1391,6 +1392,17 @@ void PartyBotAI::UpdateAI(uint32 const diff)
        !me->IsInCombat() && (!me->GetPet() || !me->GetPet()->IsInCombat()) &&
        !me->SelectRandomUnfriendlyTarget(nullptr, 20.0f, false, true))
         me->RemoveSpellsCausingAura(SPELL_AURA_FEIGN_DEATH);
+    // 20b (user 2026-11-14 10:40): Feign Death for threat wipes the threat when it lands; the hunter
+    // stands up after PB_THREAT_FEIGN_MS and fights on (10:32 test: they lay there for the whole fight).
+    if (m_threatFeignTime && WorldTimer::getMSTimeDiffToNow(m_threatFeignTime) >= PB_THREAT_FEIGN_MS)
+    {
+        m_threatFeignTime = 0;
+        if (me->HasAuraType(SPELL_AURA_FEIGN_DEATH))
+        {
+            me->RemoveSpellsCausingAura(SPELL_AURA_FEIGN_DEATH);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: stands up from Feign Death, fights on", me->GetName());
+        }
+    }
 
     if (me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -6302,6 +6314,8 @@ bool PartyBotAI::UpdateThreatDrop()
     }
     if (DoCastSpell(pTarget, pDrop) != SPELL_CAST_OK)
         return false;
+    if (me->GetClass() == CLASS_HUNTER && pDrop == m_spells.hunter.pFeignDeath) // m_spells is a per-class union
+        m_threatFeignTime = WorldTimer::getMSTime();
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: %s (%s; threat %.0f, %s %.0f)", me->GetName(), pDrop->SpellName[0].c_str(),
         onMe ? "boss attacks me" : high ? "threat 70%+ of the boss target" : "on cooldown in reach", myThreat,
         pHolder->GetName(), holderThreat);
