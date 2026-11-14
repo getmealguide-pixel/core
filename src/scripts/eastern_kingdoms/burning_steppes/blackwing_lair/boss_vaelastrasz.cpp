@@ -136,6 +136,9 @@ struct boss_vaelAI : public ScriptedAI
         m_creature->SetStandState(UNIT_STAND_STATE_DEAD);
         m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
         m_creature->SetFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+        // The green Corruption glow of the intro stays on while he waits to be talked to.
+        if (!m_creature->HasAura(SPELL_NEFARIUS_CORRUPTION))
+            m_creature->AddAura(SPELL_NEFARIUS_CORRUPTION);
         m_bFlagSet = true;
     }
 
@@ -161,6 +164,7 @@ struct boss_vaelAI : public ScriptedAI
         m_playerGuid = target->GetObjectGuid();
         m_creature->SetStandState(UNIT_STAND_STATE_STAND);
         m_creature->RemoveFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+        m_creature->RemoveAurasDueToSpell(SPELL_NEFARIUS_CORRUPTION);
         // 10 seconds
         DoScriptText(SAY_LINE_1, m_creature);
 
@@ -232,6 +236,11 @@ struct boss_vaelAI : public ScriptedAI
             return;
 
         KeepHomeFacing();
+
+        // Project (2026-11-14): Reset starts him at 30% health (the real fight), but creatures
+        // regenerate out of combat, so he was back at 100% before every pull. Kept at 30% until fought.
+        if (!m_creature->IsInCombat() && m_creature->IsAlive() && m_creature->GetHealthPercent() > 30.0f)
+            m_creature->SetHealthPercent(30.0f);
 
         if (!m_bIntroEvent && m_pInstance->GetData(TYPE_VAEL_EVENT) == DONE)
         {
@@ -319,7 +328,7 @@ struct boss_vaelAI : public ScriptedAI
             {
                 m_bCastedbanishment = false;
                 //m_uiSelectableTimer = 0;
-                m_creature->SetFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+                SetTalkable();
             }
             else
                 m_uiSelectableTimer -= uiDiff;

@@ -160,6 +160,7 @@ struct PartyBotBossProfile
     PartyBotGearSwap gear = PB_GEAR_SWAP_NONE;
     std::vector<PartyBotSpot> spots;
     std::vector<std::string> notes;
+    std::vector<std::pair<uint32, uint32>> resetData; // 23: instance data <type> <value> set by .partybot boss reset
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -729,6 +730,8 @@ public:
     ObjectGuid m_heldBossGuid;                   // boss this tank stays on (logged once)
     ObjectGuid m_looseAddLoggedGuid;             // loose add left to the group while holding a boss (logged once)
     ObjectGuid m_ccOutOfReachGuid;               // CC mark out of reach while on stay (logged once)
+    uint32 m_lastHealth = 0;                     // health at the last update (damage detection)
+    uint32 m_lastDamageTime = 0;                 // last update the bot lost health (bandage rule)
     uint32 m_joinTime = 0;                       // set up at: out-of-fight spending refilled for PB_JOIN_TOPUP_MS
     mutable PartyBotTankSlotMap m_tankSlotCache;
     mutable uint32 m_tankSlotCacheTime = 0;

@@ -198,6 +198,7 @@ enum PartyBotSpells
 #define PB_RANGED_PULL_TIMEOUT (10 * IN_MILLISECONDS) // rpull: melee pull if no shot left by then
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
 #define PB_JOIN_TOPUP_MS 30000       // user 2026-11-14: a new bot's out-of-fight spending is refilled this long
+#define PB_BANDAGE_NO_DAMAGE_MS 3000 // 23: no bandage within this long after losing health
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
 #define PB_BOMB_SPOT "bomb"          // 23: Burning Adrenaline walk-out spot (.partybot spot save bomb)
 #define PB_BOMB_SPOT_2 "bomb2"       // 23: ... when another bombed bot stands on "bomb"
@@ -1496,6 +1497,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 22: a boss gear swap whose profile ended while this bot was dead (or away) is undone now.
     if (HasGearSwap() && m_gearSwapFromProfile && !HasActiveBossProfile(m_leaderGuid))
         RestoreGearSwap("boss profile ended");
+
+    // 23: last health loss (bandages break on any damage; Vael's Fire Nova hits the raid every 2 s).
+    if (me->GetHealth() < m_lastHealth)
+        m_lastDamageTime = WorldTimer::getMSTime();
+    m_lastHealth = me->GetHealth();
 
     // Survival layer (16c): potions, mana gem, bandages; also ends/stops a running bandage.
     if (UpdateSurvival())
@@ -3171,6 +3177,10 @@ bool PartyBotAI::ShouldBandage(char const*& why) const
 {
     if (!me->GetAttackers().empty() || me->HasAura(PB_SPELL_RECENTLY_BANDAGED) || IsPullWaiting() ||
        (m_holdPosition && !IsOnHoldSpot()) || HasPendingCCMark())
+        return false;
+
+    // 23: not while taking area damage (22:50 Vael test: Fire Nova broke every bandage at once).
+    if (m_lastDamageTime && WorldTimer::getMSTimeDiffToNow(m_lastDamageTime) < PB_BANDAGE_NO_DAMAGE_MS)
         return false;
 
     // Toggle: the bot moves with the leader, a bandage would break at once.
@@ -6007,6 +6017,14 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("pull needs tank <seconds>, hostile <seconds> or none");
         }
+        else if (key == "resetdata")
+        {
+            uint32 type = 0, value = 0;
+            if (in >> type >> value)
+                profile.resetData.emplace_back(type, value);
+            else
+                problem("resetdata needs <type> <value> (instance data numbers)");
+        }
         else if (key == "otwait")
         {
             int32 seconds = -1;
@@ -6103,6 +6121,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# pull tank <s> (a tank pulls from spot pull, the others wait <s>) | hostile <s> (tanks on their spots,\n"
             "#   timer starts when he fights) | none. You as main tank: no bot pull, timer from your first hit.\n"
             "# otwait <s>: off-tanks attack once he is on a tank <s> seconds (no line: 3 s or tank 1.5x threat).\n"
+            "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# threat cap <stop%> <start%> | offtank (hold only while he is off a tank) | off.\n"
             "# curses on|off (warlock boss curses). camp on|off (a sweep rogue camps the device near the role spots).\n"
             "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
@@ -6123,6 +6142,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     file << '\n';
     if (profile.otWaitSeconds >= 0)
         file << "otwait " << profile.otWaitSeconds << '\n';
+    for (auto const& data : profile.resetData)
+        file << "resetdata " << data.first << ' ' << data.second << '\n';
     if (profile.threat == PB_THREAT_CAP)
         file << "threat cap " << uint32(profile.capStop) << ' ' << uint32(profile.capStart) << '\n';
     else

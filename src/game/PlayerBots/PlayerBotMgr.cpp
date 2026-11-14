@@ -15,6 +15,8 @@
 #include "BattleBotWaypoints.h"
 #include "BattleGroundMgr.h"
 #include "MapManager.h"
+#include "MapPersistentStateMgr.h"
+#include "InstanceData.h"
 #include "Language.h"
 #include "Utilities/Random.h"
 #include "Spell.h"
@@ -3839,6 +3841,79 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         char line[256];
         snprintf(line, sizeof(line), "Boss profile %s: %s. Used from the next pull.%s", profile.name.c_str(), PullText(profile),
             dps && profile.pull == PB_BOSS_PULL_NONE ? " (pull is none: the DPS wait is not used)" : "");
+        SendSysMessage(line);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), line);
+        return true;
+    }
+
+    // 23 (user 2026-11-14): .partybot boss reset [name]: the boss back on his spawn spot as before the
+    // fight. The profile's resetdata lines set the instance data first (Vael: not killed, intro done), then
+    // the boss respawns: an existing one despawns and respawns in 1 s, one the instance deleted (saved as
+    // killed) is loaded again. Spawn position and facing come from the world DB, never changed here.
+    if (word == "reset")
+    {
+        PartyBotBossProfile resetProfile = profile;
+        bool found = active;
+        if (char* arg = ExtractArg(&args))
+        {
+            std::string name = arg;
+            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+            std::string problems;
+            found = PartyBotAI::LoadBossProfile(pPlayer->GetMapId(), name, resetProfile, problems);
+        }
+        if (!found)
+        {
+            SendSysMessage("No boss profile: use .partybot boss reset <name>, e.g. .partybot boss reset vaelastrasz.");
+            return true;
+        }
+        Map* pMap = pPlayer->GetMap();
+        if (pMap->GetId() != resetProfile.mapId || !pMap->IsDungeon())
+        {
+            SendSysMessage("Go into the boss's instance first.");
+            return true;
+        }
+        if (InstanceData* pInstance = pMap->GetInstanceData())
+        {
+            for (auto const& data : resetProfile.resetData)
+                pInstance->SetData(data.first, data.second);
+            pInstance->SaveToDB();
+        }
+        ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);
+        CreatureData const* pData = bossGuid.IsEmpty() ? nullptr : sObjectMgr.GetCreatureData(bossGuid.GetCounter());
+        if (!pData || pData->position.mapId != pMap->GetId())
+        {
+            PSendSysMessage("Boss %u has no spawn on this map.", resetProfile.entry);
+            return true;
+        }
+        char const* how;
+        if (Creature* pBoss = pMap->GetCreature(bossGuid))
+        {
+            if (pBoss->IsAlive())
+                pBoss->ForcedDespawn(0, 1);
+            else
+                pBoss->Respawn();
+            how = "respawns";
+        }
+        else
+        {
+            pMap->GetPersistentState()->SaveCreatureRespawnTime(bossGuid.GetCounter(), 0);
+            Creature* pNew = new Creature;
+            if (!pNew->LoadFromDB(bossGuid.GetCounter(), pMap, true))
+            {
+                delete pNew;
+                SendSysMessage("Boss reset failed: could not load him.");
+                return true;
+            }
+            pMap->Add(pNew);
+            how = "loaded again";
+        }
+        std::string dataText;
+        for (auto const& data : resetProfile.resetData)
+            dataText += (dataText.empty() ? "" : ", ") + std::to_string(data.first) + "=" + std::to_string(data.second);
+        char line[300];
+        snprintf(line, sizeof(line), "Boss %s reset: %s on his spawn spot (%.2f %.2f %.2f facing %.2f), instance data %s.",
+            resetProfile.name.c_str(), how, pData->position.x, pData->position.y, pData->position.z, pData->position.o,
+            dataText.empty() ? "unchanged" : dataText.c_str());
         SendSysMessage(line);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), line);
         return true;
