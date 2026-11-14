@@ -6409,8 +6409,7 @@ static PartyBotSwapFill const s_shamanFireFillGl1[] =
 };
 static PartyBotSwapFill const s_shamanFireFill[] =
 {
-    { 16988, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fiery Chain Shoulders 25 (14 int; MC materials)
-    PB_FILL_TIDAL_LOOP,
+    PB_FILL_TIDAL_LOOP,                                         // 23 user: shoulders stay Tier 1 (was Fiery Chain Shoulders)
 };
 
 // The FR test set of a role/class at a gear level (3+ use the gear level 2 set, like the outfits).
@@ -8202,7 +8201,7 @@ void PartyBotAI::EndSpotGrab(char const* why, bool backToSpot)
     }
 }
 
-void PartyBotAI::StartOffTankDelay(Unit* pBoss)
+void PartyBotAI::StartOffTankDelay(Unit* pBoss, bool walkNow)
 {
     SetFollowMode(PB_FOLLOW_LOOSE);
     SetHoldPosition(true); // clears the delay state; set below
@@ -8217,6 +8216,18 @@ void PartyBotAI::StartOffTankDelay(Unit* pBoss)
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: off-tank holds until %s is pulled, then walks to its spot; attacks once he is on the main tank for %.0f s%s",
         me->GetName(), GetLogName(pBoss).c_str(), otWait < 0 ? PB_OT_THREAT_DELAY / 1000.0f : float(otWait),
         otWait < 0 ? " (or the tank has 1.5x threat)" : " (profile otwait)");
+    if (!walkNow)
+        return;
+    // 23 hostile pull: the boss is not hostile yet, so the off-tank takes its slot spot now. GoToRoleSpot
+    // clears the job (SetHoldPosition), so it is put back; the attack wait still starts when he fights
+    // (UpdateOffTankDelay walks again then: already there).
+    uint32 const start = m_otDelayStart;
+    GoToRoleSpot();
+    m_otDelayBossGuid = pBoss->GetObjectGuid();
+    m_otDelayStart = start;
+    m_otDelayOnTankSince = 0;
+    m_otWalked = false;
+    m_otAttackFree = false;
 }
 
 // Off-tank on a tank pull: no attacks (stands on its spot) until the boss has been in melee of

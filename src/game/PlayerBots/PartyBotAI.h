@@ -422,7 +422,7 @@ public:
     void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb/bomb2
     bool m_bombSpotMissingLogged = false;
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
-    void StartOffTankDelay(Unit* pBoss);
+    void StartOffTankDelay(Unit* pBoss, bool walkNow = false); // walkNow (23 hostile pull): to the slot spot at once
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
     void ReleaseOffTankHold(char const* why);
     // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.

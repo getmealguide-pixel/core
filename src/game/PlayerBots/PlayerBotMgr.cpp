@@ -1829,9 +1829,12 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 // toRoleSpots (20b tank pull): off-tanks walk to their slot spot (ot1, ot2, ...) at once (no wait);
 // healers without a CC mark wait too, and every waiting bot walks to its role spot when the timer is over.
 // armedBossGuid (22): the waiting bots start their timer only once that boss fights.
+// placeNow (23 hostile pull, the boss is not hostile yet, e.g. Vaelastrasz's speech): everyone walks to its
+// own place at once (the waits still start when he fights), and healers do not wait at all (heavy damage
+// from the first seconds; user 2026-11-14).
 static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
     std::string& paused, std::string& healerCC, bool toRoleSpots = false, Unit* pBoss = nullptr,
-    ObjectGuid armedBossGuid = ObjectGuid())
+    ObjectGuid armedBossGuid = ObjectGuid(), bool placeNow = false)
 {
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -1844,15 +1847,22 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
         if (toRoleSpots && pAI->m_role == ROLE_TANK)
         {
             if (pBoss)
-                pAI->StartOffTankDelay(pBoss); // holds, walks to its spot once the boss is pulled
+                pAI->StartOffTankDelay(pBoss, placeNow); // holds (placeNow: on its spot), attacks once the boss is on a tank
             else
                 pAI->GoToRoleSpot();
+            continue;
+        }
+        if (placeNow && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark())
+        {
+            pAI->GoToRoleSpot(); // heals from its place from the start
             continue;
         }
         if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
            (toRoleSpots && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark()))
         {
             pAI->StartPullWait(duration, toRoleSpots, armedBossGuid);
+            if (placeNow)
+                pAI->GoToRoleSpot(); // walks there now, still waits (a move order keeps the wait)
             paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
         }
         else if (pAI->m_role == ROLE_HEALER && pAI->HasPendingCCMark())
@@ -1861,6 +1871,67 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
             healerCC += healerCC.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
         }
     }
+}
+
+// 23: .partybot helm|cloak show|hide [all]: the selected bot (or every bot) shows or hides its helmet /
+// cloak, as the client's Show Helm / Show Cloak options do for a player (lasts while the bot exists).
+bool ChatHandler::HandlePartyBotLookHelper(char* args, uint32 flag, char const* what)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::string mode;
+    if (char* arg = ExtractArg(&args))
+        mode = arg;
+    std::transform(mode.begin(), mode.end(), mode.begin(), ::tolower);
+    char* word = ExtractArg(&args);
+    bool const all = word && std::string(word) == "all";
+    if (mode != "show" && mode != "hide")
+    {
+        PSendSysMessage("Usage: .partybot %s show|hide [all]  (select a bot, or add 'all').", what);
+        SetSentErrorMessage(true);
+        return false;
+    }
+    std::vector<Player*> bots;
+    if (all)
+    {
+        if (Group* pGroup = pPlayer->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != pPlayer && GetCommandedPartyBotAI(pMember))
+                        bots.push_back(pMember);
+    }
+    else if (Player* pTarget = GetSelectedPlayer())
+    {
+        if (GetCommandedPartyBotAI(pTarget))
+            bots.push_back(pTarget);
+    }
+    if (bots.empty())
+    {
+        SendSysMessage(all ? "No party bot in your group." : "Select a party bot, or add 'all'.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    std::string names;
+    for (Player* pBot : bots)
+    {
+        if (mode == "hide")
+            pBot->SetFlag(PLAYER_FLAGS, flag);
+        else
+            pBot->RemoveFlag(PLAYER_FLAGS, flag);
+        names += (names.empty() ? "" : ", ") + std::string(pBot->GetName());
+    }
+    PSendSysMessage("%s %s: %s.", mode == "hide" ? "Hides" : "Shows", what, names.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s %s on %s", pPlayer->GetName(), mode.c_str(), what, names.c_str());
+    return true;
+}
+
+bool ChatHandler::HandlePartyBotHelmCommand(char* args)
+{
+    return HandlePartyBotLookHelper(args, PLAYER_FLAGS_HIDE_HELM, "helm");
+}
+
+bool ChatHandler::HandlePartyBotCloakCommand(char* args)
+{
+    return HandlePartyBotLookHelper(args, PLAYER_FLAGS_HIDE_CLOAK, "cloak");
 }
 
 // .partybot hunterpull / tankpull (20a), boss selected: a hunter bot (hunterpull) or the group's
@@ -2230,7 +2301,8 @@ static std::string StartArmedPull(Player* pLeader, Unit* pBoss, uint32 seconds, 
             dynamic_cast<PartyBotAI*>(pMainTank->AI())->StartHostilePull(pBoss);
     }
     std::string paused, healerCC;
-    PausePartyBotsForPull(pGroup, pLeader, pMainTank, seconds * IN_MILLISECONDS, paused, healerCC, true, pBoss, pBoss->GetObjectGuid());
+    PausePartyBotsForPull(pGroup, pLeader, pMainTank, seconds * IN_MILLISECONDS, paused, healerCC, true, pBoss, pBoss->GetObjectGuid(),
+        hostile);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull on %s (main tank %s): timer %u s from his first fight, waiting: %s, healer CC: %s",
         pLeader->GetName(), hostile ? "hostile" : "leader", CombatBotBaseAI::GetLogName(pBoss).c_str(),
         leaderMainTank ? "you" : pMainTank ? pMainTank->GetName() : "none alive", seconds, paused.empty() ? "none" : paused.c_str(),
@@ -2240,8 +2312,8 @@ static std::string StartArmedPull(Player* pLeader, Unit* pBoss, uint32 seconds, 
         snprintf(text, sizeof(text), "You are the main tank: pull %s when ready. Everyone else waits and starts %u s after he fights.",
             pBoss->GetName(), seconds);
     else if (pMainTank)
-        snprintf(text, sizeof(text), "%s holds spot mt and takes %s once he turns hostile. Everyone else waits %u s from then.",
-            pMainTank->GetName(), pBoss->GetName(), seconds);
+        snprintf(text, sizeof(text), "%s holds spot mt and takes %s once he turns hostile. Everyone walks to its place now; "
+            "healers heal from the start, damage dealers wait %u s from then.", pMainTank->GetName(), pBoss->GetName(), seconds);
     else
         snprintf(text, sizeof(text), "No live main tank: the off-tanks take %s once he fights. Everyone else waits %u s from then.",
             pBoss->GetName(), seconds);
