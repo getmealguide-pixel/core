@@ -347,7 +347,7 @@ public:
         std::string* pDetail = nullptr);
     // 24d: FR/Onyxia test pieces of a gear level for a role; items of the other gear levels (outfits + test pieces)
     // that this level does not use; bots dropping other levels' test pieces (".partybot gear N").
-    static std::set<uint32> GetFireTestItems(uint8 gearLevel, CombatBotRoles role);
+    static std::set<uint32> GetFireTestItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
     static std::set<uint32> GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
     void RemoveOtherLevelFireTestItems(uint8 gearLevel);
     std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);

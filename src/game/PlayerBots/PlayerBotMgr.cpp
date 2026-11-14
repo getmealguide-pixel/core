@@ -1720,16 +1720,21 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
 // gear level (1 = pre-raid set, 2 = pre-BWL outfit from GEAR_DRAFT.md). "all" also makes it the gear
 // level of bots added later (saved in gearlevel.txt). Max level bots only.
 // 22: .partybot gear normal [all] puts back the exact items a boss profile gear swap took off.
+// 21b: .partybot gear fr|onyxia [all] makes the same swap as a boss profile's "gear fr|onyxia" (test pieces
+// created at gear level 2+, like the profile); "normal" undoes it.
 bool ChatHandler::HandlePartyBotGearCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
     uint32 level = 0;
-    bool const normal = args && std::string(args).compare(0, 6, "normal") == 0;
-    if (normal)
+    std::string const first = args ? std::string(args) : std::string();
+    bool const normal = first.compare(0, 6, "normal") == 0;
+    bool const fr = first.compare(0, 2, "fr") == 0;
+    bool const onyxia = first.compare(0, 6, "onyxia") == 0;
+    if (normal || fr || onyxia)
         ExtractArg(&args);
-    if (!normal && (!ExtractUInt32(&args, level) || level < 1 || level > 2))
+    if (!normal && !fr && !onyxia && (!ExtractUInt32(&args, level) || level < 1 || level > 2))
     {
-        SendSysMessage("Usage: .partybot gear 1|2|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, normal = undo the boss gear swap). Select a bot, or add 'all'.");
+        SendSysMessage("Usage: .partybot gear 1|2|fr|onyxia|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, fr/onyxia = boss gear swap, normal = undo it). Select a bot, or add 'all'.");
         SetSentErrorMessage(true);
         return false;
     }
@@ -1767,6 +1772,33 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
             uint32(bots.size()) - restored);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear normal for %s: %u bot(s) restored", pPlayer->GetName(),
             all ? "all" : "selected bot", restored);
+        return true;
+    }
+
+    if (fr || onyxia)
+    {
+        uint8 const gearLevel = CombatBotBaseAI::GetDefaultGearLevel();
+        uint32 changed = 0, nothing = 0;
+        std::string dead;
+        for (Player* pBot : bots)
+        {
+            if (!pBot->IsAlive())
+            {
+                dead += (dead.empty() ? "" : ", ") + std::string(pBot->GetName());
+                continue;
+            }
+            std::string const result = dynamic_cast<PartyBotAI*>(pBot->AI())->ApplyGearSwap(
+                fr ? PB_GEAR_SWAP_FR : PB_GEAR_SWAP_ONYXIA, gearLevel >= 2, gearLevel);
+            if (result == "ok")
+                ++changed;
+            else
+                ++nothing;
+        }
+        PSendSysMessage("Gear %s: %u bot(s) swapped, %u with nothing to put on or a failed piece (see PlayerBots.log)%s%s. '.partybot gear normal' puts their items back.",
+            fr ? "fr" : "onyxia", changed, nothing, dead.empty() ? "" : "; dead, skipped: ", dead.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear %s for %s (gear level %u): %u swapped, %u nothing/failed%s%s",
+            pPlayer->GetName(), fr ? "fr" : "onyxia", all ? "all" : "selected bot", uint32(gearLevel), changed, nothing,
+            dead.empty() ? "" : ", dead: ", dead.c_str());
         return true;
     }
 

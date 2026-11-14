@@ -6106,10 +6106,11 @@ std::vector<PartyBotSpot> PartyBotAI::GetSpots(ObjectGuid leaderGuid, uint32 map
 // ---------------------------------------------------------------------------------------------
 // 22 profile gear swap. "onyxia" = the back slot gets the Onyxia Scale Cloak; "fr" = every armour,
 // jewellery and back slot gets the owned bag piece with the most fire resistance (item + enchant) if
-// it beats the worn one. Test fill (gear level 2+, test only; real play uses owned items): missing
-// pieces are created in the bags first - the Onyxia Scale Cloak for every bot, and for tanks on "fr"
-// the GEAR_DRAFT.md tank FR set. Enchants: the draft's (+20 FR arcanum, +7 FR cloak on tanks), else the
-// enchant of the item worn in that slot now (draft: gloves/bracers keep theirs).
+// it beats the worn one. Test fill (gear level 2+ bots, any level for the player's .partybot me; test
+// only, real play uses owned items): missing pieces are created in the bags first - the Onyxia Scale Cloak
+// for every bot from gear level 2, and on "fr" the FR set of the bot's role/armour class (tanks: GEAR_DRAFT.md,
+// 21b: cloth/leather/mail/plate DPS). Enchants: the list's (+20 FR arcanum on tanks, +7 FR cloak), else the
+// enchant of the item worn in that slot now (head/legs/gloves/bracers keep theirs); normal items keep theirs.
 #define PB_ITEM_ONYXIA_SCALE_CLOAK 15138
 #define PB_ENCHANT_FR_ARCANUM 1505      // Lesser Arcanum of Resilience: +20 fire resistance
 #define PB_ENCHANT_FR_CLOAK 2463        // Enchant Cloak - Fire Resistance: +7
@@ -6144,27 +6145,195 @@ static PartyBotSwapFill const s_tankFireFill[] =
     { 12602, EQUIPMENT_SLOT_OFFHAND,  0 },                      // Draconian Deflector (user 2026-11-14), keeps the shield enchant
     { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet (user 2026-11-14)
 };
-std::set<uint32> PartyBotAI::GetFireTestItems(uint8 gearLevel, CombatBotRoles role)
+// 21b (user 2026-11-14): healer/DPS FR sets per armour class; weapons, off-hand and wand always stay.
+// Gear level 1 = no Molten Core/Onyxia items. Wildfire Cape gets +7 FR; other pieces copy the worn enchant.
+#define PB_ITEM_WARD_OF_THE_ELEMENTS 12065      // trinket 8 FR (BRD quest)
+#define PB_ITEM_ONYXIA_BLOOD_TALISMAN 18406     // trinket 15 FR (Onyxia quest; one reward per character)
+// Cloth (mage, warlock, priest): option A, full armour + jewellery.
+static PartyBotSwapFill const s_clothFireFillGl1[] =
+{
+    { 14130, EQUIPMENT_SLOT_HEAD,     0 },                      // Wizardweave Turban 18 (tailoring)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15 (UBRS quest)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7 (UBRS)
+    { 12609, EQUIPMENT_SLOT_CHEST,    0 },                      // Polychromatic Visionwrap 20 (UBRS)
+    { 11768, EQUIPMENT_SLOT_WRISTS,   0 },                      // Incendic Bracers 14 (BRD)
+    { 14132, EQUIPMENT_SLOT_LEGS,     0 },                      // Wizardweave Leggings 16 (tailoring)
+    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15 (Stratholme)
+    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10 (UBRS key quest)
+    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10 (Stratholme quest)
+    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+};
+static PartyBotSwapFill const s_clothFireFill[] =
+{
+    { 14130, EQUIPMENT_SLOT_HEAD,     0 },                      // Wizardweave Turban 18
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 16980, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Flarecore Mantle 24 (tailoring, MC)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 12609, EQUIPMENT_SLOT_CHEST,    0 },                      // Polychromatic Visionwrap 20
+    { 11768, EQUIPMENT_SLOT_WRISTS,   0 },                      // Incendic Bracers 14
+    { 16979, EQUIPMENT_SLOT_HANDS,    0 },                      // Flarecore Gloves 25 (tailoring, MC)
+    { 14132, EQUIPMENT_SLOT_LEGS,     0 },                      // Wizardweave Leggings 16
+    { 13369, EQUIPMENT_SLOT_FEET,     0 },                      // Fire Striders 15
+    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15 (MC Hydraxian quest)
+    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10 (Onyxia)
+};
+// Leather (rogue, druid): option A, leather only.
+static PartyBotSwapFill const s_leatherFireFillGl1[] =
+{
+    { 18325, EQUIPMENT_SLOT_HEAD,     0 },                      // Felhide Cap 8 (Dire Maul)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 15055, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Volcanic Shoulders 18 (leatherworking)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 15053, EQUIPMENT_SLOT_CHEST,    0 },                      // Volcanic Breastplate 20 (leatherworking)
+    { 11764, EQUIPMENT_SLOT_WRISTS,   0 },                      // Cinderhide Armsplints 10 (BRD)
+    { 12464, EQUIPMENT_SLOT_HANDS,    0 },                      // Bloodfire Talons 10 (Sunken Temple)
+    { 13526, EQUIPMENT_SLOT_WAIST,    0 },                      // Flamescarred Girdle 20 (Stratholme)
+    { 15054, EQUIPMENT_SLOT_LEGS,     0 },                      // Volcanic Leggings 20 (leatherworking)
+    { 18043, EQUIPMENT_SLOT_FEET,     0 },                      // Coal Miner Boots 10 (BRD)
+    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10
+    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10
+    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+};
+static PartyBotSwapFill const s_leatherFireFill[] =
+{
+    { 16983, EQUIPMENT_SLOT_HEAD,     0 },                      // Molten Helm 29 (leatherworking, MC)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 19139, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fireguard Shoulders 22 (MC Majordomo cache)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 15053, EQUIPMENT_SLOT_CHEST,    0 },                      // Volcanic Breastplate 20
+    { 11764, EQUIPMENT_SLOT_WRISTS,   0 },                      // Cinderhide Armsplints 10
+    { 12464, EQUIPMENT_SLOT_HANDS,    0 },                      // Bloodfire Talons 10
+    { 19149, EQUIPMENT_SLOT_WAIST,    0 },                      // Lava Belt 26 (leatherworking, MC)
+    { 15054, EQUIPMENT_SLOT_LEGS,     0 },                      // Volcanic Leggings 20
+    { 16982, EQUIPMENT_SLOT_FEET,     0 },                      // Corehound Boots 24 (leatherworking, MC)
+    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15
+    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10
+};
+// Mail (hunter, shaman): option B, mail with leather in the gaps (GL1 head + waist, GL2 head).
+static PartyBotSwapFill const s_mailFireFillGl1[] =
+{
+    { 18325, EQUIPMENT_SLOT_HEAD,     0 },                      // Felhide Cap 8 (leather, Dire Maul)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 13133, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Drakesfire Epaulets 10 (world drop)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 8367,  EQUIPMENT_SLOT_CHEST,    0 },                      // Dragonscale Breastplate 13 (leatherworking)
+    { 11765, EQUIPMENT_SLOT_WRISTS,   0 },                      // Pyremail Wristguards 10 (BRD)
+    { 11814, EQUIPMENT_SLOT_HANDS,    0 },                      // Molten Fists 10 (BRD)
+    { 13526, EQUIPMENT_SLOT_WAIST,    0 },                      // Flamescarred Girdle 20 (leather, Stratholme)
+    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13 (leatherworking)
+    { 18047, EQUIPMENT_SLOT_FEET,     0 },                      // Flame Walkers 18 (UBRS)
+    { 12344, EQUIPMENT_SLOT_FINGER1,  0 },                      // Seal of Ascension 10
+    { 17001, EQUIPMENT_SLOT_FINGER2,  0 },                      // Elemental Circle 10
+    { PB_ITEM_WARD_OF_THE_ELEMENTS, EQUIPMENT_SLOT_TRINKET2, 0 },
+};
+static PartyBotSwapFill const s_mailFireFill[] =
+{
+    { 16983, EQUIPMENT_SLOT_HEAD,     0 },                      // Molten Helm 29 (leather, MC)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 16988, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Fiery Chain Shoulders 25 (blacksmithing, MC)
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 8367,  EQUIPMENT_SLOT_CHEST,    0 },                      // Dragonscale Breastplate 13
+    { 11765, EQUIPMENT_SLOT_WRISTS,   0 },                      // Pyremail Wristguards 10
+    { 11814, EQUIPMENT_SLOT_HANDS,    0 },                      // Molten Fists 10
+    { 16989, EQUIPMENT_SLOT_WAIST,    0 },                      // Fiery Chain Girdle 24 (blacksmithing, MC)
+    { 15052, EQUIPMENT_SLOT_LEGS,     0 },                      // Black Dragonscale Leggings 13
+    { 16984, EQUIPMENT_SLOT_FEET,     0 },                      // Black Dragonscale Boots 24 (leatherworking, MC)
+    { 18398, EQUIPMENT_SLOT_FINGER1,  0 },                      // Tidal Loop 15
+    { 18813, EQUIPMENT_SLOT_FINGER2,  0 },                      // Ring of Binding 10
+};
+// Plate DPS (fury warrior): option D, only pieces with 15+ FR; no rings, trinkets or green Thorium/Runic items.
+static PartyBotSwapFill const s_plateFireFillGl1[] =
+{
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 11604, EQUIPMENT_SLOT_CHEST,    0 },                      // Dark Iron Plate 19 (blacksmithing, BRD materials)
+    { 13527, EQUIPMENT_SLOT_FEET,     0 },                      // Lavawalker Greaves 20 (Stratholme)
+};
+static PartyBotSwapFill const s_plateFireFill[] =
+{
+    { 19148, EQUIPMENT_SLOT_HEAD,     0 },                      // Dark Iron Helm 35 (keeps the normal head's enchant)
+    { 16309, EQUIPMENT_SLOT_NECK,     0 },                      // Drakefire Amulet 15
+    { 12905, EQUIPMENT_SLOT_BACK,     PB_ENCHANT_FR_CLOAK },    // Wildfire Cape 20 +7
+    { 11604, EQUIPMENT_SLOT_CHEST,    0 },                      // Dark Iron Plate 19
+    { 17014, EQUIPMENT_SLOT_WRISTS,   0 },                      // Dark Iron Bracers 18 (user 2026-11-14)
+    { 19164, EQUIPMENT_SLOT_HANDS,    0 },                      // Dark Iron Gauntlets 28
+    { 17013, EQUIPMENT_SLOT_LEGS,     0 },                      // Dark Iron Leggings 30 (keeps the normal legs' enchant)
+    { 20039, EQUIPMENT_SLOT_FEET,     0 },                      // Dark Iron Boots 28
+};
+
+// The FR test set of a role/class at a gear level (3+ use the gear level 2 set, like the outfits).
+static std::vector<PartyBotSwapFill> GetFireFill(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+{
+    std::vector<PartyBotSwapFill> fill;
+    bool const gl2 = gearLevel >= 2;
+    auto add = [&fill](PartyBotSwapFill const* pFirst, size_t count) { fill.insert(fill.end(), pFirst, pFirst + count); };
+#define PB_ADD_FILL(list) add(list, sizeof(list) / sizeof(list[0]))
+    if (role == ROLE_TANK)
+    {
+        if (gl2)
+            PB_ADD_FILL(s_tankFireFill);
+        else
+            PB_ADD_FILL(s_tankFireFillGl1);
+        return fill;
+    }
+    // Gear level 2 trinket: the Onyxia Blood Talisman, unless the class's outfit already took the Onyxia quest's
+    // pendant (hunter, rogue: Onyxia Tooth Pendant) - then the Ward of the Elements.
+    bool const onyxiaPendant = playerClass == CLASS_HUNTER || playerClass == CLASS_ROGUE;
+    switch (playerClass)
+    {
+        case CLASS_MAGE:
+        case CLASS_WARLOCK:
+        case CLASS_PRIEST:
+            if (gl2)
+                PB_ADD_FILL(s_clothFireFill);
+            else
+                PB_ADD_FILL(s_clothFireFillGl1);
+            break;
+        case CLASS_ROGUE:
+        case CLASS_DRUID:
+            if (gl2)
+                PB_ADD_FILL(s_leatherFireFill);
+            else
+                PB_ADD_FILL(s_leatherFireFillGl1);
+            break;
+        case CLASS_HUNTER:
+        case CLASS_SHAMAN:
+            if (gl2)
+                PB_ADD_FILL(s_mailFireFill);
+            else
+                PB_ADD_FILL(s_mailFireFillGl1);
+            break;
+        case CLASS_WARRIOR:
+        case CLASS_PALADIN:
+            if (gl2)
+                PB_ADD_FILL(s_plateFireFill);
+            else
+                PB_ADD_FILL(s_plateFireFillGl1);
+            return fill; // plate DPS: no trinket
+        default:
+            return fill;
+    }
+#undef PB_ADD_FILL
+    if (gl2)
+        fill.push_back({ onyxiaPendant ? uint32(PB_ITEM_WARD_OF_THE_ELEMENTS) : uint32(PB_ITEM_ONYXIA_BLOOD_TALISMAN),
+            EQUIPMENT_SLOT_TRINKET2, 0 });
+    return fill;
+}
+
+std::set<uint32> PartyBotAI::GetFireTestItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
 {
     std::set<uint32> items;
     if (gearLevel >= 2)
         items.insert(PB_ITEM_ONYXIA_SCALE_CLOAK);
-    if (role == ROLE_TANK)
-    {
-        if (gearLevel >= 2)
-            for (auto const& piece : s_tankFireFill)
-                items.insert(piece.itemId);
-        else
-            for (auto const& piece : s_tankFireFillGl1)
-                items.insert(piece.itemId);
-    }
+    for (auto const& piece : GetFireFill(playerClass, role, gearLevel))
+        items.insert(piece.itemId);
     return items;
 }
 
 std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
 {
     uint8 const maxLevel = uint8(sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL));
-    std::set<uint32> mine = GetFireTestItems(gearLevel, role), others;
+    std::set<uint32> mine = GetFireTestItems(playerClass, role, gearLevel), others;
     if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, gearLevel))
         for (auto const& item : pOutfit->items)
             mine.insert(item.itemId);
@@ -6172,7 +6341,7 @@ std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBot
     {
         if (level == gearLevel)
             continue;
-        for (uint32 itemId : GetFireTestItems(level, role))
+        for (uint32 itemId : GetFireTestItems(playerClass, role, level))
             others.insert(itemId);
         if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(playerClass, role, maxLevel, level))
             for (auto const& item : pOutfit->items)
@@ -6187,10 +6356,10 @@ std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBot
 // level 1 bot never puts on gear level 2 test pieces (bots in real play never get test pieces).
 void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
 {
-    std::set<uint32> keep = GetFireTestItems(gearLevel, m_role);
+    std::set<uint32> keep = GetFireTestItems(me->GetClass(), m_role, gearLevel);
     std::string removed;
     for (uint8 level = 1; level <= 2; ++level)
-        for (uint32 itemId : GetFireTestItems(level, m_role))
+        for (uint32 itemId : GetFireTestItems(me->GetClass(), m_role, level))
             if (!keep.count(itemId))
                 if (uint32 const count = me->GetItemCount(itemId))
                 {
@@ -6259,10 +6428,10 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
             pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, enchant, 0, 0);
         created += (created.empty() ? "" : ", ") + std::string(pProto->Name1);
     };
-    // 24d: gear level 1 tanks get the pre-raid FR set; the Onyxia Scale Cloak (raid) only from gear level 2.
-    if (testFill && gearLevel <= 1 && swap == PB_GEAR_SWAP_FR && m_role == ROLE_TANK &&
-        me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
-        for (auto const& piece : s_tankFireFillGl1)
+    // 24d/21b: the FR set of the role/armour class and gear level (gear level 1 = pre-raid pieces only);
+    // the Onyxia Scale Cloak (raid) only from gear level 2.
+    if (testFill && swap == PB_GEAR_SWAP_FR && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+        for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
             fill(piece.itemId, piece.slot, piece.enchantId);
     if (testFill && gearLevel >= 2 && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
     {
@@ -6286,9 +6455,6 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
             if (Bag* pBag = dynamic_cast<Bag*>(me->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
                 for (uint32 slot = 0; slot < pBag->GetBagSize(); ++slot)
                     enchantCloak(pBag->GetItemByPos(uint8(slot)), false);
-        if (swap == PB_GEAR_SWAP_FR && m_role == ROLE_TANK)
-            for (auto const& piece : s_tankFireFill)
-                fill(piece.itemId, piece.slot, piece.enchantId);
     }
 
     // Choose: slot -> bag item.
@@ -6308,7 +6474,18 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         return items;
     };
     std::vector<Item*> const owned = bagItems();
-    for (uint8 slot : s_fireSwapSlots)
+    // 21b: of a ring/trinket pair the slot whose worn item has less fire resistance is filled first, so a new
+    // FR piece replaces a non-FR one, not a worn FR piece (tie: the listed order, second slot first).
+    std::vector<uint8> slots(std::begin(s_fireSwapSlots), std::end(s_fireSwapSlots));
+    for (size_t i = 0; i + 1 < slots.size(); ++i)
+        if ((slots[i] == EQUIPMENT_SLOT_FINGER2 || slots[i] == EQUIPMENT_SLOT_TRINKET2))
+        {
+            Item const* pFirst = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i]);
+            Item const* pSecond = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i + 1]);
+            if ((pFirst ? GetItemFireResistance(pFirst) : 0) > (pSecond ? GetItemFireResistance(pSecond) : 0))
+                std::swap(slots[i], slots[i + 1]);
+        }
+    for (uint8 slot : slots)
     {
         if (swap == PB_GEAR_SWAP_ONYXIA && slot != EQUIPMENT_SLOT_BACK)
             continue;
