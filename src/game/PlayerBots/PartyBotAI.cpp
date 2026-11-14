@@ -201,7 +201,6 @@ enum PartyBotSpells
 #define PB_BANDAGE_NO_DAMAGE_MS 3000 // 23: no bandage within this long after losing health
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
 #define PB_BOMB_SPOT "bomb"          // 23: Burning Adrenaline walk-out spot (.partybot spot save bomb)
-#define PB_BOMB_SPOT_2 "bomb2"       // 23: ... when another bombed bot stands on "bomb"
 #define PB_LAST_STAND_HEALTH_PCT 25.0f // 23 (was 20): tank Last Stand below this health
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
@@ -8675,11 +8674,12 @@ void PartyBotAI::UpdateMeleeLeash()
 }
 
 // 23 Vaelastrasz Burning Adrenaline: a bombed bot that nothing is attacking (the bombed main tank holds
-// the boss and stays) walks to the saved spot "bomb" (another bot there already: "bomb2") and holds it,
-// still casting from there, so the explosion (10 yd) hits nobody else. No bomb spot: stays (logged once).
+// the boss and stays) walks to the saved spot "bomb" and holds it, still casting from there, so the
+// explosion (10 yd) hits nobody else. One bomb spot only (user 2026-11-15: bomb2 removed). No bomb spot:
+// stays (logged once).
 void PartyBotAI::UpdateBombWalk()
 {
-    if (!me->IsAlive() || !IsDoomedToDie(me) || m_roleSpotName == PB_BOMB_SPOT || m_roleSpotName == PB_BOMB_SPOT_2)
+    if (!me->IsAlive() || !IsDoomedToDie(me) || m_roleSpotName == PB_BOMB_SPOT)
         return;
     for (Unit const* pAttacker : me->GetAttackers())
         if (pAttacker->GetVictim() == me)
@@ -8693,21 +8693,11 @@ void PartyBotAI::UpdateBombWalk()
         m_bombSpotMissingLogged = true;
         return;
     }
-    bool taken = false;
-    if (Group* pGroup = me->GetGroup())
-        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-            if (Player* pMember = itr->getSource())
-                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                    if (pMember != me && pMember->IsAlive() && pAI->m_roleSpotName == PB_BOMB_SPOT)
-                        taken = true;
-    PartyBotSpot const* pSecond = FindSpot(spots, PB_BOMB_SPOT_2);
-    PartyBotSpot const* pSpot = taken && pSecond ? pSecond : pBomb;
-    OrderHoldSpot(me->GetMapId(), pSpot->x, pSpot->y, pSpot->z);
-    m_roleSpotName = pSpot->name;
+    OrderHoldSpot(me->GetMapId(), pBomb->x, pBomb->y, pBomb->z);
+    m_roleSpotName = pBomb->name;
     m_roleSpotLeash = false;
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: Burning Adrenaline: walks to spot %s (%.1f yd)%s, fights from there",
-        me->GetName(), pSpot->name.c_str(), me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None),
-        taken && !pSecond ? " (bomb taken, no bomb2 saved)" : "");
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: Burning Adrenaline: walks to spot bomb (%.1f yd), fights from there",
+        me->GetName(), me->GetDistance(pBomb->x, pBomb->y, pBomb->z, SizeFactor::None));
 }
 
 // Walks to x y z (point movement, started once); true when there.

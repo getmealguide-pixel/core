@@ -224,7 +224,6 @@ static SpotMenuEntry const s_spotMenu[] =
     { "Save Ranged spot (around it)",               "spot save ranged close" },
     { "Save Healer spot (around it)",               "spot save healer close" },
     { "Save Bomb spot",                             "spot save bomb" },
-    { "Save Bomb2 spot",                            "spot save bomb2" },
     { "Save HUNTER spot (around it)",               "spot save hunter close" },
     { "Save MAGE spot (around it)",                 "spot save mage close" },
     { "Save WARLOCK spot (around it)",              "spot save warlock close" },
