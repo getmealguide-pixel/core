@@ -1275,7 +1275,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     m_updateTimer.Update(diff);
     if (m_updateTimer.Passed())
         m_updateTimer.Reset(GetUpdateInterval());
-    else
+    // 23 (user 2026-11-15, Vael "DPS is a joke"): in a fight a bot that is not casting thinks every world
+    // tick (was only every PartyBot.UpdateInterval = 500 ms: up to half a second idle after every cast and
+    // global cooldown). A pause (longer timer) still waits.
+    else if (!m_initialized || !me->IsInCombat() || me->IsNonMeleeSpellCasted(false, false, true) ||
+             m_updateTimer.GetExpiry() > GetUpdateInterval())
         return;
 
     if (!me->IsInWorld() || me->IsBeingTeleported())
