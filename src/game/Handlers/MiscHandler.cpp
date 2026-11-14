@@ -954,6 +954,17 @@ void WorldSession::HandleInspectOpcode(WorldPackets::Misc::Inspect const& packet
     if (_player->IsValidAttackTarget(pTarget))
         return;
 
+    // Playerbot project (2026-11-14): send the data of every equipped item first. The client only
+    // asks for items it draws on the model, so rings, trinkets and necklaces of others stayed empty
+    // in the inspect window until its item cache knew them (bots, emptied WDB folder).
+    for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        if (Item const* pItem = pTarget->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+        {
+            WorldPackets::Item::QueryItem query;
+            query.itemEntry = pItem->GetEntry();
+            HandleItemQuerySingleOpcode(query);
+        }
+
     auto inspectPacket = std::make_unique<WorldPackets::Misc::InspectResponse>();
     inspectPacket->guid = packet.guid;
     SendPacket(std::move(inspectPacket));
