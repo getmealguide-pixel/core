@@ -3790,13 +3790,97 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     pPlayer->UpdateSkillsToMaxSkillsForLevel();
     tool.FillEmptyBagSlots();
 
-    // Old gear: into the bags, mailed to the player when they are full (nothing is destroyed).
+    // 24c (user 2026-11-14): outfit pieces the player already owns are switched in from the bags, missing ones
+    // are created; each worn item takes the bag place of the piece replacing it, so switching gear levels
+    // needs no free bag space and duplicates nothing. Slot choice as for bots (first allowed slot not taken
+    // by an earlier outfit piece, in outfit order). Worn items in slots the outfit leaves free go to the bags
+    // (mailed when full). Nothing is destroyed.
+    tool.LearnArmorProficiencies();
+    PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(pPlayer->GetClass(), role, uint8(maxLevel), gearLevel);
+    auto findInBags = [pPlayer](uint32 itemId) -> Item*
+    {
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            if (Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (pItem->GetEntry() == itemId)
+                    return pItem;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            if (Bag* pBag = dynamic_cast<Bag*>(pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                for (uint32 slot = 0; slot < pBag->GetBagSize(); ++slot)
+                    if (Item* pItem = pBag->GetItemByPos(uint8(slot)))
+                        if (pItem->GetEntry() == itemId)
+                            return pItem;
+        return nullptr;
+    };
+    std::set<uint8> claimed;
+    uint32 switched = 0, created = 0, kept = 0;
+    std::string notWorn;
+    for (auto const& entry : pOutfit->items)
+    {
+        if (entry.requiredTeam && entry.requiredTeam != uint32(pPlayer->GetTeam()))
+            continue;
+        ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(entry.itemId);
+        if (!pProto)
+            continue;
+        bool worn = false;
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END && !worn; ++slot)
+            if (Item const* pWorn = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (pWorn->GetEntry() == entry.itemId && !claimed.count(slot))
+                {
+                    claimed.insert(slot);
+                    worn = true;
+                }
+        if (worn)
+        {
+            ++kept;
+            continue;
+        }
+        pPlayer->SatisfyItemRequirements(pProto);
+        Item* pItem = findInBags(entry.itemId);
+        bool const isNew = !pItem;
+        if (isNew)
+        {
+            ItemPosCountVec dest;
+            if (pPlayer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry.itemId, 1) == EQUIP_ERR_OK)
+                pItem = pPlayer->StoreNewItem(dest, entry.itemId, true);
+            if (!pItem)
+            {
+                notWorn += (notWorn.empty() ? "" : ", ") + std::string(pProto->Name1) + " (bags full)";
+                continue;
+            }
+        }
+        if (entry.enchantId && pItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) != entry.enchantId)
+            pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, entry.enchantId, 0, 0);
+        uint8 slots[4];
+        pProto->GetAllowedEquipSlots(slots, pPlayer->GetClass(), pPlayer->CanDualWield());
+        uint32 lastError = 0;
+        bool equipped = false;
+        for (uint8 slot : slots)
+        {
+            if (slot == NULL_SLOT || claimed.count(slot))
+                continue;
+            uint16 dest = 0;
+            InventoryResult const result = pPlayer->CanEquipItem(slot, dest, pItem, true);
+            lastError = uint32(result);
+            if (result != EQUIP_ERR_OK)
+                continue;
+            pPlayer->SwapItem(pItem->GetPos(), uint16((INVENTORY_SLOT_BAG_0 << 8) | slot));
+            if (pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot) == pItem)
+            {
+                claimed.insert(slot);
+                equipped = true;
+                ++(isNew ? created : switched);
+                break;
+            }
+        }
+        if (!equipped)
+            notWorn += (notWorn.empty() ? "" : ", ") + std::string(pProto->Name1) + " (error " + std::to_string(lastError) + ")";
+    }
     uint32 bagged = 0;
     std::string mailed;
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {
         Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (!pItem)
+        if (!pItem || claimed.count(slot))
             continue;
         ItemPosCountVec dest;
         uint8 bagSlot = 0;
@@ -3808,8 +3892,9 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
         else
             mailed += (mailed.empty() ? "" : ", ") + name;
     }
-
-    tool.EquipRoleGear(gearLevel);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear level %u, set '%s': %u already worn, %u switched in from the bags, %u created%s%s",
+        pPlayer->GetName(), uint32(gearLevel), pOutfit->name.c_str(), kept, switched, created, notWorn.empty() ? "" : ", NOT worn: ",
+        notWorn.c_str());
     pPlayer->UpdateSkillsToMaxSkillsForLevel(); // weapon types of the outfit
     tool.ResetSpellData();
     tool.PopulateSpellData();
@@ -3818,7 +3903,6 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     tool.AddRangedAmmo();
     tool.UpdateFirstAid();
 
-    PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(pPlayer->GetClass(), role, uint8(maxLevel), gearLevel);
     uint32 wanted = 0, worn = 0;
     std::string missing;
     for (auto const& item : pOutfit->items)
@@ -3834,9 +3918,9 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
     PlayerPremadeSpecTemplate const* pSpec = tool.GetRoleSpec();
     char text[1024];
     snprintf(text, sizeof(text), "Set up as %s: level %u -> %u, spell book %+d, talents %s (%u unspent), gear level %u outfit '%s' "
-        "%u of %u worn%s%s; old gear: %u item(s) in your bags%s%s.%s", GetRoleName(role), oldLevel, pPlayer->GetLevel(),
+        "%u of %u worn (%u switched in from your bags, %u created)%s%s; other old gear: %u item(s) to your bags%s%s.%s", GetRoleName(role), oldLevel, pPlayer->GetLevel(),
         int32(pPlayer->GetSpellMap().size()) - int32(oldSpells), pSpec ? pSpec->name.c_str() : "none (no spec for this role)",
-        pPlayer->GetFreeTalentPoints(), uint32(gearLevel), pOutfit->name.c_str(), worn, wanted, missing.empty() ? "" : ", NOT worn: ",
+        pPlayer->GetFreeTalentPoints(), uint32(gearLevel), pOutfit->name.c_str(), worn, wanted, switched, created, missing.empty() ? "" : ", NOT worn: ",
         missing.c_str(), bagged, mailed.empty() ? "" : ", mailed to you (bags full): ", mailed.c_str(),
         pPlayer->GetClass() == CLASS_HUNTER ? " Quiver/pouch and ammo added." : "");
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Me] %s: %s", pPlayer->GetName(), text);
@@ -5976,7 +6060,26 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std:
     };
     if (testFill && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
     {
-        fill(PB_ITEM_ONYXIA_SCALE_CLOAK, EQUIPMENT_SLOT_BACK, m_role == ROLE_TANK ? PB_ENCHANT_FR_CLOAK : 0);
+        // user 2026-11-14: the Onyxia Scale Cloak always carries the +7 fire resistance enchant (test gear).
+        fill(PB_ITEM_ONYXIA_SCALE_CLOAK, EQUIPMENT_SLOT_BACK, PB_ENCHANT_FR_CLOAK);
+        // An owned cloak without it (created earlier by test gear) gets it too; a worn one is re-applied.
+        auto enchantCloak = [this, &created](Item* pItem, bool worn)
+        {
+            if (!pItem || pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK || pItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) == PB_ENCHANT_FR_CLOAK)
+                return;
+            if (worn)
+                me->ApplyEnchantment(pItem, PERM_ENCHANTMENT_SLOT, false);
+            pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, PB_ENCHANT_FR_CLOAK, 0, 0);
+            if (worn)
+                me->ApplyEnchantment(pItem, PERM_ENCHANTMENT_SLOT, true);
+            created += (created.empty() ? "" : ", ") + std::string("+7 fire resistance on the owned Onyxia Scale Cloak");
+        };
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < INVENTORY_SLOT_ITEM_END; ++slot) // worn + backpack
+            enchantCloak(me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot), slot < EQUIPMENT_SLOT_END);
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            if (Bag* pBag = dynamic_cast<Bag*>(me->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                for (uint32 slot = 0; slot < pBag->GetBagSize(); ++slot)
+                    enchantCloak(pBag->GetItemByPos(uint8(slot)), false);
         if (swap == PB_GEAR_SWAP_FR && m_role == ROLE_TANK)
             for (auto const& piece : s_tankFireFill)
                 fill(piece.itemId, piece.slot, piece.enchantId);
