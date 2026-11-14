@@ -341,8 +341,9 @@ public:
     // 22 profile gear swap: the bot puts on the pieces chosen for the swap (test gear levels fill missing
     // ones from the DB first) and remembers the exact items it took off; restore puts those back.
     // Both return a short result for the leader's chat line (empty = nothing to do).
-    std::string ApplyGearSwap(PartyBotGearSwap swap, bool testFill);
-    std::string RestoreGearSwap(char const* why);
+    // pDetail (24b): the full result line (also logged).
+    std::string ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std::string* pDetail = nullptr);
+    std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);
     bool HasGearSwap() const { return !m_gearSwapOriginals.empty(); }
     // 22 hostile pull: the main tank holds its spot and grabs the boss as soon as he fights.
     void StartHostilePull(Unit* pBoss);
@@ -429,6 +430,10 @@ public:
     // player). Worn items go to the bags (mailed when the bags are full). Returns the chat reply;
     // refusals start with '!'.
     static std::string SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role, uint8 gearLevel);
+    // 24b .partybot me fr|onyxia|normal: the profile gear swap on the player himself (role = the one of his
+    // last .partybot me, else tank when he holds a tank slot). The record of his own items lives in memory
+    // until normal (lost on a server restart; the items stay in his bags). Reply; refusals start with '!'.
+    static std::string PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap);
     // Class book spells up to the bot's level (Prayer of Fortitude, Gift of the Wild...), raid-drop
     // books skipped. Log "[Book]".
     void LearnClassBookSpells();

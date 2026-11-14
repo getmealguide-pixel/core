@@ -1830,6 +1830,16 @@ bool ChatHandler::HandlePartyBotMeCommand(char* args)
     if (char* arg = ExtractArg(&args))
         word = arg;
     std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    // 24b: .partybot me fr|onyxia|normal - the boss profile gear swap on yourself, and back.
+    if (word == "fr" || word == "onyxia" || word == "normal")
+    {
+        std::string const reply = PartyBotAI::PlayerGearSwap(pPlayer, word == "fr" ? PB_GEAR_SWAP_FR :
+            word == "onyxia" ? PB_GEAR_SWAP_ONYXIA : PB_GEAR_SWAP_NONE);
+        if (!reply.empty() && reply[0] == '!')
+            return refuse(reply.substr(1));
+        SendSysMessage(reply.c_str());
+        return true;
+    }
     CombatBotRoles role = ROLE_INVALID;
     if (word == "tank")
         role = ROLE_TANK;
@@ -1838,7 +1848,7 @@ bool ChatHandler::HandlePartyBotMeCommand(char* args)
     else if (word == "dps")
         role = GetDpsRoleForClass(pPlayer->GetClass());
     else
-        return refuse("Usage: .partybot me tank|heal|dps [gear level 1-9] (default: the bots' gear level). Sets up your own test character like a bot of that role.");
+        return refuse("Usage: .partybot me tank|heal|dps [gear level 1-9] (default: the bots' gear level): sets up your own test character like a bot of that role. .partybot me fr|onyxia|normal: fire resistance / Onyxia cloak swap on yourself, normal = your own items back.");
 
     uint32 gearLevel = CombatBotBaseAI::GetDefaultGearLevel();
     if (char* arg = ExtractArg(&args))

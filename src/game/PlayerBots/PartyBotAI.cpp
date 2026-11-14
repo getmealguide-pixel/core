@@ -3683,6 +3683,74 @@ void PartyBotAI::RespecForRole()
     m_resetSpellData = true;
 }
 
+// 24b: players' own gear swap records (equipment slot -> item worn before) and the role of their last
+// .partybot me. Commands only (world thread); guarded anyway like the other shared tables.
+static std::mutex s_playerSwapMutex;
+static std::map<ObjectGuid, std::map<uint8, ObjectGuid>> s_playerSwaps;
+static std::map<ObjectGuid, CombatBotRoles> s_playerSetupRoles;
+
+static bool PlayerHasGearSwap(ObjectGuid guid)
+{
+    std::lock_guard<std::mutex> lock(s_playerSwapMutex);
+    return s_playerSwaps.count(guid) != 0;
+}
+
+static void SetPlayerSetupRole(ObjectGuid guid, CombatBotRoles role)
+{
+    std::lock_guard<std::mutex> lock(s_playerSwapMutex);
+    s_playerSetupRoles[guid] = role;
+}
+
+std::string PartyBotAI::PlayerGearSwap(Player* pPlayer, PartyBotGearSwap swap)
+{
+    if (!pPlayer->IsAlive())
+        return "!You are dead (items cannot be changed). Nothing was changed.";
+    ObjectGuid const guid = pPlayer->GetObjectGuid();
+    CombatBotRoles role = ROLE_INVALID;
+    std::map<uint8, ObjectGuid> record;
+    {
+        std::lock_guard<std::mutex> lock(s_playerSwapMutex);
+        auto const roleItr = s_playerSetupRoles.find(guid);
+        if (roleItr != s_playerSetupRoles.end())
+            role = roleItr->second;
+        auto const swapItr = s_playerSwaps.find(guid);
+        if (swapItr != s_playerSwaps.end())
+            record = swapItr->second;
+    }
+    char const* roleHow = "your last .partybot me";
+    if (role == ROLE_INVALID)
+    {
+        PartyBotTankSlotMap slots;
+        ResolveTankSlots(pPlayer->GetGroup(), slots);
+        role = GetSlotOf(slots, pPlayer) != PB_TANK_SLOT_NONE ? ROLE_TANK : ROLE_RANGE_DPS;
+        roleHow = role == ROLE_TANK ? "you hold a tank slot" : "no .partybot me yet, no tank slot";
+    }
+
+    PartyBotAI tool(pPlayer, nullptr, role, pPlayer->GetRace(), pPlayer->GetClass(), pPlayer->GetLevel(), pPlayer->GetMapId(),
+        pPlayer->GetInstanceId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation());
+    tool.SetPlayer(pPlayer);
+    tool.m_gearSwapOriginals = record;
+    std::string detail;
+    if (swap == PB_GEAR_SWAP_NONE)
+    {
+        if (record.empty())
+            return "!No FR/Onyxia swap of yours is recorded (none made, or the server restarted since: your own items are in your bags).";
+        tool.RestoreGearSwap("your .partybot me normal", &detail);
+    }
+    else
+        tool.ApplyGearSwap(swap, GetDefaultGearLevel() >= 2, &detail);
+    {
+        std::lock_guard<std::mutex> lock(s_playerSwapMutex);
+        if (tool.m_gearSwapOriginals.empty())
+            s_playerSwaps.erase(guid);
+        else
+            s_playerSwaps[guid] = tool.m_gearSwapOriginals;
+    }
+    std::string const text = std::string("Gear (as ") + GetRoleName(role) + ", " + roleHow + "): " + detail + ".";
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Me] %s: %s", pPlayer->GetName(), text.c_str());
+    return text;
+}
+
 // 24 .partybot me (user 2026-11-14): a test character gets what a new max-level bot of the role gets, in
 // the bot's order (PartyBotAI spawn): level, premade spec, role talents + quest/trainer spells + class books,
 // weapon/armour skills, bags, the gear level outfit, spell reagents, quiver + ammo, First Aid. The steps
@@ -3699,6 +3767,11 @@ std::string PartyBotAI::SetUpPlayerLikeBot(Player* pPlayer, CombatBotRoles role,
         return "!No gear level " + std::to_string(gearLevel) + " outfit for your class and role " + GetRoleName(role) +
             ". Gear levels that exist for it: " + (levels.empty() ? "none" : levels) + ". Nothing was changed.";
     }
+
+    // 24b: an active FR/Onyxia swap is undone first (the new outfit replaces what is worn).
+    if (PlayerHasGearSwap(pPlayer->GetObjectGuid()))
+        PlayerGearSwap(pPlayer, PB_GEAR_SWAP_NONE);
+    SetPlayerSetupRole(pPlayer->GetObjectGuid(), role);
 
     PartyBotAI tool(pPlayer, nullptr, role, pPlayer->GetRace(), pPlayer->GetClass(), uint8(maxLevel), pPlayer->GetMapId(),
         pPlayer->GetInstanceId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), pPlayer->GetOrientation());
@@ -5868,7 +5941,7 @@ static int32 GetItemFireResistance(Item const* pItem)
     return value;
 }
 
-std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill)
+std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, std::string* pDetail)
 {
     if (swap == PB_GEAR_SWAP_NONE || !me->IsAlive())
         return "";
@@ -5991,10 +6064,12 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill)
         worn.empty() ? "nothing" : worn.c_str(), created.empty() ? "" : "; test items created: ", created.c_str(),
         skipped.empty() ? "" : "; skipped: ", skipped.c_str(), failed.empty() ? "" : "; FAILED to equip: ", failed.c_str(), fire);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s", me->GetName(), line);
+    if (pDetail)
+        *pDetail = line;
     return worn.empty() && failed.empty() ? "nothing to put on" : failed.empty() ? "ok" : "some failed";
 }
 
-std::string PartyBotAI::RestoreGearSwap(char const* why)
+std::string PartyBotAI::RestoreGearSwap(char const* why, std::string* pDetail)
 {
     // Dead bots cannot change items: they keep the record and restore once alive (UpdateAI).
     if (m_gearSwapOriginals.empty() || !me->IsAlive())
@@ -6043,8 +6118,11 @@ std::string PartyBotAI::RestoreGearSwap(char const* why)
     if (inCombat)
         me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
     m_gearSwapOriginals.clear();
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: swap undone (%s): back on %s%s%s", me->GetName(), why,
-        back.empty() ? "nothing" : back.c_str(), failed.empty() ? "" : "; FAILED: ", failed.c_str());
+    std::string const line = "swap undone (" + std::string(why) + "): back on " + (back.empty() ? std::string("nothing") : back) +
+        (failed.empty() ? "" : "; FAILED: " + failed);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s", me->GetName(), line.c_str());
+    if (pDetail)
+        *pDetail = line;
     return failed.empty() ? "ok" : "some failed";
 }
 
