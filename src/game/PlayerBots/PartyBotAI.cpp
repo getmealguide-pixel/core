@@ -197,7 +197,7 @@ enum PartyBotSpells
 #define PB_RANGED_PULL_WAIT (6 * IN_MILLISECONDS)     // rpull: wait this long after the shot for the target
 #define PB_RANGED_PULL_TIMEOUT (10 * IN_MILLISECONDS) // rpull: melee pull if no shot left by then
 #define PB_HOLD_SPOT_TOLERANCE 2.0f
-#define PB_FOLLOW_ORDER_NO_SIT_MS 10000
+#define PB_JOIN_TOPUP_MS 30000       // user 2026-11-14: a new bot's out-of-fight spending is refilled this long
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
 #define PB_BOMB_SPOT "bomb"          // 23: Burning Adrenaline walk-out spot (.partybot spot save bomb)
 #define PB_BOMB_SPOT_2 "bomb2"       // 23: ... when another bombed bot stands on "bomb"
@@ -1363,6 +1363,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         me->UpdateZone(newzone, newarea);
 
         m_initialized = true;
+        m_joinTime = WorldTimer::getMSTime();
         AssignCCMarks(ObjectAccessor::FindPlayer(m_leaderGuid), false, "bot added");
         return;
     }
@@ -1472,6 +1473,25 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     {
         m_wasDead = false;
         RepairGear("revived");
+    }
+
+    // User 2026-11-14: a new bot joins ready. What it spends out of a fight in its first
+    // PB_JOIN_TOPUP_MS (the raid buff round) is refilled (22:49 test: priests and mages sat down
+    // at 3% mana right after `raid`).
+    if (m_joinTime)
+    {
+        if (me->IsInCombat() || WorldTimer::getMSTimeDiffToNow(m_joinTime) >= PB_JOIN_TOPUP_MS)
+        {
+            m_joinTime = 0;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: join refill over (health %.0f%%, mana %.0f%%)", me->GetName(),
+                me->GetHealthPercent(), me->GetPowerType() == POWER_MANA ? me->GetPowerPercent(POWER_MANA) : 100.0f);
+        }
+        else
+        {
+            me->SetHealth(me->GetMaxHealth());
+            if (me->GetPowerType() == POWER_MANA)
+                me->SetPower(POWER_MANA, me->GetMaxPower(POWER_MANA));
+        }
     }
     // 22: a boss gear swap whose profile ended while this bot was dead (or away) is undone now.
     if (HasGearSwap() && m_gearSwapFromProfile && !HasActiveBossProfile(m_leaderGuid))
@@ -1592,6 +1612,14 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     }
     if (IsPullWaiting())
     {
+        // 23: a bot that ate/drank while it waited stands up the moment a fight starts.
+        if ((IsEating(me) || IsDrinking(me)) && (me->IsInCombat() || SelectPartyAttackTarget()))
+        {
+            StopEatingDrinking(me);
+            if (me->GetStandState() != UNIT_STAND_STATE_STAND)
+                me->SetStandState(UNIT_STAND_STATE_STAND);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: stops eating/drinking, the fight starts (pull wait)", me->GetName());
+        }
         // Being hit does not end the wait (the tank grabs loose enemies; survival runs above).
         if (m_pullWaitArmedGuid.IsEmpty() && WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration)
         {
@@ -1698,12 +1726,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 me->GetName());
         }
 
-        // On stay: eat/drink freely. Otherwise following wins: only once near the leader
-        // (stacked: on the leader), while the leader stands still, and not within 10 s of a
-        // follow order (the leader is about to move).
-        bool const mayEatDrink = !groupFighting && (!mayFollow ||
+        // User 2026-11-14: not in a fight and not moving = eat/drink at once. On stay / a spot:
+        // freely; following: once near the leader (stacked: on the leader) while the leader stands.
+        bool const mayEatDrink = !groupFighting && !me->IsMoving() && (!mayFollow ||
             (!pLeader->IsMoving() &&
-             (!m_followOrderTime || WorldTimer::getMSTimeDiffToNow(m_followOrderTime) >= PB_FOLLOW_ORDER_NO_SIT_MS) &&
               me->IsWithinDist(pLeader, stackedFollow ? PB_STACK_DIST : PB_MAX_FOLLOW_DIST + 2.0f, true, SizeFactor::None)));
         if (mayEatDrink && DrinkAndEat())
         {
@@ -2123,6 +2149,12 @@ void PartyBotAI::UpdatePullWait()
         me->GetMotionMaster()->Clear(false, true);
         me->GetMotionMaster()->MoveIdle();
     }
+
+    // 23 (user 2026-11-14): waiting on its place before the fight (boss speech): eat/drink there
+    // (22:49 test: mages waited the whole speech at 3-10% mana). UpdateAI stands it up once a
+    // fight starts.
+    if (!me->IsInCombat() && !SelectPartyAttackTarget())
+        DrinkAndEat();
 }
 
 void PartyBotAI::StartHealerPullCC(uint32 duration)
@@ -2337,9 +2369,10 @@ void PartyBotAI::LogBossVictims()
                     if (pOld)
                         oldThreat = pAttacker->GetThreatManager().getThreat(const_cast<Unit*>(pOld));
                 }
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s, threat %.0f; was %s, threat %.0f)",
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks %s (%.1f yd, stealth %s, threat %.0f; was %s, threat %.0f; boss facing %.2f, health %.0f%%)",
                     GetLogName(pAttacker).c_str(), pBossVictim->GetName(), pAttacker->GetDistance(pBossVictim, SizeFactor::None),
-                    pBossVictim->HasAuraType(SPELL_AURA_MOD_STEALTH) ? "yes" : "no", newThreat, pOld ? pOld->GetName() : "nobody", oldThreat);
+                    pBossVictim->HasAuraType(SPELL_AURA_MOD_STEALTH) ? "yes" : "no", newThreat, pOld ? pOld->GetName() : "nobody", oldThreat,
+                    pAttacker->GetOrientation(), pAttacker->GetHealthPercent());
             }
             else
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Boss] %s now attacks nobody (was %s)",
@@ -2802,7 +2835,6 @@ void PartyBotAI::OrderHoldSpot(uint32 mapId, float x, float y, float z)
 
 void PartyBotAI::OrderFollow()
 {
-    m_followOrderTime = WorldTimer::getMSTime();
     ClearOrderedTarget();
     m_hostilePullGuid.Clear();
     EndPullWait("follow order");
@@ -2815,7 +2847,6 @@ void PartyBotAI::OrderFollow()
 
 void PartyBotAI::OrderStackedFollow(bool stacked)
 {
-    m_followOrderTime = WorldTimer::getMSTime();
     ClearOrderedTarget();
     EndPullWait("toggle order");
     SetHoldPosition(false);
@@ -4274,6 +4305,95 @@ uint8 PartyBotAI::GetHealPriority(Unit const* pUnit) const
     }
 }
 
+// 23 (user 2026-11-14): group heals when several are hurt (Vael's Fire Nova hits the whole raid every
+// 2 s; healers only cast single heals). A tank below PB_URGENT_HEAL_PCT gets its single heal first.
+// Priest: Prayer of Healing (own party in range), druid: Tranquility (own party in range), shaman:
+// Chain Heal on the hurt member with the most hurt raid members near it (jumps).
+bool PartyBotAI::CastGroupHeal()
+{
+    Group* pGroup = me->GetGroup();
+    if (m_role != ROLE_HEALER || !pGroup)
+        return false;
+
+    SpellEntry const* pSpell = nullptr;
+    float healPct = 0.0f;
+    uint32 minHurt = 3;
+    switch (me->GetClass())
+    {
+        case CLASS_PRIEST: pSpell = m_spells.priest.pPrayerOfHealing; healPct = 85.0f; break;
+        case CLASS_DRUID:  pSpell = m_spells.druid.pTranquility;      healPct = 60.0f; break;
+        case CLASS_SHAMAN: pSpell = m_spells.shaman.pChainHeal;       healPct = 85.0f; break;
+        default: return false;
+    }
+    if (!pSpell)
+        return false;
+
+    if (Unit const* pUrgent = SelectHealTarget(PB_URGENT_HEAL_PCT, PB_URGENT_HEAL_PCT))
+        if (GetHealPriority(pUrgent))
+            return false;
+
+    auto const isHurt = [&](Player const* pMember)
+    {
+        return pMember->IsAlive() && pMember->GetHealthPercent() < healPct && !IsDoomedToDie(pMember) &&
+            me->IsValidHelpfulTarget(pMember);
+    };
+
+    Unit* pTarget = nullptr;
+    uint32 hurt = 0;
+    if (me->GetClass() == CLASS_SHAMAN)
+    {
+        // Chain Heal jumps (12.5 yd in 1.12) to the most hurt raid members near its target.
+        float const jump = 12.5f;
+        float bestPct = 100.0f;
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* pCandidate = itr->getSource();
+            // Not a member another healer is already casting on (identical healers at once).
+            if (!pCandidate || !isHurt(pCandidate) || !IsValidHealTarget(pCandidate, healPct) ||
+                AreOthersOnSameTarget(pCandidate->GetObjectGuid(), false, true))
+                continue;
+            uint32 nearHurt = 0;
+            for (GroupReference* itr2 = pGroup->GetFirstMember(); itr2 != nullptr; itr2 = itr2->next())
+                if (Player const* pOther = itr2->getSource())
+                    if (isHurt(pOther) && pOther->IsWithinDist(pCandidate, jump, true, SizeFactor::None))
+                        ++nearHurt;   // counts the candidate itself
+            if (nearHurt > hurt || (nearHurt == hurt && pCandidate->GetHealthPercent() < bestPct))
+            {
+                hurt = nearHurt;
+                bestPct = pCandidate->GetHealthPercent();
+                pTarget = pCandidate;
+            }
+        }
+    }
+    else
+    {
+        // Party-wide spells: the bot's own raid party around it; not while another member of the
+        // party casts the same group heal (it would only overheal).
+        float const radius = std::max(10.0f, Spells::GetSpellRadius(sSpellRadiusStore.LookupEntry(pSpell->EffectRadiusIndex[0])));
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player const* pMember = itr->getSource();
+            if (!pMember || (pMember != me && !pGroup->SameSubGroup(me, pMember)))
+                continue;
+            for (auto const type : { CURRENT_GENERIC_SPELL, CURRENT_CHANNELED_SPELL })
+                if (Spell const* pCast = pMember->GetCurrentSpell(type))
+                    if (pMember != me && pCast->m_spellInfo->SpellName[0] == pSpell->SpellName[0])
+                        return false;
+            if (isHurt(pMember) && me->IsWithinDist(pMember, radius, true, SizeFactor::None) && me->IsWithinLOSInMap(pMember))
+                ++hurt;
+        }
+        pTarget = me;
+    }
+
+    if (!pTarget || hurt < minHurt || !CanTryToCastSpell(pTarget, pSpell))
+        return false;
+    if (DoCastSpell(pTarget, pSpell) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: %s on %s (%u hurt below %.0f%%)", me->GetName(),
+        pSpell->SpellName[0].c_str(), pTarget->GetName(), hurt, healPct);
+    return true;
+}
+
 Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
 {
     if (!m_orderedTargetGuid.IsEmpty())
@@ -5538,6 +5658,9 @@ void PartyBotAI::UpdateInCombatAI_Shaman()
 
     if (GetRole() == ROLE_HEALER)
     {
+        if (CastGroupHeal())
+            return;
+
         if (FindAndHealInjuredAlly(50.0f, 90.0f))
             return;
 
@@ -8337,6 +8460,17 @@ bool PartyBotAI::UpdateOffTankDelay()
     if (me->GetVictim())
         me->AttackStop(true);
     SetActiveLayer(PB_LAYER_ENCOUNTER);
+    // 23 (user 2026-11-14): holding for the pull with no fight yet: eat/drink there; stand up once
+    // the boss or this bot fights.
+    if (!pBoss->IsInCombat() && !me->IsInCombat() && !me->IsMoving())
+        DrinkAndEat();
+    else if (IsEating(me) || IsDrinking(me))
+    {
+        StopEatingDrinking(me);
+        if (me->GetStandState() != UNIT_STAND_STATE_STAND)
+            me->SetStandState(UNIT_STAND_STATE_STAND);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: stops eating/drinking, the fight starts (off-tank hold)", me->GetName());
+    }
     return true;
 }
 
@@ -10061,6 +10195,9 @@ void PartyBotAI::UpdateInCombatAI_Priest()
             }
         }
 
+        if (CastGroupHeal())
+            return;
+
         // Direct heal more seriously injured.
         if (Unit* pTarget = SelectHealTarget(60.0f, 80.0f))
             if (HealInjuredTargetDirect(pTarget))
@@ -11168,6 +11305,9 @@ void PartyBotAI::UpdateInCombatAI_Druid()
                     return;
             }
         }
+
+        if (CastGroupHeal())
+            return;
 
         // Prioritize applying HoTs.
         if (Unit* pTarget = SelectPeriodicHealTarget(80.0f, 90.0f))

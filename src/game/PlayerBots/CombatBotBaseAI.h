@@ -391,7 +391,7 @@ public:
     {
         struct
         {
-            SpellEntry const* spells[46]; // >= the largest class struct below (druid)
+            SpellEntry const* spells[47]; // >= the largest class struct below (druid)
         } raw;
         struct
         {
@@ -442,6 +442,7 @@ public:
             SpellEntry const* pFireTotem;
             SpellEntry const* pWaterTotem;
             SpellEntry const* pManaTideTotem;
+            SpellEntry const* pChainHeal;
             SpellEntry const* pWeaponBuff;
         } shaman;
         struct
@@ -520,6 +521,7 @@ public:
             SpellEntry const* pFade;
             SpellEntry const* pShackleUndead;
             SpellEntry const* pSmite;
+            SpellEntry const* pPrayerOfHealing;
         } priest;
         struct
         {
@@ -641,6 +643,7 @@ public:
             SpellEntry const* pRebirth;
             SpellEntry const* pFaerieFire;
             SpellEntry const* pInnervate;
+            SpellEntry const* pTranquility;
             SpellEntry const* pSwiftmend;
             SpellEntry const* pNaturesSwiftness;
             SpellEntry const* pEntanglingRoots;

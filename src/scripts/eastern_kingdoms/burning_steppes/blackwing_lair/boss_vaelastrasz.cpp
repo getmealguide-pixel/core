@@ -128,6 +128,30 @@ struct boss_vaelAI : public ScriptedAI
         m_creature->SetHealthPercent(30.0f);
     }
 
+    // Project (user 2026-11-14): before the fight and after a wipe he lies asleep, facing his spawn
+    // direction, and can be talked to (was: after a wipe or respawn a standing hostile monster).
+    void SetTalkable()
+    {
+        m_creature->SetFactionTemplateId(FACTION_FRIENDLY);
+        m_creature->SetStandState(UNIT_STAND_STATE_DEAD);
+        m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
+        m_creature->SetFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+        m_bFlagSet = true;
+    }
+
+    // Project (user 2026-11-14): out of a fight he always faces his spawn direction (asleep, while
+    // talked to, during the speech, after a wipe), so the saved tank spots line up every try.
+    void KeepHomeFacing()
+    {
+        if (m_creature->IsInCombat() || m_creature->IsMoving() ||
+            m_creature->GetMotionMaster()->GetCurrentMovementGeneratorType() == HOME_MOTION_TYPE)
+            return;
+        float x, y, z, o;
+        m_creature->GetHomePosition(x, y, z, o);
+        if (std::fabs(m_creature->GetOrientation() - o) > 0.01f)
+            m_creature->SetFacingTo(o);
+    }
+
     void BeginSpeech(Unit* target)
     {
         if (!target)
@@ -198,16 +222,16 @@ struct boss_vaelAI : public ScriptedAI
     {
         if (m_pInstance)
             m_pInstance->SetData(TYPE_VAELASTRASZ, FAIL);
-        m_creature->SetFactionTemplateId(FACTION_MONSTER);
-        m_creature->SetStandState(UNIT_STAND_STATE_STAND);
-        m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
-        m_creature->RemoveFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+        SetTalkable();
+        KeepHomeFacing();
     }
 
     void UpdateAI(uint32 const uiDiff) override
     {
         if (!m_pInstance)
             return;
+
+        KeepHomeFacing();
 
         if (!m_bIntroEvent && m_pInstance->GetData(TYPE_VAEL_EVENT) == DONE)
         {
@@ -266,23 +290,24 @@ struct boss_vaelAI : public ScriptedAI
                 m_uiIntroTimer -= uiDiff;
         }
 
-        if (!m_creature->IsInCombat() && !m_bFlagSet)
+        // Not while he walks home after a wipe (JustReachedHome makes him talkable there).
+        if (!m_creature->IsInCombat() && !m_bFlagSet && !m_bIsDoingSpeech &&
+            m_creature->GetMotionMaster()->GetCurrentMovementGeneratorType() != HOME_MOTION_TYPE)
         {
             if (m_uiInitTimer < uiDiff)
             {
-                if (m_pInstance->GetData(TYPE_VAEL_EVENT) != DONE)
+                // Project: intro already done (respawn, server restart, `.instance setdata 8 3` before
+                // he loaded) = asleep and talkable at once; else asleep, the intro makes him talkable.
+                if (m_pInstance->GetData(TYPE_VAEL_EVENT) == DONE && !m_uiIntroTimer && !m_bCastedbanishment)
+                    SetTalkable();
+                else
                 {
                     m_creature->SetFactionTemplateId(FACTION_FRIENDLY);
                     m_creature->SetStandState(UNIT_STAND_STATE_DEAD);
+                    m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
+                    m_creature->RemoveFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
+                    m_bFlagSet = true;
                 }
-                else
-                {
-                    m_creature->SetFactionTemplateId(FACTION_MONSTER);
-                    m_creature->SetStandState(UNIT_STAND_STATE_STAND);
-                }
-                m_creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
-                m_creature->RemoveFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER | UNIT_NPC_FLAG_GOSSIP);
-                m_bFlagSet = true;
             }
             else
                 m_uiInitTimer -= uiDiff;

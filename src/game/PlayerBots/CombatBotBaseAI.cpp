@@ -581,6 +581,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.shaman.pManaTideTotem))
                         m_spells.shaman.pManaTideTotem = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0].find("Chain Heal") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.shaman.pChainHeal))
+                        m_spells.shaman.pChainHeal = pSpellEntry;
+                }
                 break;
             }
             case CLASS_HUNTER:
@@ -952,6 +957,11 @@ void CombatBotBaseAI::PopulateSpellData()
                 {
                     if (IsHigherRankSpell(m_spells.priest.pSmite))
                         m_spells.priest.pSmite = pSpellEntry;
+                }
+                else if (pSpellEntry->SpellName[0].find("Prayer of Healing") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.priest.pPrayerOfHealing))
+                        m_spells.priest.pPrayerOfHealing = pSpellEntry;
                 }
                 break;
             }
@@ -1514,6 +1524,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.druid.pInnervate))
                         m_spells.druid.pInnervate = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0].find("Tranquility") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.druid.pTranquility))
+                        m_spells.druid.pTranquility = pSpellEntry;
+                }
                 else if (pSpellEntry->SpellName[0].find("Nature's Swiftness") != std::string::npos)
                 {
                     if (IsHigherRankSpell(m_spells.druid.pNaturesSwiftness))
@@ -1650,7 +1665,9 @@ void CombatBotBaseAI::PopulateSpellData()
                 case SPELL_EFFECT_HEAL:
                     // Swiftmend heals from a Rejuvenation/Regrowth on the target (base points 0):
                     // cast on its own in the druid rotation, not picked as a normal direct heal.
-                    if (pSpellEntry->Id != 18562)
+                    // 23: Prayer of Healing heals the caster's party, never a picked target
+                    // (PartyBotAI::CastGroupHeal casts it).
+                    if (pSpellEntry->Id != 18562 && pSpellEntry->SpellName[0].find("Prayer of Healing") == std::string::npos)
                         m_spellListDirectHeal.insert(pSpellEntry);
                     break;
                 case SPELL_EFFECT_ATTACK_ME:
@@ -3577,6 +3594,13 @@ void CombatBotBaseAI::EquipAmmoBag()
         if (pBag->GetEntry() == pBagProto->ItemId)
             return;
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: removes %s", me->GetName(), pBag->GetProto()->Name1);
+        // Its contents first: Player::DestroyItem only empties bags in equipment slots (Item::IsEquipped
+        // is false for bag slots), so the ammo kept pointing at the deleted bag and the next save of a
+        // real player crashed the server (2026-11-14 23:06, `.partybot me` on a new hunter).
+        if (Bag* pContainer = dynamic_cast<Bag*>(pBag))
+            for (uint32 i = 0; i < pContainer->GetBagSize(); ++i)
+                if (pContainer->GetItemByPos(uint8(i)))
+                    me->DestroyItem(slot, uint8(i), true);
         me->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
     }
 

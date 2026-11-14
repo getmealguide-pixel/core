@@ -260,6 +260,7 @@ public:
     void UpdateDiagnostics();
     void LogBossVictims();                        // every tick: boss victim changes (first live bot logs)
     void LogUnhealableAllies();                  // healer: hurt allies out of reach or sight
+    bool CastGroupHeal();                        // healer: Prayer of Healing / Chain Heal / Tranquility when several are hurt
     void CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers) const;
     PartyBotGroundDanger const* GetGroundDangerAt(std::vector<PartyBotGroundDanger> const& dangers,
         float x, float y, float z, float margin) const;
@@ -728,7 +729,7 @@ public:
     ObjectGuid m_heldBossGuid;                   // boss this tank stays on (logged once)
     ObjectGuid m_looseAddLoggedGuid;             // loose add left to the group while holding a boss (logged once)
     ObjectGuid m_ccOutOfReachGuid;               // CC mark out of reach while on stay (logged once)
-    uint32 m_followOrderTime = 0;                // last follow/toggle order: no sitting down for a while
+    uint32 m_joinTime = 0;                       // set up at: out-of-fight spending refilled for PB_JOIN_TOPUP_MS
     mutable PartyBotTankSlotMap m_tankSlotCache;
     mutable uint32 m_tankSlotCacheTime = 0;
     PartyBotLayer m_activeLayer = PB_LAYER_NONE;
