@@ -2911,7 +2911,7 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
 // .partybot models [16|112]: item looks of patch 1.6 or 1.12 for the items listed in the world table
 // custom_item_model_16 (entry, patch_row = the item_template row the server uses, display_16,
 // display_112). Changes that row and the loaded item data at once (kept over restarts); clients see it
-// after a full client restart with the client Cache folder deleted. Stats are untouched.
+// after a full client restart with the client WDB folder deleted. Stats are untouched.
 bool ChatHandler::HandlePartyBotModelsCommand(char* args)
 {
     std::string const arg = args ? std::string(args) : std::string();
@@ -2952,7 +2952,7 @@ bool ChatHandler::HandlePartyBotModelsCommand(char* args)
 
     if (to16 || to112)
     {
-        PSendSysMessage("Models: %u of %u items changed, now %s looks. To see it: exit WoW fully, delete the Cache folder in the WoW folder, start WoW again.",
+        PSendSysMessage("Models: %u of %u items changed, now %s looks. To see it: exit WoW fully, delete the WDB folder in the WoW folder, start WoW again.",
             changed, total, to16 ? "patch 1.6" : "patch 1.12");
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: models %s, %u of %u items changed", m_session->GetPlayer()->GetName(),
             to16 ? "1.6" : "1.12", changed, total);
