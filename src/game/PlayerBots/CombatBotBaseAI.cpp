@@ -1987,6 +1987,7 @@ SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* p
     // healer's +healing) covers the missing health; nothing covers it: the strongest castable rank.
     SpellEntry const* pStrongest = nullptr;
     SpellEntry const* pBest = nullptr;
+    float strongestHeal = 0.0f;
     for (const auto pSpellEntry : spellList) // sorted from strongest to weakest
     {
         if (!CanTryToCastSpell(pTarget, pSpellEntry))
@@ -2011,7 +2012,13 @@ SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* p
             }
         }
         if (!pStrongest)
+        {
             pStrongest = pSpellEntry;
+            strongestHeal = heal;
+        }
+        // 25 (14:45 test: 227x Healing Wave rank 1): never a rank under 35% of the strongest one (useless casts).
+        if (heal < strongestHeal * 0.35f)
+            break;
         if (heal >= float(missingHealth))
             pBest = pSpellEntry;
         else

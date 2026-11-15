@@ -4726,6 +4726,10 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
 
 bool PartyBotAI::IsBossTarget(Unit const* pUnit) const
 {
+    // 25: Razorgore while eggs stand is no boss to fight: no tank grab, backup threat or off-tank wait on him
+    // (14:48 test: corner tanks froze 2 min trying to grab him after an orb re-click).
+    if (IsUntouchableRazorgore(pUnit))
+        return false;
     if (pUnit->GetTypeId() == TYPEID_UNIT && static_cast<Creature const*>(pUnit)->IsWorldBoss())
         return true;
 
@@ -8718,6 +8722,11 @@ bool PartyBotAI::UpdateSpotGrab()
     }
 
     Unit* pBoss = me->GetMap()->GetUnit(m_grabBossGuid);
+    if (pBoss && IsForbiddenTarget(pBoss))
+    {
+        EndSpotGrab("boss may not be attacked (Razorgore while eggs stand)", true);
+        return false;
+    }
     if (!pBoss || !pBoss->IsAlive() || !pBoss->IsInCombat())
     {
         EndSpotGrab("boss gone or out of combat", true);
