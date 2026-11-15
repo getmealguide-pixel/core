@@ -158,7 +158,7 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_SPELL_POSSESS_RAZORGORE 19832     // 25: the orb's control aura on Razorgore (90 s)
 #define PB_SPELL_MIND_EXHAUSTION 23958       // 25: the orb's lockout on the clicker (60 s)
 #define PB_ORB_EGG_REACH 6.0f                // 25: Razorgore stops this close to the egg (centre to egg, 2D)
-#define PB_ORB_WALK_TIMEOUT 20000            // 25: ms to reach the orb
+#define PB_ORB_WALK_TIMEOUT 30000            // 25: ms to reach the orb and see the fight start
 #define PB_ORB_EGG_TIMEOUT 20000             // 25: ms to reach and break one egg
 #define PB_ITEM_FLASK_TITANS 13510
 #define PB_ITEM_FLASK_WISDOM 13511
@@ -7568,6 +7568,7 @@ void PartyBotAI::StartOrbJob(ObjectGuid orbGuid)
     m_orbCastTime = 0;
     m_orbEggsBroken = 0;
     m_orbLastCastResult = -1;
+    m_orbWaitWhy = nullptr;
     me->InterruptNonMeleeSpells(false);
     me->AttackStop();
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: orb job started (walk to the Orb of Domination)", me->GetName());
@@ -7611,7 +7612,7 @@ bool PartyBotAI::UpdateOrbJob()
         }
         if (WorldTimer::getMSTimeDiff(m_orbStateTime, now) > PB_ORB_WALK_TIMEOUT)
         {
-            EndOrbJob("could not reach the orb in 20 s");
+            EndOrbJob("no click within 30 s (orb not reached, fight not started or the bot stayed disoriented)");
             return false;
         }
         if (!me->IsWithinDist(pOrb, INTERACTION_DISTANCE - 1.0f))
@@ -7624,14 +7625,38 @@ bool PartyBotAI::UpdateOrbJob()
         if (me->HasAura(PB_SPELL_MIND_EXHAUSTION))
             return true; // still locked out: the click would do nothing
 
+        // Stand still for good: a re-path or a turn would end the control channel at once.
+        me->GetMotionMaster()->Clear(false, true);
+        me->GetMotionMaster()->MoveIdle();
         me->StopMoving();
+        me->AttackStop();
+
         Creature* pRaz = me->FindNearestCreature(PB_NPC_RAZORGORE, 200.0f, true);
+        // The orb works only while he fights; a disoriented, stunned or feared clicker loses the control
+        // channel at once (Conflagration, War Stomp): wait at the orb instead of wasting the click.
+        char const* waitWhy = !pRaz ? "Razorgore not found" : !pRaz->IsInCombat() ? "fight not started" :
+            pRaz->IsInEvadeMode() ? "Razorgore evading" :
+            me->HasUnitState(UNIT_STATE_CONFUSED) ? "bot disoriented" : me->HasUnitState(UNIT_STATE_STUNNED) ? "bot stunned" :
+            me->HasUnitState(UNIT_STATE_FLEEING) ? "bot feared" : nullptr;
+        if (waitWhy)
+        {
+            if (m_orbWaitWhy != waitWhy)
+            {
+                m_orbWaitWhy = waitWhy;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: at the orb, waits: %s", me->GetName(), waitWhy);
+            }
+            return true;
+        }
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: clicks the orb after %.1f s (Razorgore %s: in combat %u, evading %u, "
             "possessed %u, hp %u/%u, %.1f yd away)", me->GetName(), WorldTimer::getMSTimeDiff(m_orbStateTime, now) / 1000.0f,
             pRaz ? "found" : "NOT found", pRaz ? uint32(pRaz->IsInCombat()) : 0, pRaz ? uint32(pRaz->IsInEvadeMode()) : 0,
             pRaz ? uint32(pRaz->HasUnitState(UNIT_STATE_POSSESSED)) : 0, pRaz ? pRaz->GetHealth() : 0,
             pRaz ? pRaz->GetMaxHealth() : 0, pRaz ? me->GetDistance(pRaz) : 0.0f);
         pOrb->Use(me);
+        Spell const* pChannel = me->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: after the click: channel %u, Razorgore has Possess %u, control %u",
+            me->GetName(), pChannel ? pChannel->m_spellInfo->Id : 0, uint32(pRaz->HasAura(PB_SPELL_POSSESS_RAZORGORE)),
+            uint32(me->GetCharmGuid() == pRaz->GetObjectGuid()));
         m_orbState = PB_ORB_CONTROL;
         m_orbStateTime = now;
         return true;
@@ -7644,11 +7669,17 @@ bool PartyBotAI::UpdateOrbJob()
         {
             if (WorldTimer::getMSTimeDiff(m_orbStateTime, now) < 1000)
                 return true; // the possess may land a tick later
-            EndOrbJob("the click gave no control (Razorgore must be fighting, not evading, not controlled)");
+            char why[160];
+            snprintf(why, sizeof(why), "the click gave no control (bot disoriented %u, stunned %u, feared %u)",
+                uint32(me->HasUnitState(UNIT_STATE_CONFUSED)), uint32(me->HasUnitState(UNIT_STATE_STUNNED)),
+                uint32(me->HasUnitState(UNIT_STATE_FLEEING)));
+            EndOrbJob(why);
             return false;
         }
-        char why[100];
-        snprintf(why, sizeof(why), "control ended after %.1f s", WorldTimer::getMSTimeDiff(m_orbControlTime, now) / 1000.0f);
+        char why[160];
+        snprintf(why, sizeof(why), "control ended after %.1f s (bot disoriented %u, stunned %u, feared %u)",
+            WorldTimer::getMSTimeDiff(m_orbControlTime, now) / 1000.0f, uint32(me->HasUnitState(UNIT_STATE_CONFUSED)),
+            uint32(me->HasUnitState(UNIT_STATE_STUNNED)), uint32(me->HasUnitState(UNIT_STATE_FLEEING)));
         EndOrbJob(why);
         return false;
     }

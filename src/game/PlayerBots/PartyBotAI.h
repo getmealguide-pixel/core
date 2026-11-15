@@ -675,6 +675,7 @@ public:
     uint32 m_orbCastTime = 0;                    // ms: Destroy Egg cast started on m_orbEggGuid (0 = none)
     uint32 m_orbEggsBroken = 0;                  // eggs broken during this control
     int32 m_orbLastCastResult = -1;              // last logged failed cast result (log once per result)
+    char const* m_orbWaitWhy = nullptr;          // last logged reason the bot waits at the orb
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;

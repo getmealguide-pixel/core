@@ -3212,11 +3212,23 @@ bool ChatHandler::HandlePartyBotUseGObjectCommand(char* args)
 // breaks the nearest egg and holds him until the control ends (log [Orb]).
 bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
 {
+    // A selected bot, else the group's main tank bot (tank slot mt).
+    Player* pLeader = GetSession()->GetPlayer();
     Player* pTarget = GetSelectedPlayer();
-    PartyBotAI* pAI = (pTarget && pTarget != GetSession()->GetPlayer()) ? GetCommandedPartyBotAI(pTarget) : nullptr;
+    if ((!pTarget || pTarget == pLeader) && pLeader->GetGroup())
+    {
+        pTarget = nullptr;
+        PartyBotTankSlotMap slots;
+        PartyBotAI::ResolveTankSlots(pLeader->GetGroup(), slots);
+        for (GroupReference* itr = pLeader->GetGroup()->GetFirstMember(); itr != nullptr && !pTarget; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != pLeader && PartyBotAI::GetSlotOf(slots, pMember) == PB_TANK_SLOT_MT)
+                    pTarget = pMember;
+    }
+    PartyBotAI* pAI = (pTarget && pTarget != pLeader) ? GetCommandedPartyBotAI(pTarget) : nullptr;
     if (!pAI)
     {
-        SendSysMessage("Select one of your bots first.");
+        SendSysMessage("No main tank bot: select a bot, or add a tank bot.");
         SetSentErrorMessage(true);
         return false;
     }
