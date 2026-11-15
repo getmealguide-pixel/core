@@ -89,6 +89,7 @@ struct PartyBotFightStats
     uint64 overheal = 0;
     uint64 manaSpent = 0;
     std::vector<std::string> deaths;     // "m:ss killer (last hit)"
+    std::map<std::string, uint64> taken; // damage taken by spell name ("melee"), no overkill
 };
 
 // How the follow layer follows the leader.
@@ -298,7 +299,7 @@ public:
     void OnDamageDone(Unit* pVictim, uint32 damage, bool byPet) override;
     void OnHealDone(Unit* pVictim, uint32 amount, int32 gain) override;
     void SaveFightLineOnRemoval();               // bot removed mid-fight: its line stays in the report
-    std::string BuildFightLine(uint64& damage, uint64& heal, uint64& overheal) const;
+    std::string BuildFightLine(uint64& damage, uint64& heal, uint64& overheal, std::map<std::string, uint64>& taken) const;
     void EvaluateFight(PartyBotFightRecord& rec, uint32 now);
     void WriteFightReport(PartyBotFightRecord& rec, char const* why, uint32 endMs);
     void OrderStay();

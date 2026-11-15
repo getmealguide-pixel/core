@@ -231,6 +231,7 @@ enum PartyBotSpells
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
 #define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
+#define PB_FOCUS_HIT 700             // 26: damage one group member already on an add is counted to deal next
 #define PB_KILL_FINISH_PCT 35.0f     // 26: a kill-order enemy under this health is finished before switching kinds
 #define PB_CLEAVE_RANGE 12.0f        // 26: a non-boss enemy's front cleave reaches group members this close to it
 #define PB_CLEAVE_CONE (60.0f * M_PI_F / 180.0f) // 26: ... within this angle of its facing
@@ -1864,8 +1865,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     UpdateHomeSpot(false);
 
-    // Holding position: getting back to the spot comes before role duty.
-    if (m_holdPosition && ReturnToHoldSpot())
+    // Holding position: getting back to the spot comes before role duty. 26: a fighting tank keeps its instant
+    // attacks and taunts while it walks its enemies back (they follow it in melee reach).
+    if (m_holdPosition && ReturnToHoldSpot() && !(m_role == ROLE_TANK && me->IsInCombat()))
     {
         m_block = PB_BLOCK_SPOT_WALK;
         return;
@@ -2405,6 +2407,7 @@ struct PartyBotFightRecord
     ObjectGuid bossGuid;                         // first world boss seen fighting
     std::string bossName;
     std::vector<PartyBotFightLine> removedLines; // bots removed during the fight
+    std::map<std::string, uint64> removedTaken;
     uint64 removedDamage = 0;
     uint64 removedHeal = 0;
     uint64 removedOverheal = 0;
@@ -2622,13 +2625,14 @@ void PartyBotAI::WriteFightReport(PartyBotFightRecord& rec, char const* why, uin
 {
     std::vector<PartyBotFightLine> lines = rec.removedLines;
     uint64 damage = rec.removedDamage, heal = rec.removedHeal, overheal = rec.removedOverheal;
+    std::map<std::string, uint64> taken = rec.removedTaken;
     if (Group* pGroup = me->GetGroup())
         for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
             if (Player* pMember = itr->getSource())
                 if (pMember->IsInMap(me))
                     if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
                         if (pAI->m_fight.fightId == rec.id)
-                            lines.push_back({ FightRoleOrder(pAI->m_role), pMember->GetName(), pAI->BuildFightLine(damage, heal, overheal) });
+                            lines.push_back({ FightRoleOrder(pAI->m_role), pMember->GetName(), pAI->BuildFightLine(damage, heal, overheal, taken) });
     std::sort(lines.begin(), lines.end(), [](PartyBotFightLine const& a, PartyBotFightLine const& b)
     {
         return a.order != b.order ? a.order < b.order : a.name < b.name;
@@ -2646,13 +2650,27 @@ void PartyBotAI::WriteFightReport(PartyBotFightRecord& rec, char const* why, uin
         rec.id, FormatClock(rec.startTime).c_str(), FormatClock(rec.startTime + time_t(durationMs / 1000)).c_str(), FightSeconds(durationMs),
         why, boss.c_str(), uint32(lines.size()), FormatFightAmount(damage).c_str(), uint32(damage / seconds), FormatFightAmount(heal).c_str(),
         heal + overheal ? uint32(overheal * 100 / (heal + overheal)) : 0);
+    // 26: what the bots took, by source (what the healers had to heal).
+    std::vector<std::pair<uint64, std::string>> sources;
+    uint64 takenTotal = 0;
+    for (auto const& itr : taken)
+    {
+        sources.push_back({ itr.second, itr.first });
+        takenTotal += itr.second;
+    }
+    std::sort(sources.rbegin(), sources.rend());
+    std::string sourceText;
+    for (size_t i = 0; i < sources.size() && i < 8; ++i)
+        sourceText += (i ? ", " : "") + sources[i].second + ' ' + FormatFightAmount(sources[i].first);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u damage taken %s: %s", rec.id, FormatFightAmount(takenTotal).c_str(),
+        sourceText.empty() ? "none" : sourceText.c_str());
     for (PartyBotFightLine const& line : lines)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u %s", rec.id, line.text.c_str());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u end of report", rec.id);
     rec.active = false;
 }
 
-std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& overheal) const
+std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& overheal, std::map<std::string, uint64>& taken) const
 {
     static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
     std::ostringstream out;
@@ -2729,6 +2747,22 @@ std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& ove
     }
     if (m_fight.cancels)
         out << " | cancelled " << m_fight.cancels;
+    if (!m_fight.taken.empty())
+    {
+        std::vector<std::pair<uint64, std::string>> sources;
+        uint64 total = 0;
+        for (auto const& itr : m_fight.taken)
+        {
+            sources.push_back({ itr.second, itr.first });
+            total += itr.second;
+            taken[itr.first] += itr.second;
+        }
+        std::sort(sources.rbegin(), sources.rend());
+        out << " | taken " << FormatFightAmount(total) << " (";
+        for (size_t i = 0; i < sources.size() && i < 3; ++i)
+            out << (i ? ", " : "") << sources[i].second << ' ' << FormatFightAmount(sources[i].first);
+        out << ')';
+    }
     out << " | target switches " << m_fight.targetSwitches;
     if (me->GetMaxPower(POWER_MANA))
     {
@@ -2785,7 +2819,7 @@ void PartyBotAI::SaveFightLineOnRemoval()
         return;
     PartyBotFightRecord& rec = itr->second;
     uint32 const now = WorldTimer::getMSTime();
-    std::string const text = BuildFightLine(rec.removedDamage, rec.removedHeal, rec.removedOverheal) +
+    std::string const text = BuildFightLine(rec.removedDamage, rec.removedHeal, rec.removedOverheal, rec.removedTaken) +
         " | removed at " + FormatFightTime(WorldTimer::getMSTimeDiff(rec.startMs, now));
     rec.removedLines.push_back({ FightRoleOrder(m_role), me->GetName(), text });
     m_fight.fightId = 0;
@@ -5091,6 +5125,8 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
     m_diagLastHits.push_back(hit);
     if (m_diagLastHits.size() > PB_DEATH_LOG_HITS)
         m_diagLastHits.pop_front();
+    if (m_fight.fightId) // 26: fight report, damage taken by source
+        m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
 }
 
 Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
@@ -7098,9 +7134,24 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     MaNGOS::AnyUnitInObjectRangeCheck check(me, 40.0f);
     MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
     Cell::VisitAllObjects(me, searcher, 40.0f);
+    // 26 (kill 22:12: mages 420 damage per Frostbolt instead of ~540 after "weakest first": everyone shot the same
+    // nearly dead add): an add whose health is below what the group members already on it deal next
+    // (PB_FOCUS_HIT each) counts as done; the next weakest is taken.
+    std::map<ObjectGuid, uint32> attackersOn;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->IsAlive() && pMember->GetVictim())
+                    ++attackersOn[pMember->GetVictim()->GetObjectGuid()];
+    auto const isDone = [&attackersOn](Unit const* pUnit)
+    {
+        auto const itr = attackersOn.find(pUnit->GetObjectGuid());
+        return itr != attackersOn.end() && pUnit->GetHealth() <= itr->second * PB_FOCUS_HIT;
+    };
     Unit* pBest = nullptr;
     size_t bestRank = order.size();
     float bestDist = 0.0f;
+    bool bestDone = true;
     for (Unit* pUnit : units)
     {
         if (pUnit->GetTypeId() != TYPEID_UNIT || !pUnit->IsAlive() || !pUnit->IsInCombat())
@@ -7114,12 +7165,15 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
         // kill-order switches of 8 mages in 4 min, each bot took the nearest): of the top kind the one with the
         // least health, so the damage dealers converge on one enemy; same health: the nearest.
         float const dist = me->GetDistance(pUnit);
-        if (!pBest || rank < bestRank || pUnit->GetHealth() < pBest->GetHealth() ||
-           (pUnit->GetHealth() == pBest->GetHealth() && dist < bestDist))
+        bool const done = isDone(pUnit);
+        if (!pBest || rank < bestRank || (bestDone && !done) ||
+           (done == bestDone && (pUnit->GetHealth() < pBest->GetHealth() ||
+           (pUnit->GetHealth() == pBest->GetHealth() && dist < bestDist))))
         {
             pBest = pUnit;
             bestRank = rank;
             bestDist = dist;
+            bestDone = done;
         }
     }
     if (!pBest)
@@ -9112,6 +9166,11 @@ bool PartyBotAI::IsLeashTargetNear() const
     if (!m_roleSpotLeash || !m_holdPosition)
         return false;
     Unit const* pVictim = me->GetVictim();
+    // 26 (user 2026-11-15 Razorgore: "tanks run around through the raid with 5 dragonspawn, cleave inside the raid"):
+    // a tank whose target attacks it goes back to its spot (the enemies follow); it leaves the spot only to reach an
+    // enemy that hits someone else.
+    if (m_role == ROLE_TANK && pVictim && pVictim->GetVictim() == me)
+        return false;
     return pVictim && pVictim->IsAlive() && pVictim->GetMapId() == m_holdMapId &&
         pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= (m_role == ROLE_TANK ? PB_TANK_LEASH : PB_MELEE_LEASH);
 }
@@ -11843,10 +11902,11 @@ void PartyBotAI::UpdateInCombatAI_Priest()
         if (m_spells.priest.pPowerWordShield)
         {
             // 25 (Razorgore: 96 shields while everyone was hit, healers out of mana): raids shield only a tank or a
-            // player under 50% health.
+            // player under 50% health. 26 (kill 22:12: a priest cast 35 shields = 17.5k of its 19.7k mana, all priests
+            // out of mana from 1:32-3:10): tanks too only when low (under 60%).
             Player* pTarget = SelectShieldTarget();
-            if (pTarget && me->GetMap()->IsRaid() && pTarget->GetHealthPercent() >= 50.0f &&
-                GetSlotOf(GetTankSlots(), pTarget) == PB_TANK_SLOT_NONE)
+            if (pTarget && me->GetMap()->IsRaid() && pTarget->GetHealthPercent() >=
+                (GetSlotOf(GetTankSlots(), pTarget) == PB_TANK_SLOT_NONE ? 50.0f : 60.0f))
                 pTarget = nullptr;
             if (pTarget)
             {
