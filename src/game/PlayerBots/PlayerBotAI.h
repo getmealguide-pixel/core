@@ -43,7 +43,10 @@ class PlayerBotAI: public PlayerAI
         virtual void OnPlayerLogin() {}
         virtual void OnDamageTaken(Unit* /*pAttacker*/, uint32 /*damage*/, SpellEntry const* /*pSpell*/) {} // 23: death-cause log
         virtual void OnDamageDone(Unit* /*pVictim*/, uint32 /*damage*/, bool /*byPet*/) {} // 26: fight report
-        virtual void OnHealDone(Unit* /*pVictim*/, uint32 /*amount*/, int32 /*gain*/) {}   // 26: fight report
+        // 26: fight report. 27: also HoT ticks and shield absorbs (absorb = true: amount == gain, damage prevented).
+        virtual void OnHealDone(Unit* /*pVictim*/, SpellEntry const* /*pSpell*/, uint32 /*amount*/, int32 /*gain*/, bool /*absorb*/) {}
+        // 27: routes healing by a unit (a bot, its pet or totem) to the bot's fight report.
+        static void ReportHeal(Unit* pHealer, Unit* pVictim, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb = false);
         virtual void BeforeAddToMap(Player* player) {} // me=nullptr at call
         // Helpers
         // gender: GENDER_MALE / GENDER_FEMALE, anything else = random (ignored when cloning).

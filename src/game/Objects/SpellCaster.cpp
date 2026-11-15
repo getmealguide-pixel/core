@@ -1035,10 +1035,7 @@ int32 SpellCaster::DealHeal(Unit* pVictim, uint32 addhealth, SpellEntry const* s
     int32 gain = pVictim->ModifyHealth(int32(addhealth));
 
     // Project 26: healing done by party bots (also their totems) for the fight report.
-    if (pUnit)
-        if (Player* pBotHealer = pUnit->GetCharmerOrOwnerPlayerOrPlayerItself())
-            if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(pBotHealer->AI()))
-                pBotAI->OnHealDone(pVictim, addhealth, gain);
+    PlayerBotAI::ReportHeal(pUnit, pVictim, spellProto, addhealth, gain);
 
     SpellCaster* pHealer = this;
 

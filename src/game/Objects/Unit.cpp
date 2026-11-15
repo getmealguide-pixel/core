@@ -2001,6 +2001,10 @@ void Unit::CalculateDamageAbsorbAndResist(SpellCaster* pCaster, SpellSchoolMask 
 
             remainingDamage -= currentAbsorb;
 
+            // Project 27: priest shields (Power Word: Shield) count as healing in the bot fight report.
+            if (currentAbsorb > 0 && (*i)->GetSpellProto()->SpellFamilyName == SPELLFAMILY_PRIEST)
+                PlayerBotAI::ReportHeal((*i)->GetCaster(), this, (*i)->GetSpellProto(), currentAbsorb, currentAbsorb, true);
+
             // Reduce shield amount
             mod->m_amount -= currentAbsorb;
             if (dropCharge && (*i)->GetHolder()->DropAuraCharge())

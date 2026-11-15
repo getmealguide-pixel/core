@@ -1695,13 +1695,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             pCurrentSpell->m_spellInfo->IsHealSpell())
         {
             // 25: by GUID: the raw target pointer dangles once the target left the map (crash 2026-11-15).
-            if (Unit* pTarget = me->GetMap()->GetUnit(pCurrentSpell->m_targets.getUnitTargetGuid()))
+            // 27: healers also cancel in the last 0.5 s when the heal would mostly overheal (no mana spent yet).
+            if (IsHealCastWasted(pCurrentSpell))
             {
-                if (pTarget->GetHealth() == pTarget->GetMaxHealth())
-                {
-                    me->InterruptSpell(CURRENT_GENERIC_SPELL, true);
-                    ++m_fight.cancels;
-                }
+                me->InterruptSpell(CURRENT_GENERIC_SPELL, true);
+                ++m_fight.cancels;
             }
         }
     }
@@ -2696,8 +2694,13 @@ std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& ove
         out << ", pet " << FormatFightAmount(m_fight.petDamage);
     out << ')';
     if (m_fight.heal || m_fight.overheal)
+    {
         out << " heal " << FormatFightAmount(m_fight.heal) << " (" << m_fight.heal / seconds << " hps, overheal "
-            << m_fight.overheal * 100 / (m_fight.heal + m_fight.overheal) << "%)";
+            << m_fight.overheal * 100 / (m_fight.heal + m_fight.overheal) << "%";
+        if (m_fight.absorb)
+            out << ", shields " << FormatFightAmount(m_fight.absorb);
+        out << ')';
+    }
     if (m_fight.manaSpent)
     {
         out << " | mana spent " << FormatFightAmount(m_fight.manaSpent);
@@ -2749,6 +2752,21 @@ std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& ove
     }
     if (m_fight.cancels)
         out << " | cancelled " << m_fight.cancels;
+    // 27: healers: healing per spell (all ranks) with its overheal, largest first.
+    if (m_role == ROLE_HEALER && !m_fight.healBySpell.empty())
+    {
+        std::vector<std::pair<uint64, std::string>> spells;
+        for (auto const& itr : m_fight.healBySpell)
+            spells.push_back({ itr.second.first, itr.first });
+        std::sort(spells.rbegin(), spells.rend());
+        out << " | healed by";
+        for (size_t i = 0; i < spells.size() && i < 6; ++i)
+        {
+            auto const& amounts = m_fight.healBySpell.at(spells[i].second);
+            out << (i ? ", " : " ") << spells[i].second << ' ' << FormatFightAmount(amounts.first) << " ("
+                << (amounts.first + amounts.second ? amounts.second * 100 / (amounts.first + amounts.second) : 0) << "% over)";
+        }
+    }
     if (!m_fight.taken.empty())
     {
         std::vector<std::pair<uint64, std::string>> sources;
@@ -2799,14 +2817,20 @@ void PartyBotAI::OnDamageDone(Unit* /*pVictim*/, uint32 damage, bool byPet)
         m_fight.damage += damage;
 }
 
-void PartyBotAI::OnHealDone(Unit* /*pVictim*/, uint32 amount, int32 gain)
+void PartyBotAI::OnHealDone(Unit* /*pVictim*/, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb)
 {
     if (!m_fight.fightId)
         return;
     uint32 const effective = gain > 0 ? uint32(gain) : 0;
+    uint32 const over = amount > effective ? amount - effective : 0;
     m_fight.heal += effective;
-    if (amount > effective)
-        m_fight.overheal += amount - effective;
+    m_fight.overheal += over;
+    if (absorb)
+        m_fight.absorb += effective;
+    // 27: per spell (all ranks), to judge spell and rank choice.
+    auto& bySpell = m_fight.healBySpell[pSpell ? pSpell->SpellName[0] : "?"];
+    bySpell.first += effective;
+    bySpell.second += over;
 }
 
 // Called by PlayerBotMgr before a bot leaves (remove, leader gone): its line stays in the running fight's
@@ -5042,8 +5066,9 @@ bool PartyBotAI::CastGroupHeal()
     uint32 minHurt = 3;
     switch (me->GetClass())
     {
-        case CLASS_PRIEST: pSpell = m_spells.priest.pPrayerOfHealing; healPct = 85.0f; break;
-        case CLASS_DRUID:  pSpell = m_spells.druid.pTranquility;      healPct = 60.0f; break;
+        // 27 (CLASS_RESEARCH 6a): Prayer of Healing when 3+ of the party are below 70%. Tranquility only on
+        // command / boss sheet (7a, user rule): never cast by itself.
+        case CLASS_PRIEST: pSpell = m_spells.priest.pPrayerOfHealing; healPct = 70.0f; break;
         case CLASS_SHAMAN: pSpell = m_spells.shaman.pChainHeal;       healPct = 85.0f; break;
         default: return false;
     }
@@ -5114,6 +5139,345 @@ bool PartyBotAI::CastGroupHeal()
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: %s on %s (%u hurt below %.0f%%)", me->GetName(),
         pSpell->SpellName[0].c_str(), pTarget->GetName(), hurt, healPct);
     return true;
+}
+
+// 27 (task b healers, CLASS_RESEARCH 6a/7a/8a): heal spell kinds per class. Main = efficient heal (downranked by
+// need), fast = emergency heal (costs more per heal), HoT = heal over time (tanks being hit, while moving).
+// Priest Lesser Heal only counts while it is not under 35% of Greater Heal (low-level priests).
+enum PartyBotHealKind : uint8
+{
+    PB_HEAL_MAIN,
+    PB_HEAL_FAST,
+    PB_HEAL_HOT,
+};
+
+#define PB_HEAL_EMERGENCY_PCT      35.0f // anyone below: fast heal
+#define PB_HEAL_TANK_EMERGENCY_PCT 50.0f // a tank below: fast heal
+#define PB_HEAL_DYING_TANK_PCT     25.0f // a tank below: Nature's Swiftness + strongest main heal
+#define PB_HEAL_WORTH_FACTOR       0.8f  // main heal only when the need is 80% of the smallest rank worth casting
+#define PB_HEAL_CANCEL_FACTOR      0.3f  // cancel an own heal in its last 0.5 s when the need fell under 30% of it
+
+static bool IsHealOfKind(uint8 playerClass, SpellEntry const* pSpell, uint8 kind)
+{
+    std::string const& name = pSpell->SpellName[0];
+    switch (playerClass)
+    {
+        case CLASS_PRIEST:
+            return kind == PB_HEAL_MAIN ? (name == "Heal" || name == "Greater Heal" || name == "Lesser Heal") :
+                kind == PB_HEAL_FAST ? name == "Flash Heal" : name == "Renew";
+        case CLASS_DRUID:
+            return kind == PB_HEAL_MAIN ? name == "Healing Touch" :
+                kind == PB_HEAL_FAST ? name == "Regrowth" : name == "Rejuvenation";
+        case CLASS_SHAMAN:
+            return kind == PB_HEAL_MAIN ? name == "Healing Wave" :
+                kind == PB_HEAL_FAST && name == "Lesser Healing Wave";
+    }
+    return false;
+}
+
+static bool HasHealKinds(uint8 playerClass)
+{
+    return playerClass == CLASS_PRIEST || playerClass == CLASS_DRUID || playerClass == CLASS_SHAMAN;
+}
+
+// Average heal of the spell on the target with the healer's +healing (direct part; HoT ticks too if asked).
+float PartyBotAI::GetHealAmount(Unit const* pTarget, SpellEntry const* pSpell, bool withPeriodic) const
+{
+    float heal = 0.0f;
+    for (uint32 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+    {
+        float const base = float(pSpell->EffectBasePoints[i] + 1) + float(std::max(0, pSpell->EffectDieSides[i] - 1)) / 2.0f;
+        if (pSpell->Effect[i] == SPELL_EFFECT_HEAL)
+            heal += me->SpellHealingBonusDone(pTarget, pSpell, SpellEffectIndex(i), base, HEAL);
+        else if (withPeriodic && pSpell->Effect[i] == SPELL_EFFECT_APPLY_AURA &&
+                 pSpell->EffectApplyAuraName[i] == SPELL_AURA_PERIODIC_HEAL && pSpell->EffectAmplitude[i])
+            heal += (pSpell->GetDuration() / pSpell->EffectAmplitude[i]) *
+                me->SpellHealingBonusDone(pTarget, pSpell, SpellEffectIndex(i), base, DOT);
+    }
+    return heal;
+}
+
+// Missing health + one melee round of every attacker in reach (lands during the cast) - heals other group members
+// are casting on the target now.
+int32 PartyBotAI::GetHealNeed(Unit const* pTarget) const
+{
+    return int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + GetIncomingdamage(pTarget) - GetIncomingHeals(pTarget);
+}
+
+// The weakest castable rank of the kind whose heal covers the need; none covers it: the strongest castable rank.
+// Never a rank under 35% of the strongest rank of the kind the bot knows (task 25/26: no rank-1 spam; out of mana
+// = no cast, mana regenerates). pFloor: heal of the weakest allowed rank (the smallest heal worth casting).
+SpellEntry const* PartyBotAI::SelectHealRank(Unit const* pTarget, uint8 kind, int32 need, float* pFloor) const
+{
+    std::vector<std::pair<float, SpellEntry const*>> ranks;
+    if (kind == PB_HEAL_HOT)
+    {
+        for (auto const pSpell : m_spellListPeriodicHeal)
+            if (IsHealOfKind(me->GetClass(), pSpell, kind))
+                ranks.push_back({ GetHealAmount(pTarget, pSpell, true), pSpell });
+    }
+    else
+    {
+        for (auto const pSpell : m_spellListDirectHeal)
+            if (IsHealOfKind(me->GetClass(), pSpell, kind))
+                ranks.push_back({ GetHealAmount(pTarget, pSpell, false), pSpell });
+    }
+    if (ranks.empty())
+        return nullptr;
+    std::sort(ranks.begin(), ranks.end(), [](std::pair<float, SpellEntry const*> const& a, std::pair<float, SpellEntry const*> const& b)
+    {
+        return a.first < b.first;
+    });
+    float const floor = ranks.back().first * 0.35f;
+    SpellEntry const* pStrongest = nullptr;
+    SpellEntry const* pBest = nullptr;
+    bool floorSet = false;
+    for (auto const& rank : ranks)
+    {
+        if (rank.first < floor)
+            continue;
+        if (pFloor && !floorSet)
+        {
+            *pFloor = rank.first;
+            floorSet = true;
+        }
+        if (!CanTryToCastSpell(pTarget, rank.second))
+            continue;
+        pStrongest = rank.second;
+        if (!pBest && rank.first >= float(need))
+            pBest = rank.second;
+    }
+    return pBest ? pBest : pStrongest;
+}
+
+bool PartyBotAI::CastMainHeal(Unit* pTarget, int32 need)
+{
+    if (!HasHealKinds(me->GetClass()))
+        return HealInjuredTargetDirect(pTarget);
+    if (need <= 0)
+        return false;
+    SpellEntry const* pSpell = SelectHealRank(pTarget, PB_HEAL_MAIN, need);
+    return pSpell && DoCastSpell(pTarget, pSpell) == SPELL_CAST_OK;
+}
+
+// Own-kind HoT (Renew / Rejuvenation) when the target has no heal over time yet (one per target, any healer).
+bool PartyBotAI::CastHealOverTime(Unit* pTarget, int32 need)
+{
+    if (!HasHealKinds(me->GetClass()))
+        return HealInjuredTargetPeriodic(pTarget);
+    if (pTarget->HasAuraType(SPELL_AURA_PERIODIC_HEAL))
+        return false;
+    SpellEntry const* pSpell = SelectHealRank(pTarget, PB_HEAL_HOT, need);
+    return pSpell && DoCastSpell(pTarget, pSpell) == SPELL_CAST_OK;
+}
+
+// 27 (CLASS_RESEARCH 7a): Innervate on a healer under 20% mana (a priest first: most spirit), self included.
+bool PartyBotAI::CastInnervate()
+{
+    SpellEntry const* pInnervate = m_spells.druid.pInnervate;
+    Group* pGroup = me->GetGroup();
+    if (!pInnervate || !me->IsSpellReady(pInnervate))
+        return false;
+    Player* pBest = nullptr;
+    auto const isHealer = [](Player* pMember)
+    {
+        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+            return pAI->m_role == ROLE_HEALER;
+        uint8 const cls = pMember->GetClass(); // the player: any healing class
+        return cls == CLASS_PRIEST || cls == CLASS_DRUID || cls == CLASS_SHAMAN || cls == CLASS_PALADIN;
+    };
+    auto const consider = [&](Player* pMember)
+    {
+        if (!pMember || !pMember->IsAlive() || pMember->GetPowerType() != POWER_MANA || !isHealer(pMember) ||
+            pMember->GetPowerPercent(POWER_MANA) >= 20.0f || pMember->HasAura(pInnervate->Id) ||
+            !pMember->IsInMap(me) || !me->IsWithinDist(pMember, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pMember))
+            return;
+        if (!pBest || (pMember->GetClass() == CLASS_PRIEST && pBest->GetClass() != CLASS_PRIEST) ||
+            (pMember->GetClass() == pBest->GetClass() && pMember->GetPowerPercent(POWER_MANA) < pBest->GetPowerPercent(POWER_MANA)))
+            pBest = pMember;
+    };
+    if (pGroup)
+    {
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            consider(itr->getSource());
+    }
+    else
+        consider(me);
+    if (!pBest || !CanTryToCastSpell(pBest, pInnervate) || DoCastSpell(pBest, pInnervate) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: Innervate on %s (%.0f%% mana)", me->GetName(), pBest->GetName(),
+        pBest->GetPowerPercent(POWER_MANA));
+    return true;
+}
+
+// 27 (task b; kill 23:15-23:21: priests 60-70 Renews on players at 80-90% and 0.6-1.5 heal per mana, druids Regrowth
+// as main heal, all healers out of mana from 2:38-5:32): healer bots heal by need, not by a health line.
+//  1. Nature's Swiftness running: strongest main heal on the most urgent target.
+//  2. Emergency (anyone < 35%, a tank < 50%): dying tank (< 25%) Nature's Swiftness first; druid Swiftmend on a
+//     target with its HoT; else fast heal (Flash Heal / Regrowth / Lesser Healing Wave), main heal if none.
+//  3. Druid: Innervate on a healer under 20% mana. 4. Group heal (Prayer of Healing / Chain Heal).
+//  5. Main heal (weakest rank covering the need) on the neediest target (tanks first, then lowest health) whose
+//     need is 80% of the smallest rank worth casting: no top-ups (5-second rule, mana regenerates meanwhile);
+//     while moving a HoT instead (instant).
+//  6. HoT on a tank being hit that has none.
+// Pets only outside raids. Returns true when a spell went out.
+bool PartyBotAI::UpdateHealerHeals()
+{
+    if (m_role != ROLE_HEALER || !HasHealKinds(me->GetClass()))
+        return false;
+
+    float floor = 0.0f;
+    SelectHealRank(me, PB_HEAL_MAIN, 0, &floor);
+    int32 const worthNeed = int32(floor * PB_HEAL_WORTH_FACTOR);
+    bool const raid = me->GetMap()->IsRaid();
+    PartyBotTankSlotMap const& tankSlots = GetTankSlots();
+
+    Unit* pEmergency = nullptr;
+    uint8 emergencyPrio = 0;
+    int32 emergencyNeed = 0;
+    Unit* pNeedy = nullptr;
+    uint8 needyPrio = 0;
+    int32 needyNeed = 0;
+    Unit* pNeedyPet = nullptr;
+    int32 needyPetNeed = 0;
+    std::vector<Unit*> hitTanks;
+
+    auto const consider = [&](Unit* pUnit, bool pet)
+    {
+        if (!IsValidHealTarget(pUnit, 100.0f))
+            return;
+        float const pct = pUnit->GetHealthPercent();
+        int32 const need = GetHealNeed(pUnit);
+        if (pet)
+        {
+            if (need >= worthNeed && (!pNeedyPet || pct < pNeedyPet->GetHealthPercent()))
+            {
+                pNeedyPet = pUnit;
+                needyPetNeed = need;
+            }
+            return;
+        }
+        bool const tank = GetSlotOf(tankSlots, pUnit) != PB_TANK_SLOT_NONE;
+        uint8 const prio = GetHealPriority(pUnit);
+        if (tank && pct < 95.0f && GetIncomingdamage(pUnit) > 0)
+            hitTanks.push_back(pUnit);
+        if (need <= 0)
+            return;
+        if (pct < PB_HEAL_EMERGENCY_PCT || (tank && pct < PB_HEAL_TANK_EMERGENCY_PCT))
+        {
+            if (!pEmergency || prio > emergencyPrio || (prio == emergencyPrio && pct < pEmergency->GetHealthPercent()))
+            {
+                pEmergency = pUnit;
+                emergencyPrio = prio;
+                emergencyNeed = need;
+            }
+        }
+        if (need >= worthNeed &&
+            (!pNeedy || prio > needyPrio || (prio == needyPrio && pct < pNeedy->GetHealthPercent())))
+        {
+            pNeedy = pUnit;
+            needyPrio = prio;
+            needyNeed = need;
+        }
+    };
+    if (Group* pGroup = me->GetGroup())
+    {
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* pMember = itr->getSource();
+            if (!pMember || !pMember->IsInMap(me))
+                continue;
+            consider(pMember, false);
+            if (!raid)
+                if (Pet* pPet = pMember->GetPet())
+                    consider(pPet, true);
+        }
+    }
+    else
+        consider(me, false);
+
+    // 1. Nature's Swiftness running (cast last tick): the strongest main heal, instant.
+    SpellEntry const* pSwiftness = me->GetClass() == CLASS_DRUID ? m_spells.druid.pNaturesSwiftness :
+        me->GetClass() == CLASS_SHAMAN ? m_spells.shaman.pNaturesSwiftness : nullptr;
+    if (pSwiftness && me->HasAura(pSwiftness->Id))
+        if (Unit* pTarget = pEmergency ? pEmergency : pNeedy)
+            if (SpellEntry const* pSpell = SelectHealRank(pTarget, PB_HEAL_MAIN, INT32_MAX))
+                if (DoCastSpell(pTarget, pSpell) == SPELL_CAST_OK)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: Nature's Swiftness %s on %s (%.0f%%)", me->GetName(),
+                        pSpell->SpellName[0].c_str(), pTarget->GetName(), pTarget->GetHealthPercent());
+                    return true;
+                }
+
+    // 2. Emergency.
+    if (pEmergency)
+    {
+        if (pSwiftness && GetSlotOf(tankSlots, pEmergency) != PB_TANK_SLOT_NONE &&
+            pEmergency->GetHealthPercent() < PB_HEAL_DYING_TANK_PCT && CanTryToCastSpell(me, pSwiftness) &&
+            SelectHealRank(pEmergency, PB_HEAL_MAIN, INT32_MAX) && DoCastSpell(me, pSwiftness) == SPELL_CAST_OK)
+        {
+            // Off the global cooldown: the heal goes out at once (else next tick, step 1).
+            if (SpellEntry const* pSpell = SelectHealRank(pEmergency, PB_HEAL_MAIN, INT32_MAX))
+                DoCastSpell(pEmergency, pSpell);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: Nature's Swiftness for dying tank %s (%.0f%%)", me->GetName(),
+                pEmergency->GetName(), pEmergency->GetHealthPercent());
+            return true;
+        }
+        if (me->GetClass() == CLASS_DRUID && m_spells.druid.pSwiftmend &&
+            pEmergency->GetAura(SPELL_AURA_PERIODIC_HEAL, SPELLFAMILY_DRUID, uint64(0x50)) &&
+            CanTryToCastSpell(pEmergency, m_spells.druid.pSwiftmend) &&
+            DoCastSpell(pEmergency, m_spells.druid.pSwiftmend) == SPELL_CAST_OK)
+            return true;
+        if (SpellEntry const* pSpell = SelectHealRank(pEmergency, PB_HEAL_FAST, emergencyNeed))
+            if (DoCastSpell(pEmergency, pSpell) == SPELL_CAST_OK)
+                return true;
+        if (CastMainHeal(pEmergency, emergencyNeed))
+            return true;
+    }
+
+    // 3. Mana for the healers.
+    if (me->GetClass() == CLASS_DRUID && CastInnervate())
+        return true;
+
+    // 4. Several hurt.
+    if (CastGroupHeal())
+        return true;
+
+    // 5. Main heal by need.
+    Unit* pTarget = pNeedy ? pNeedy : pNeedyPet;
+    int32 const need = pNeedy ? needyNeed : needyPetNeed;
+    if (pTarget)
+    {
+        if (me->IsMoving() && CastHealOverTime(pTarget, need))
+            return true;
+        if (CastMainHeal(pTarget, need))
+            return true;
+    }
+
+    // 6. A tank being hit keeps a heal over time.
+    for (Unit* pTank : hitTanks)
+        if (CastHealOverTime(pTank, INT32_MAX))
+            return true;
+
+    return false;
+}
+
+// 27: an own heal in its last 0.5 s that would now mostly overheal (others healed the target meanwhile).
+// Never a group heal: Prayer of Healing targets the priest, Chain Heal jumps on to others.
+bool PartyBotAI::IsHealCastWasted(Spell const* pSpell) const
+{
+    std::string const& name = pSpell->m_spellInfo->SpellName[0];
+    if (name == "Prayer of Healing" || name == "Chain Heal" || name == "Tranquility")
+        return false;
+    Unit* pTarget = me->GetMap()->GetUnit(pSpell->m_targets.getUnitTargetGuid());
+    if (!pTarget)
+        return false;
+    if (pTarget->GetHealth() == pTarget->GetMaxHealth())
+        return true;
+    if (m_role != ROLE_HEALER || !HasHealKinds(me->GetClass()) || pSpell->GetCastedTime() > 500)
+        return false;
+    float const amount = GetHealAmount(pTarget, pSpell->m_spellInfo, false);
+    return amount > 0.0f && float(GetHealNeed(pTarget)) < amount * PB_HEAL_CANCEL_FACTOR;
 }
 
 // 23 (user 2026-11-15): the last few hits a bot took, for the death log (which spell, from whom, how much).
@@ -5959,6 +6323,10 @@ bool PartyBotAI::CheckForDispelTargets()
     if (me->GetShapeshiftForm() != FORM_NONE)
         return false;
 
+    // 27 (CLASS_RESEARCH 6a): healers heal first while anyone is below 35%.
+    if (m_role == ROLE_HEALER && SelectHealTarget(PB_HEAL_EMERGENCY_PCT, PB_HEAL_EMERGENCY_PCT))
+        return false;
+
     switch (me->GetClass())
     {
         case CLASS_PALADIN:
@@ -6322,8 +6690,8 @@ void PartyBotAI::UpdateOutOfCombatAI_Shaman()
             return;
     }
 
-    if (m_role == ROLE_HEALER &&
-        FindAndHealInjuredAlly())
+    // 27: same need rules as in combat (a healer without threat runs this while the raid fights).
+    if (UpdateHealerHeals())
         return;
 
     if (me->GetVictim())
@@ -6409,13 +6777,7 @@ void PartyBotAI::UpdateInCombatAI_Shaman()
 
     if (GetRole() == ROLE_HEALER)
     {
-        if (CastGroupHeal())
-            return;
-
-        if (FindAndHealInjuredAlly(50.0f, 90.0f))
-            return;
-
-        if (FindAndPreHealTarget())
+        if (UpdateHealerHeals()) // 27
             return;
     }
     else if (me->GetHealthPercent() < 20.0f)
@@ -10010,7 +10372,7 @@ bool PartyBotAI::UpdateHealJob()
         if (!pTank || !pTank->IsPlayer() || !pTank->IsAlive() || pTank->GetHealthPercent() >= 95.0f ||
             !me->IsWithinDist(pTank, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pTank))
             return false;
-        return HealInjuredTargetDirect(pTank);
+        return CastMainHeal(pTank, GetHealNeed(pTank)); // 27: main heal by need
     }
     Player* pBombed = nullptr;
     if (Group* pGroup = me->GetGroup())
@@ -10022,9 +10384,9 @@ bool PartyBotAI::UpdateHealJob()
                     pBombed = pMember;
     if (!pBombed)
         return false;
-    if (!pBombed->HasAuraType(SPELL_AURA_PERIODIC_HEAL) && HealInjuredTargetPeriodic(pBombed))
+    if (CastHealOverTime(pBombed, INT32_MAX)) // 27: own-kind HoT / main heal by need
         return true;
-    return pBombed->GetHealthPercent() < 90.0f && HealInjuredTargetDirect(pBombed);
+    return pBombed->GetHealthPercent() < 90.0f && CastMainHeal(pBombed, GetHealNeed(pBombed));
 }
 
 // 23 (user 2026-11-15, Vael kill 01:16:30: Cleave from the off-tank killed 5 melee; the bombed main tank's
@@ -11867,8 +12229,8 @@ void PartyBotAI::UpdateOutOfCombatAI_Priest()
         m_isBuffing = false;
     }
 
-    if (m_role == ROLE_HEALER &&
-        FindAndHealInjuredAlly())
+    // 27: same need rules as in combat (a healer without threat runs this while the raid fights).
+    if (UpdateHealerHeals())
         return;
 
     if (me->GetVictim())
@@ -11938,21 +12300,23 @@ void PartyBotAI::UpdateInCombatAI_Priest()
             }
         }
 
-        if (CastGroupHeal())
-            return;
-
-        // Direct heal more seriously injured.
-        if (Unit* pTarget = SelectHealTarget(60.0f, 80.0f))
-            if (HealInjuredTargetDirect(pTarget))
+        if (GetRole() == ROLE_HEALER)
+        {
+            if (UpdateHealerHeals()) // 27
                 return;
+        }
+        else
+        {
+            // Direct heal more seriously injured.
+            if (Unit* pTarget = SelectHealTarget(60.0f, 80.0f))
+                if (HealInjuredTargetDirect(pTarget))
+                    return;
 
-        // Apply HoT aura for small injuries.
-        if (Unit* pTarget = SelectPeriodicHealTarget(80.0f, 90.0f))
-            if (HealInjuredTargetPeriodic(pTarget))
-                return;
-
-        if (GetRole() == ROLE_HEALER && FindAndPreHealTarget())
-            return;
+            // Apply HoT aura for small injuries.
+            if (Unit* pTarget = SelectPeriodicHealTarget(80.0f, 90.0f))
+                if (HealInjuredTargetPeriodic(pTarget))
+                    return;
+        }
     }
     else if (Unit* pVictim = me->GetVictim())
     {
@@ -13070,8 +13434,9 @@ void PartyBotAI::UpdateOutOfCombatAI_Druid()
         if (EnterCombatDruidForm())
             return;
 
-        if ((me->GetPowerPercent(POWER_MANA) > 80.0f) &&
-            FindAndHealInjuredAlly())
+        // 27: healers by need (also while the raid fights and this druid has no threat yet); others as before.
+        if (GetRole() == ROLE_HEALER ? UpdateHealerHeals() :
+            (me->GetPowerPercent(POWER_MANA) > 80.0f && FindAndHealInjuredAlly()))
             return;
     }
     else if (me->GetShapeshiftForm() == FORM_CAT)
@@ -13116,39 +13481,41 @@ void PartyBotAI::UpdateInCombatAI_Druid()
             }
         }
 
-        if (CastGroupHeal())
-            return;
-
-        // Prioritize applying HoTs.
-        if (Unit* pTarget = SelectPeriodicHealTarget(80.0f, 90.0f))
-            if (HealInjuredTargetPeriodic(pTarget))
-                return;
-
-        // Direct heal: Swiftmend first (instant) when the target has a druid's Rejuvenation or
-        // Regrowth (same check as the core's Swiftmend script).
-        if (Unit* pTarget = SelectHealTarget(60.0f, 70.0f))
+        if (GetRole() == ROLE_HEALER)
         {
-            if (m_spells.druid.pSwiftmend &&
-                pTarget->GetAura(SPELL_AURA_PERIODIC_HEAL, SPELLFAMILY_DRUID, uint64(0x50)) &&
-                CanTryToCastSpell(pTarget, m_spells.druid.pSwiftmend) &&
-                DoCastSpell(pTarget, m_spells.druid.pSwiftmend) == SPELL_CAST_OK)
-                return;
-
-            if (HealInjuredTargetDirect(pTarget))
+            if (UpdateHealerHeals()) // 27: also Swiftmend and Innervate
                 return;
         }
-
-        if (m_spells.druid.pInnervate &&
-           (me->GetHealthPercent() > 40.0f) &&
-           (me->GetPowerPercent(POWER_MANA) < 10.0f) &&
-            CanTryToCastSpell(me, m_spells.druid.pInnervate))
+        else
         {
-            if (DoCastSpell(me, m_spells.druid.pInnervate) == SPELL_CAST_OK)
-                return;
-        }
+            // Prioritize applying HoTs.
+            if (Unit* pTarget = SelectPeriodicHealTarget(80.0f, 90.0f))
+                if (HealInjuredTargetPeriodic(pTarget))
+                    return;
 
-        if (GetRole() == ROLE_HEALER && FindAndPreHealTarget())
-            return;
+            // Direct heal: Swiftmend first (instant) when the target has a druid's Rejuvenation or
+            // Regrowth (same check as the core's Swiftmend script).
+            if (Unit* pTarget = SelectHealTarget(60.0f, 70.0f))
+            {
+                if (m_spells.druid.pSwiftmend &&
+                    pTarget->GetAura(SPELL_AURA_PERIODIC_HEAL, SPELLFAMILY_DRUID, uint64(0x50)) &&
+                    CanTryToCastSpell(pTarget, m_spells.druid.pSwiftmend) &&
+                    DoCastSpell(pTarget, m_spells.druid.pSwiftmend) == SPELL_CAST_OK)
+                    return;
+
+                if (HealInjuredTargetDirect(pTarget))
+                    return;
+            }
+
+            if (m_spells.druid.pInnervate &&
+               (me->GetHealthPercent() > 40.0f) &&
+               (me->GetPowerPercent(POWER_MANA) < 10.0f) &&
+                CanTryToCastSpell(me, m_spells.druid.pInnervate))
+            {
+                if (DoCastSpell(me, m_spells.druid.pInnervate) == SPELL_CAST_OK)
+                    return;
+            }
+        }
 
         if (EnterCombatDruidForm())
             return;

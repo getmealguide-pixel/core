@@ -85,8 +85,10 @@ struct PartyBotFightStats
     uint32 lastMana = 0;
     uint64 damage = 0;                   // effective (no overkill), own
     uint64 petDamage = 0;                // pet, totem, possessed creature
-    uint64 heal = 0;                     // effective
+    uint64 heal = 0;                     // effective (27: HoT ticks and priest shield absorbs included)
     uint64 overheal = 0;
+    uint64 absorb = 0;                   // 27: part of heal prevented by priest shields
+    std::map<std::string, std::pair<uint64, uint64>> healBySpell; // 27: spell name -> effective, overheal
     uint64 manaSpent = 0;
     std::vector<std::string> deaths;     // "m:ss killer (last hit)"
     std::map<std::string, uint64> taken; // damage taken by spell name ("melee"), no overkill
@@ -297,7 +299,7 @@ public:
     void UpdateFightReport();                    // every tick: raid fight start/end, this bot's time buckets
     void CountFightCast(uint32 spellId);
     void OnDamageDone(Unit* pVictim, uint32 damage, bool byPet) override;
-    void OnHealDone(Unit* pVictim, uint32 amount, int32 gain) override;
+    void OnHealDone(Unit* pVictim, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb) override;
     void SaveFightLineOnRemoval();               // bot removed mid-fight: its line stays in the report
     std::string BuildFightLine(uint64& damage, uint64& heal, uint64& overheal, std::map<std::string, uint64>& taken) const;
     void EvaluateFight(PartyBotFightRecord& rec, uint32 now);
@@ -338,7 +340,16 @@ public:
     void UpdateDiagnostics();
     void LogBossVictims();                        // every tick: boss victim changes (first live bot logs)
     void LogUnhealableAllies();                  // healer: hurt allies out of reach or sight
-    bool CastGroupHeal();                        // healer: Prayer of Healing / Chain Heal / Tranquility when several are hurt
+    bool CastGroupHeal();                        // healer: Prayer of Healing / Chain Heal when several are hurt
+    // 27 healer model (task b): heal by need with per-class spell kinds (main, fast, HoT).
+    bool UpdateHealerHeals();                    // healer bots (priest, druid, shaman): one heal decision per tick
+    SpellEntry const* SelectHealRank(Unit const* pTarget, uint8 kind, int32 need, float* pFloor = nullptr) const;
+    float GetHealAmount(Unit const* pTarget, SpellEntry const* pSpell, bool withPeriodic) const;
+    int32 GetHealNeed(Unit const* pTarget) const;
+    bool CastMainHeal(Unit* pTarget, int32 need);
+    bool CastHealOverTime(Unit* pTarget, int32 need);
+    bool CastInnervate();
+    bool IsHealCastWasted(Spell const* pSpell) const; // healer: own heal would mostly overheal (cancel it)
     void CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers) const;
     PartyBotGroundDanger const* GetGroundDangerAt(std::vector<PartyBotGroundDanger> const& dangers,
         float x, float y, float z, float margin) const;

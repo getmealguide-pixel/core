@@ -47,6 +47,15 @@ void PlayerBotAI::UpdateAI(uint32 const diff)
         me->GetSession()->HandleMoveWorldportAck();
 }
 
+void PlayerBotAI::ReportHeal(Unit* pHealer, Unit* pVictim, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb)
+{
+    if (!pHealer)
+        return;
+    if (Player* pBot = pHealer->GetCharmerOrOwnerPlayerOrPlayerItself())
+        if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(pBot->AI()))
+            pBotAI->OnHealDone(pVictim, pSpell, amount, gain, absorb);
+}
+
 void PlayerBotAI::Remove()
 {
     if (me)

@@ -20,6 +20,7 @@
  */
 
 #include "Common.h"
+#include "PlayerBotAI.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "Opcodes.h"
@@ -6071,6 +6072,8 @@ void Aura::PeriodicTick(SpellEntry const* sProto, AuraType auraType, uint32 data
                 uint32 procVictim = PROC_FLAG_TAKE_HARMFUL_PERIODIC;
                 uint32 procEx = PROC_EX_NORMAL_HIT | PROC_EX_PERIODIC_POSITIVE;
                 pCaster->ProcDamageAndSpell(ProcSystemArguments(target, procAttacker, procVictim, procEx, 1, pdamage, BASE_ATTACK, spellProto));
+                // Project 27: a tick on a full target is all overheal in the bot fight report.
+                PlayerBotAI::ReportHeal(pCaster, target, spellProto, pdamage, 0);
                 return;
             }
 
@@ -6078,6 +6081,8 @@ void Aura::PeriodicTick(SpellEntry const* sProto, AuraType auraType, uint32 data
                               GetCasterGuid().GetString().c_str(), target->GetGuidStr().c_str(), pdamage, GetId());
 
             int32 gain = target->ModifyHealth(pdamage);
+            // Project 27: HoT ticks (Renew, Rejuvenation, Regrowth) in the bot fight report (they skip DealHeal).
+            PlayerBotAI::ReportHeal(pCaster, target, spellProto, pdamage, gain);
             SpellPeriodicAuraLogInfo pInfo(this, pdamage, 0, 0, 0.0f);
             target->SendPeriodicAuraLog(&pInfo);
 

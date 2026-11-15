@@ -445,6 +445,7 @@ public:
             SpellEntry const* pManaTideTotem;
             SpellEntry const* pChainHeal;
             SpellEntry const* pWeaponBuff;
+            SpellEntry const* pNaturesSwiftness;     // 27: dying tank -> instant Healing Wave
         } shaman;
         struct
         {
