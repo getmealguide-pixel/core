@@ -2037,6 +2037,33 @@ int32 CombatBotBaseAI::GetIncomingdamage(Unit const* pTarget) const
     return damage;
 }
 
+// 26 (fight report 2026-11-15 15:51: healers 45-61% overheal, out of mana after 1-2 min, then only rank 1
+// heals left): direct heals other group members are casting on the target right now (base amount plus their
+// +healing), so the healers do not all land on the same player.
+int32 CombatBotBaseAI::GetIncomingHeals(Unit const* pTarget) const
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return 0;
+    int32 heals = 0;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == me || !pMember->IsInMap(me))
+            continue;
+        Spell const* pSpell = pMember->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        if (!pSpell || pSpell->getState() != SPELL_STATE_PREPARING ||
+            pSpell->m_targets.getUnitTargetGuid() != pTarget->GetObjectGuid())
+            continue;
+        SpellEntry const* pInfo = pSpell->m_spellInfo;
+        for (uint32 i = 0; i < MAX_SPELL_EFFECTS; i++)
+            if (pInfo->Effect[i] == SPELL_EFFECT_HEAL)
+                heals += int32(pMember->SpellHealingBonusDone(pTarget, pInfo, SpellEffectIndex(i),
+                    float(pInfo->EffectBasePoints[i] + 1), HEAL));
+    }
+    return heals;
+}
+
 bool CombatBotBaseAI::HealInjuredTarget(Unit* pTarget)
 {
     // Put a HoT on the target if only missing a little health.
@@ -2070,7 +2097,11 @@ bool CombatBotBaseAI::HealInjuredTargetPeriodic(Unit* pTarget)
 bool CombatBotBaseAI::HealInjuredTargetDirect(Unit* pTarget)
 {
     // 25: the heal lands after its cast: count the melee damage coming in meanwhile.
-    int32 const need = int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + GetIncomingdamage(pTarget);
+    // 26: minus the heals other healers are casting on it already (nothing left to cover: no cast).
+    int32 const need = int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + GetIncomingdamage(pTarget) -
+        GetIncomingHeals(pTarget);
+    if (need <= 0)
+        return false;
     if (SpellEntry const* pHealSpell = SelectMostEfficientHealingSpell(pTarget, need, m_spellListDirectHeal))
         if (DoCastSpell(pTarget, pHealSpell) == SPELL_CAST_OK)
             return true;
@@ -2080,11 +2111,15 @@ bool CombatBotBaseAI::HealInjuredTargetDirect(Unit* pTarget)
 
 bool CombatBotBaseAI::IsValidHealTarget(Unit const* pTarget, float healthPercent) const
 {
-    return (pTarget->GetHealthPercent() < healthPercent) &&
+    if (!((pTarget->GetHealthPercent() < healthPercent) &&
             !IsDoomedToDie(pTarget) &&
             me->IsValidHelpfulTarget(pTarget) &&
             me->IsWithinLOSInMap(pTarget) &&
-            me->IsWithinDist(pTarget, HEAL_TARGET_RANGE);
+            me->IsWithinDist(pTarget, HEAL_TARGET_RANGE)))
+        return false;
+    // 26: heals already on their way count as health (another healer covers this one).
+    int32 const incoming = GetIncomingHeals(pTarget);
+    return !incoming || (float(pTarget->GetHealth()) + incoming) * 100.0f / pTarget->GetMaxHealth() < healthPercent;
 }
 
 Unit* CombatBotBaseAI::SelectHealTarget(float selfHealPercent, float groupHealPercent) const

@@ -138,6 +138,7 @@ public:
     template <class T>
     SpellEntry const* SelectMostEfficientHealingSpell(Unit const* pTarget, int32 missingHealth, std::set<SpellEntry const*, T>& spellList) const;
     int32 GetIncomingdamage(Unit const* pTarget) const;
+    int32 GetIncomingHeals(Unit const* pTarget) const; // 26: heals other group members are casting on it now
     bool AreOthersOnSameTarget(ObjectGuid guid, bool checkMelee = true, bool checkSpells = true) const;
 
     SpellCastResult DoCastSpell(Unit* pTarget, SpellEntry const* pSpellEntry);

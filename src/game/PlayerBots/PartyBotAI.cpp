@@ -231,6 +231,9 @@ enum PartyBotSpells
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
 #define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
+#define PB_CLEAVE_RANGE 12.0f        // 26: a non-boss enemy's front cleave reaches group members this close to it
+#define PB_CLEAVE_CONE (60.0f * M_PI_F / 180.0f) // 26: ... within this angle of its facing
+#define PB_CLEAVE_MOVE_MS 3000       // 26: one step around an enemy per this time (no dancing)
 #define PB_DEATH_LOG_HITS 4          // 23: hits kept for the death log
 #define PB_FIGHT_EVAL_MS 200         // 26: raid fight start/end checked this often
 #define PB_FIGHT_QUIET_MS 5000       // 26: fight over once no live member fought this long (combat ends ~5 s after the last hit)
@@ -1883,6 +1886,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_block = PB_BLOCK_TANK_CLEAR;
         return;
     }
+    // 26: adds turned away from the raid (tank) and melee out of their front (cleave); fighting goes on.
+    UpdateCleavePosition();
 
     // The group is fighting (a member within 50 yd is attacked) but this bot is not hit yet:
     // it joins the fight or heals instead of sitting down or buffing; a sitting bot stands up.
@@ -2500,6 +2505,8 @@ void PartyBotAI::UpdateFightReport()
     }
     uint32 const slice = WorldTimer::getMSTimeDiff(m_fight.lastTickMs, now);
     m_fight.lastTickMs = now;
+    if (m_role == ROLE_TANK && me->IsAlive())
+        m_fight.tankSlot = GetSlotOf(GetTankSlots(), me);
 
     Unit* pVictim = me->GetVictim();
     PartyBotFightState state;
@@ -2650,12 +2657,8 @@ std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& ove
     std::ostringstream out;
     out << me->GetName() << ' ' << (me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) ? classNames[me->GetClass()] : "?") << ' '
         << (m_role == ROLE_TANK ? "tank" : m_role == ROLE_HEALER ? "healer" : m_role == ROLE_MELEE_DPS ? "melee" : m_role == ROLE_RANGE_DPS ? "ranged" : "?");
-    if (m_role == ROLE_TANK)
-    {
-        uint8 const slot = GetSlotOf(GetTankSlots(), me);
-        if (slot != PB_TANK_SLOT_NONE)
-            out << ' ' << GetTankSlotName(slot);
-    }
+    if (m_role == ROLE_TANK && m_fight.tankSlot != PB_TANK_SLOT_NONE)
+        out << ' ' << GetTankSlotName(m_fight.tankSlot);
     if (m_fight.joinedAfterMs > 3000)
         out << " (joined at " << FormatFightTime(m_fight.joinedAfterMs) << ')';
 
@@ -9487,6 +9490,12 @@ bool PartyBotAI::UpdateThreatCap()
         EndThreatCap("attack order on the boss");
         return false;
     }
+    // 26: Razorgore while his eggs stand is possessed and fights adds (no tank): no hold in the egg phase.
+    if (IsUntouchableRazorgore(pBoss))
+    {
+        EndThreatCap("Razorgore's eggs stand");
+        return false;
+    }
 
     float myThreat = pBoss->GetThreatManager().getThreat(me);
     for (Aura const* pAura : pBoss->GetAurasByType(SPELL_AURA_PERIODIC_DAMAGE))
@@ -9514,7 +9523,16 @@ bool PartyBotAI::UpdateThreatCap()
             backupName = pUnit->GetName();
         }
     }
-    float const reference = backup > 0.0f ? backup : anyTank;
+    // 26 (Razorgore 15:56: the main tank has 1,000,000 threat; while Conflagration holds him the boss is on an
+    // off-tank and the damage dealers must stay under that off-tank too): never above the threat of the tank
+    // the boss hits now.
+    float reference = backup > 0.0f ? backup : anyTank;
+    if (GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    {
+        float const holderThreat = pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder));
+        if (holderThreat > 0.0f && holderThreat < reference)
+            reference = holderThreat;
+    }
     bool const capOn = mode == PB_THREAT_CAP;
     if (capOn && reference <= 0.0f)
     {
@@ -9977,6 +9995,74 @@ bool PartyBotAI::UpdateBossTankDistance()
             pTank->GetName(), GetLogName(pBoss).c_str());
     }
     return false;
+}
+
+// 26 (user 2026-11-15 Razorgore: "the tank stands inside the raid with the dragonspawn, 10 cleaves per 4 s on the
+// raid"): a non-boss enemy faces the tank it hits and cleaves its front. A tank holding one in melee reach steps
+// around it to the side away from the ranged/healers standing in its front (within PB_CLEAVE_RANGE, PB_CLEAVE_CONE),
+// so the enemy turns its back to them; a melee damage dealer in the front of an enemy that hits someone else steps
+// behind it. Same distance from the enemy (melee reach kept), same floor, enemy in sight; one step per
+// PB_CLEAVE_MOVE_MS. Bosses keep their own rules (spots, UpdateBossTankDistance).
+void PartyBotAI::UpdateCleavePosition()
+{
+    if ((m_role != ROLE_TANK && m_role != ROLE_MELEE_DPS) || !me->IsInCombat() || me->IsMoving() ||
+        me->IsNonMeleeSpellCasted(false, false, true))
+        return;
+    Unit* pVictim = me->GetVictim();
+    if (!pVictim || !pVictim->IsAlive() || IsBossTarget(pVictim) || !me->CanReachWithMeleeAutoAttack(pVictim) ||
+        !pVictim->GetVictim())
+        return;
+    if (m_cleaveMoveTime && WorldTimer::getMSTimeDiffToNow(m_cleaveMoveTime) < PB_CLEAVE_MOVE_MS)
+        return;
+    float const vx = pVictim->GetPositionX(), vy = pVictim->GetPositionY();
+    float const facing = pVictim->GetOrientation();
+    auto const inFront = [&](WorldObject const* pObj)
+    {
+        return std::fabs(std::remainder(pVictim->GetAngle(pObj) - facing, 2.0f * M_PI_F)) <= PB_CLEAVE_CONE;
+    };
+    float angle;
+    char const* why;
+    if (m_role == ROLE_TANK)
+    {
+        if (pVictim->GetVictim() != me)
+            return;
+        float sx = 0.0f, sy = 0.0f;
+        uint32 count = 0;
+        if (Group* pGroup = me->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != me && pMember->IsAlive() && pMember->IsInMap(me))
+                        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                            if ((pAI->m_role == ROLE_HEALER || pAI->m_role == ROLE_RANGE_DPS) &&
+                                pVictim->GetDistance2d(pMember) <= PB_CLEAVE_RANGE && inFront(pMember))
+                            {
+                                sx += pMember->GetPositionX();
+                                sy += pMember->GetPositionY();
+                                ++count;
+                            }
+        if (!count)
+            return;
+        angle = std::atan2(vy - sy / count, vx - sx / count); // from their middle through the enemy, beyond it
+        why = "ranged/healers in its front";
+    }
+    else
+    {
+        if (pVictim->GetVictim() == me || !inFront(me))
+            return;
+        angle = facing + M_PI_F; // behind it
+        why = "melee in its front";
+    }
+    float const radius = std::max(1.0f, std::min(me->GetDistance2d(vx, vy),
+        me->GetCombatReachToTarget(pVictim, false, 0.0f, true) - PB_MELEE_STEP_IN_MARGIN));
+    float const x = vx + radius * std::cos(angle), y = vy + radius * std::sin(angle);
+    float z = me->GetPositionZ();
+    me->UpdateAllowedPositionZ(x, y, z);
+    m_cleaveMoveTime = WorldTimer::getMSTime();
+    if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pVictim->IsWithinLOS(x, y, z))
+        return;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %s faces %s, %s: steps %.1f yd around it", me->GetName(),
+        GetLogName(pVictim).c_str(), pVictim->GetVictim()->GetName(), why, me->GetDistance2d(x, y));
+    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
 }
 
 // Melee on its role spot: a target near the spot (PB_MELEE_LEASH) but out of melee reach is
@@ -12621,14 +12707,19 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
             }
         }
 
-        if (me->GetComboPoints() > 4)
+        // 26 (fight report 15:51: 1 Eviscerate and 1-2 Slice and Dice in 376 s; 21 target switches and dying adds
+        // lost the points): raids: Slice and Dice from 2 points, Eviscerate at 5 or from 3 on a target under 25%.
+        SpellAuraHolder const* pSnD = m_spells.rogue.pSliceAndDice ? me->GetSpellAuraHolder(m_spells.rogue.pSliceAndDice->Id) : nullptr;
+        bool const snDLow = m_spells.rogue.pSliceAndDice && (!pSnD || pSnD->GetAuraDuration() < 3000) &&
+            pVictim->GetHealthPercent() > 10.0f;
+        uint8 const comboPoints = me->GetComboPoints();
+        if (comboPoints > 4 || (me->GetMap()->IsRaid() &&
+           ((snDLow && comboPoints >= 2) || (comboPoints >= 3 && pVictim->GetHealthPercent() < 25.0f))))
         {
             std::vector<SpellEntry const*> vSpells;
 
             // Give priority to Slice and Dice over other finishing moves.
-            SpellAuraHolder const* pSnD = m_spells.rogue.pSliceAndDice ? me->GetSpellAuraHolder(m_spells.rogue.pSliceAndDice->Id) : nullptr;
-            if (m_spells.rogue.pSliceAndDice && (!pSnD || pSnD->GetAuraDuration() < 3000) &&
-                pVictim->GetHealthPercent() > 10.0f)
+            if (snDLow)
                 vSpells.push_back(m_spells.rogue.pSliceAndDice);
             else if (me->GetMap()->IsRaid() && m_spells.rogue.pEviscerate)
                 vSpells.push_back(m_spells.rogue.pEviscerate); // 25: raids: Eviscerate (no random Kidney/Expose/Rupture)

@@ -71,6 +71,7 @@ struct PartyBotFightStats
     uint32 startMs = 0;                  // raid fight start (ms)
     uint32 joinedAfterMs = 0;            // counted from this long after the fight start
     uint32 lastTickMs = 0;
+    uint8 tankSlot = 0;                  // last slot held alive in the fight (PB_TANK_SLOT_NONE = 0)
     uint32 stateMs[PB_FS_COUNT] = {};
     uint32 blockMs[PB_BLOCK_COUNT] = {};
     std::map<uint32, uint32> casts;      // spell id -> casts started
@@ -289,6 +290,8 @@ public:
 
     void WakeUp();
     Player* SelectThornsTarget() const;          // 26: tanks and melee only
+    void UpdateCleavePosition();                 // 26: adds turned away from the raid, melee behind them
+    uint32 m_cleaveMoveTime = 0;                 // 26: last step around an enemy (ms)
     // 26 fight report (PlayerBots.log [Fight], one block per raid fight).
     void UpdateFightReport();                    // every tick: raid fight start/end, this bot's time buckets
     void CountFightCast(uint32 spellId);
