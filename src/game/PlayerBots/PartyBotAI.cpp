@@ -2766,6 +2766,10 @@ std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& ove
             out << (i ? ", " : " ") << spells[i].second << ' ' << FormatFightAmount(amounts.first) << " ("
                 << (amounts.first + amounts.second ? amounts.second * 100 / (amounts.first + amounts.second) : 0) << "% over)";
         }
+        uint64 const healOthers = m_fight.heal - m_fight.healTanks, overOthers = m_fight.overheal - m_fight.overhealTanks;
+        out << " | on tanks " << FormatFightAmount(m_fight.healTanks) << " (" << (m_fight.healTanks + m_fight.overhealTanks ?
+            m_fight.overhealTanks * 100 / (m_fight.healTanks + m_fight.overhealTanks) : 0) << "% over), others "
+            << FormatFightAmount(healOthers) << " (" << (healOthers + overOthers ? overOthers * 100 / (healOthers + overOthers) : 0) << "% over)";
     }
     if (!m_fight.taken.empty())
     {
@@ -2817,7 +2821,7 @@ void PartyBotAI::OnDamageDone(Unit* /*pVictim*/, uint32 damage, bool byPet)
         m_fight.damage += damage;
 }
 
-void PartyBotAI::OnHealDone(Unit* /*pVictim*/, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb)
+void PartyBotAI::OnHealDone(Unit* pVictim, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb)
 {
     if (!m_fight.fightId)
         return;
@@ -2825,6 +2829,11 @@ void PartyBotAI::OnHealDone(Unit* /*pVictim*/, SpellEntry const* pSpell, uint32 
     uint32 const over = amount > effective ? amount - effective : 0;
     m_fight.heal += effective;
     m_fight.overheal += over;
+    if (pVictim && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
+    {
+        m_fight.healTanks += effective;
+        m_fight.overhealTanks += over;
+    }
     if (absorb)
         m_fight.absorb += effective;
     // 27: per spell (all ranks), to judge spell and rank choice.
@@ -5198,10 +5207,16 @@ float PartyBotAI::GetHealAmount(Unit const* pTarget, SpellEntry const* pSpell, b
 }
 
 // Missing health + one melee round of every attacker in reach (lands during the cast) - heals other group members
-// are casting on the target now.
+// are casting on the target now. 27 (kill 23:45: priests 50-62% overheal on Greater Heal, out of mana from 2:07):
+// the melee round after the target's armor (raw weapon damage made tank needs 2-3x too big -> top ranks).
 int32 PartyBotAI::GetHealNeed(Unit const* pTarget) const
 {
-    return int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + GetIncomingdamage(pTarget) - GetIncomingHeals(pTarget);
+    float incoming = 0.0f;
+    for (auto const& pAttacker : pTarget->GetAttackers())
+        if (pAttacker->CanReachWithMeleeAutoAttack(pTarget))
+            incoming += pAttacker->CalcArmorReducedDamage(pTarget,
+                uint32((pAttacker->GetFloatValue(UNIT_FIELD_MINDAMAGE) + pAttacker->GetFloatValue(UNIT_FIELD_MAXDAMAGE)) / 2));
+    return int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + int32(incoming) - GetIncomingHeals(pTarget);
 }
 
 // The weakest castable rank of the kind whose heal covers the need; none covers it: the strongest castable rank.

@@ -89,6 +89,8 @@ struct PartyBotFightStats
     uint64 overheal = 0;
     uint64 absorb = 0;                   // 27: part of heal prevented by priest shields
     std::map<std::string, std::pair<uint64, uint64>> healBySpell; // 27: spell name -> effective, overheal
+    uint64 healTanks = 0;                // 27: effective healing on tank-slot players
+    uint64 overhealTanks = 0;
     uint64 manaSpent = 0;
     std::vector<std::string> deaths;     // "m:ss killer (last hit)"
     std::map<std::string, uint64> taken; // damage taken by spell name ("melee"), no overkill
