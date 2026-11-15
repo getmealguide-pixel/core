@@ -162,10 +162,13 @@ struct PartyBotBossProfile
     std::vector<PartyBotSpot> spots;
     std::vector<std::string> notes;
     std::vector<std::pair<uint32, uint32>> resetData; // 23: instance data <type> <value> set by .partybot boss reset
+    uint8 healTank = 0;                   // 23: healers that heal only the boss's target (priests first)
+    uint8 healBomb = 0;                   // 23: healers that heal only bombed players (druids first)
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
 enum PartyBotConsumeMode : uint8 { PB_CONSUMES_AUTO, PB_CONSUMES_FULL, PB_CONSUMES_NOFLASK, PB_CONSUMES_OFF };
+enum PartyBotHealJob : uint8 { PB_HEAL_JOB_NONE, PB_HEAL_JOB_RAID, PB_HEAL_JOB_TANK, PB_HEAL_JOB_BOMB };
 
 struct PlayerPremadeSpecTemplate;
 
@@ -538,6 +541,12 @@ public:
     void RemoveConsumes();
     bool UpdateConsumes();
     bool IsWarlockInGroup() const;
+    void SetHealJob(uint8 job) { m_healJob = job; }
+    bool UpdateHealJob();                          // 23: tank / bomb healer jobs (boss profile heal line)
+    bool UpdateBossTankDistance();                 // 23: melee + non-target tanks keep PB_TANK_CLEAR_DIST from the boss's target
+    uint8 m_healJob = PB_HEAL_JOB_NONE;
+    ObjectGuid m_healJobBossGuid;
+    uint32 m_tankDistNoPlaceTime = 0;
     std::vector<uint32> m_consumeQueue;           // items still to use (flask, elixirs)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);

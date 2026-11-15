@@ -218,6 +218,8 @@ enum PartyBotSpells
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
+#define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
+#define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
 #define PB_DEATH_LOG_HITS 4          // 23: hits kept for the death log
 #define PB_OT_HOLD_HIGH 0.9f         // 23: off-tank stops attacking at this share of the holding tank's boss threat
 #define PB_OT_HOLD_LOW 0.8f          // 23: ... and attacks again below this share
@@ -1773,6 +1775,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (UpdateOffTankDelay())
         return;
     if (UpdateOffTankThreatHold())
+        return;
+    if (UpdateBossTankDistance())
         return;
 
     // The group is fighting (a member within 50 yd is attacked) but this bot is not hit yet:
@@ -4466,6 +4470,9 @@ uint8 PartyBotAI::GetHealPriority(Unit const* pUnit) const
 {
     if (pUnit->GetTypeId() != TYPEID_PLAYER || !me->GetGroup())
         return 0;
+    // 23: with tank healers assigned, raid healers give tanks no priority until they drop below 50%.
+    if (m_healJob == PB_HEAL_JOB_RAID && pUnit->GetHealthPercent() >= PB_URGENT_HEAL_PCT && HasActiveBossProfile(m_leaderGuid))
+        return 0;
 
     switch (GetSlotOf(GetTankSlots(), pUnit))
     {
@@ -5354,6 +5361,9 @@ void PartyBotAI::UpdateInCombatAI()
         }
     }
 
+    if (UpdateHealJob())
+        return;
+
     switch (me->GetClass())
     {
         case CLASS_PALADIN:
@@ -6193,6 +6203,24 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("pull needs tank <seconds>, hostile <seconds> or none");
         }
+        else if (key == "heal")
+        {
+            // heal tank <n> bomb <n>
+            std::string word;
+            uint32 count = 0;
+            bool ok = true;
+            while (in >> word)
+            {
+                if (!(in >> count) || count > 10 || (word != "tank" && word != "bomb"))
+                {
+                    ok = false;
+                    break;
+                }
+                (word == "tank" ? profile.healTank : profile.healBomb) = uint8(count);
+            }
+            if (!ok)
+                problem("heal needs tank <0-10> bomb <0-10>");
+        }
         else if (key == "resetdata")
         {
             uint32 type = 0, value = 0;
@@ -6298,6 +6326,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   timer starts when he fights) | none. You as main tank: no bot pull, timer from your first hit.\n"
             "# otwait <s>: off-tanks attack once he is on a tank <s> seconds (no line: 3 s or tank 1.5x threat).\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
+            "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
+            "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
             "# threat cap <stop%> <start%> | offtank (hold only while he is off a tank) | off.\n"
             "# curses on|off (warlock boss curses). camp on|off (a sweep rogue camps the device near the role spots).\n"
             "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
@@ -6320,6 +6350,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "otwait " << profile.otWaitSeconds << '\n';
     for (auto const& data : profile.resetData)
         file << "resetdata " << data.first << ' ' << data.second << '\n';
+    if (profile.healTank || profile.healBomb)
+        file << "heal tank " << uint32(profile.healTank) << " bomb " << uint32(profile.healBomb) << '\n';
     if (profile.threat == PB_THREAT_CAP)
         file << "threat cap " << uint32(profile.capStop) << ' ' << uint32(profile.capStart) << '\n';
     else
@@ -8751,6 +8783,100 @@ void PartyBotAI::FaceBossOnSpot()
     }
     if (!me->HasInArc(pBoss, M_PI_F / 6))
         me->SetFacingToObject(pBoss);
+}
+
+// 23 (user 2026-11-15, Vael kill 01:15): tank healer = heals the tank the boss is hitting (below 95%);
+// bomb healer = heals bombed players (they double their damage until the bomb kills them, user). Both fall
+// back to normal (raid) healing when their target needs nothing.
+bool PartyBotAI::UpdateHealJob()
+{
+    if (m_role != ROLE_HEALER || (m_healJob != PB_HEAL_JOB_TANK && m_healJob != PB_HEAL_JOB_BOMB) ||
+        !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    if (m_healJob == PB_HEAL_JOB_TANK)
+    {
+        Creature* pBoss = !m_healJobBossGuid.IsEmpty() ? me->GetMap()->GetCreature(m_healJobBossGuid) : nullptr;
+        if (!pBoss || !pBoss->IsAlive())
+        {
+            m_healJobBossGuid.Clear();
+            PartyBotBossProfile profile;
+            if (!GetActiveBossProfile(m_leaderGuid, profile) || !(pBoss = me->FindNearestCreature(profile.entry, 100.0f, true)))
+                return false;
+            m_healJobBossGuid = pBoss->GetObjectGuid();
+        }
+        Unit* pTank = pBoss->IsInCombat() ? pBoss->GetVictim() : nullptr;
+        if (!pTank || !pTank->IsPlayer() || !pTank->IsAlive() || pTank->GetHealthPercent() >= 95.0f ||
+            !me->IsWithinDist(pTank, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pTank))
+            return false;
+        return HealInjuredTargetDirect(pTank);
+    }
+    Player* pBombed = nullptr;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && IsDoomedToDie(pMember) && pMember->GetHealthPercent() < 100.0f &&
+                    me->IsWithinDist(pMember, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pMember) &&
+                    (!pBombed || pMember->GetHealthPercent() < pBombed->GetHealthPercent()))
+                    pBombed = pMember;
+    if (!pBombed)
+        return false;
+    if (!pBombed->HasAuraType(SPELL_AURA_PERIODIC_HEAL) && HealInjuredTargetPeriodic(pBombed))
+        return true;
+    return pBombed->GetHealthPercent() < 90.0f && HealInjuredTargetDirect(pBombed);
+}
+
+// 23 (user 2026-11-15, Vael kill 01:16:30: Cleave from the off-tank killed 5 melee; the bombed main tank's
+// explosion 2): melee and tanks the boss is not hitting keep PB_TANK_CLEAR_DIST from the one he hits. They
+// slide around the boss at their own distance from him (so stay in melee reach), only on his sides (never
+// within PB_TANK_CLEAR_CONE of his nose or his tail), in sight of him.
+bool PartyBotAI::UpdateBossTankDistance()
+{
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_TANK) || !me->IsInCombat() || me->IsMoving() ||
+        !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    Unit* pBoss = me->GetVictim();
+    if (!pBoss || !IsBossTarget(pBoss) || !pBoss->IsInCombat())
+        return false;
+    Unit* pTank = pBoss->GetVictim();
+    if (!pTank || pTank == me)
+        return false;
+    auto const centreDist = [](float x1, float y1, float x2, float y2) { return std::sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2)); };
+    if (centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()) >= PB_TANK_CLEAR_DIST)
+        return false;
+    float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
+    float const radius = centreDist(me->GetPositionX(), me->GetPositionY(), bx, by);
+    float const myAngle = pBoss->GetAngle(me), facing = pBoss->GetOrientation();
+    for (int step = 1; step <= 12; ++step)
+        for (int sign : { 1, -1 })
+        {
+            float const angle = myAngle + sign * step * (M_PI_F / 18.0f); // 10 degree steps
+            float diff = std::fabs(std::remainder(angle - facing, 2.0f * M_PI_F)); // 0 = nose, pi = tail
+            if (diff < PB_TANK_CLEAR_CONE || diff > M_PI_F - PB_TANK_CLEAR_CONE)
+                continue;
+            float x = bx + radius * std::cos(angle), y = by + radius * std::sin(angle), z = me->GetPositionZ();
+            if (centreDist(x, y, pTank->GetPositionX(), pTank->GetPositionY()) < PB_TANK_CLEAR_DIST)
+                continue;
+            me->UpdateAllowedPositionZ(x, y, z);
+            if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pBoss->IsWithinLOS(x, y, z))
+                continue;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %.1f yd from %s (%s's target%s): moves %.1f yd around him (side %.0f deg)",
+                me->GetName(), centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()),
+                pTank->GetName(), GetLogName(pBoss).c_str(), IsDoomedToDie(pTank) ? ", bombed" : "",
+                centreDist(me->GetPositionX(), me->GetPositionY(), x, y), diff * 180.0f / M_PI_F);
+            if (m_holdPosition)
+            {
+                m_holdX = x; m_holdY = y; m_holdZ = z;
+            }
+            me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+            return true;
+        }
+    if (!m_tankDistNoPlaceTime || WorldTimer::getMSTimeDiffToNow(m_tankDistNoPlaceTime) > 10000)
+    {
+        m_tankDistNoPlaceTime = WorldTimer::getMSTime();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: near %s (%s's target) but no free place on his sides", me->GetName(),
+            pTank->GetName(), GetLogName(pBoss).c_str());
+    }
+    return false;
 }
 
 // Melee on its role spot: a target near the spot (PB_MELEE_LEASH) but out of melee reach is

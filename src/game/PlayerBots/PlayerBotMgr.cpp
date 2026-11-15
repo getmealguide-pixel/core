@@ -4174,6 +4174,41 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         // 23: raid consumables (flask + elixirs; auto = Blackwing Lair only).
         for (auto const& bot : GetLeaderBots(pPlayer))
             bot.second->QueueConsumes("boss go");
+        // 23: healer jobs from the profile's heal line (tank: priests first; bomb: druids first; rest raid).
+        {
+            std::vector<std::pair<Player*, PartyBotAI*>> healers;
+            for (auto const& bot : GetLeaderBots(pPlayer))
+                if (bot.second->GetRole() == ROLE_HEALER)
+                {
+                    bot.second->SetHealJob(profile.healTank || profile.healBomb ? PB_HEAL_JOB_RAID : PB_HEAL_JOB_NONE);
+                    healers.push_back(bot);
+                }
+            std::sort(healers.begin(), healers.end(), [](auto const& a, auto const& b) { return a.first->GetGUIDLow() < b.first->GetGUIDLow(); });
+            std::set<Player*> picked;
+            auto const pick = [&](uint8 count, std::initializer_list<uint8> classes, uint8 job)
+            {
+                std::string names;
+                for (uint8 cls : classes)
+                    for (auto const& healer : healers)
+                        if (count && healer.first->GetClass() == cls && !picked.count(healer.first))
+                        {
+                            healer.second->SetHealJob(job);
+                            picked.insert(healer.first);
+                            names += (names.empty() ? "" : ", ") + std::string(healer.first->GetName());
+                            --count;
+                        }
+                return names.empty() ? std::string("none") : names;
+            };
+            if (profile.healTank || profile.healBomb)
+            {
+                std::string const tank = pick(profile.healTank, { CLASS_PRIEST, CLASS_SHAMAN, CLASS_DRUID }, PB_HEAL_JOB_TANK);
+                std::string const bomb = pick(profile.healBomb, { CLASS_DRUID, CLASS_SHAMAN, CLASS_PRIEST }, PB_HEAL_JOB_BOMB);
+                PSendSysMessage("Healers: tank %s; bomb %s; %u on the raid.", tank.c_str(), bomb.c_str(),
+                    uint32(healers.size() - picked.size()));
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: healer jobs: tank %s; bomb %s; %u raid", pPlayer->GetName(),
+                    tank.c_str(), bomb.c_str(), uint32(healers.size() - picked.size()));
+            }
+        }
         std::string const gear = ApplyProfileGear(pPlayer, *pState); // bots added or revived since the activation
         if (!gear.empty())
             SendSysMessage(gear.c_str());
