@@ -231,6 +231,8 @@ enum PartyBotSpells
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
 #define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
+#define PB_THREAT_CAP_HIT 2000.0f    // 26: threat cap counts this much (a crit) on top of the current threat
+#define PB_KILL_MELEE_RANGE 15.0f    // 26: melee take kill-order enemies this close first
 #define PB_FOCUS_HIT 700             // 26: damage one group member already on an add is counted to deal next
 #define PB_KILL_FINISH_PCT 35.0f     // 26: a kill-order enemy under this health is finished before switching kinds
 #define PB_CLEAVE_RANGE 12.0f        // 26: a non-boss enemy's front cleave reaches group members this close to it
@@ -7152,12 +7154,13 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     size_t bestRank = order.size();
     float bestDist = 0.0f;
     bool bestDone = true;
+    bool bestNear = false;
     for (Unit* pUnit : units)
     {
         if (pUnit->GetTypeId() != TYPEID_UNIT || !pUnit->IsAlive() || !pUnit->IsInCombat())
             continue;
         size_t const rank = std::find(order.begin(), order.end(), pUnit->GetEntry()) - order.begin();
-        if (rank >= order.size() || rank > bestRank)
+        if (rank >= order.size())
             continue;
         if (!IsValidHostileTarget(pUnit) || IsForbiddenTarget(pUnit))
             continue;
@@ -7166,14 +7169,29 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
         // least health, so the damage dealers converge on one enemy; same health: the nearest.
         float const dist = me->GetDistance(pUnit);
         bool const done = isDone(pUnit);
-        if (!pBest || rank < bestRank || (bestDone && !done) ||
-           (done == bestDone && (pUnit->GetHealth() < pBest->GetHealth() ||
-           (pUnit->GetHealth() == pBest->GetHealth() && dist < bestDist))))
+        // 26 (kill 22:49: melee ran 127-157 s of 344 across the room): melee take kill-order enemies within
+        // PB_KILL_MELEE_RANGE before farther ones of any kind; then kind, not yet done, least health, nearest.
+        bool const nearUnit = m_role != ROLE_MELEE_DPS || dist <= PB_KILL_MELEE_RANGE;
+        bool better;
+        if (!pBest)
+            better = true;
+        else if (nearUnit != bestNear)
+            better = nearUnit;
+        else if (rank != bestRank)
+            better = rank < bestRank;
+        else if (done != bestDone)
+            better = !done;
+        else if (pUnit->GetHealth() != pBest->GetHealth())
+            better = pUnit->GetHealth() < pBest->GetHealth();
+        else
+            better = dist < bestDist;
+        if (better)
         {
             pBest = pUnit;
             bestRank = rank;
             bestDist = dist;
             bestDone = done;
+            bestNear = nearUnit;
         }
     }
     if (!pBest)
@@ -9621,7 +9639,9 @@ bool PartyBotAI::UpdateThreatCap()
             return false;
         }
     }
-    float const pct = reference > 0.0f ? myThreat * 100.0f / reference : 0.0f;
+    // 26 (kill 22:36: warlocks went from under 90% to 126% of the off-tank with one Shadow Bolt; Razorgore turned on
+    // warlocks 4 times while Conflagration held the main tank): one more big hit (PB_THREAT_CAP_HIT) counts in advance.
+    float const pct = reference > 0.0f ? (myThreat + PB_THREAT_CAP_HIT) * 100.0f / reference : 0.0f;
     char const* refName = backup > 0.0f ? backupName.c_str() : anyName.c_str();
     // 20b (user 2026-11-14 10:58): while the boss is not on a tank, or a tank is still bringing him back
     // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
