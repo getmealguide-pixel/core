@@ -288,6 +288,7 @@ public:
     bool EnterStealthIfNeeded(SpellEntry const* pStealthSpell);
 
     void WakeUp();
+    Player* SelectThornsTarget() const;          // 26: tanks and melee only
     // 26 fight report (PlayerBots.log [Fight], one block per raid fight).
     void UpdateFightReport();                    // every tick: raid fight start/end, this bot's time buckets
     void CountFightCast(uint32 spellId);

@@ -8400,13 +8400,15 @@ bool PartyBotAI::UpdateOrbJob()
                                 pAI->StartPullWait(wait * IN_MILLISECONDS);
                                 ++count;
                             }
-            // Phase 2: ranged, healers and corner tanks leave their spots in the fight (the middle is out of range of
-            // the wall below the orb); everyone comes back to the spot once nothing is fought.
+            // Phase 2: ranged and corner tanks leave their spots in the fight (spells reach 30 yd, the ranged spots are
+            // 25-39 yd from mt); everyone comes back to the spot once nothing is fought. 26 (user 2026-11-15: healers
+            // followed the leader in phase 2): healers keep the middle spread (all points within 39 yd of mt = heal range).
             if (Group* pGroup = me->GetGroup())
                 for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                     if (Player* pMember = itr->getSource())
                         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
-                            pAI->ReleaseHomeSpotsHold();
+                            if (pAI->m_role != ROLE_HEALER)
+                                pAI->ReleaseHomeSpotsHold();
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: last egg: %u damage dealer(s) wait %u s", me->GetName(), count, wait);
             return false;
         }
@@ -12772,6 +12774,31 @@ bool PartyBotAI::EnterCombatDruidForm()
     return false;
 }
 
+// 26 (user 2026-11-15): Thorns only on tanks and melee (casters, healers and hunters are not hit in melee;
+// the druid spent its mana on 40 Thorns). Bots by role; players: slotted tank, warrior or rogue.
+Player* PartyBotAI::SelectThornsTarget() const
+{
+    SpellEntry const* pThorns = m_spells.druid.pThorns;
+    Group* pGroup = me->GetGroup();
+    if (!pThorns || !pGroup || (me->GetVictim() && !me->IsInCombat()))
+        return nullptr;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+        {
+            bool melee;
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                melee = pAI->m_role == ROLE_TANK || pAI->m_role == ROLE_MELEE_DPS;
+            else
+                melee = GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE || pMember->GetClass() == CLASS_WARRIOR ||
+                    pMember->GetClass() == CLASS_ROGUE;
+            if (melee && me->IsValidHelpfulTarget(pMember) && !pMember->IsGameMaster() && IsValidBuffTarget(pMember, pThorns) &&
+                me->IsWithinLOSInMap(pMember) && me->IsWithinDist(pMember, 30.0f))
+                return pMember;
+        }
+    return nullptr;
+}
+
 void PartyBotAI::UpdateOutOfCombatAI_Druid()
 {
     // Make sure bot leaves combat form if his role is changed to healer.
@@ -12802,7 +12829,7 @@ void PartyBotAI::UpdateOutOfCombatAI_Druid()
         bool needsBuff = SelectBuffTarget(m_spells.druid.pMarkoftheWild, m_spells.druid.pGiftoftheWild, pNeededBuff) &&
                          pNeededBuff && keepsBearFormMana(pNeededBuff);
         if (!needsBuff && m_spells.druid.pThorns)
-            needsBuff = SelectBuffTarget(m_spells.druid.pThorns) && keepsBearFormMana(m_spells.druid.pThorns);
+            needsBuff = SelectThornsTarget() && keepsBearFormMana(m_spells.druid.pThorns);
         if (needsBuff)
         {
             me->RemoveSpellsCausingAura(SPELL_AURA_MOD_SHAPESHIFT);
@@ -12826,7 +12853,7 @@ void PartyBotAI::UpdateOutOfCombatAI_Druid()
 
     if (m_spells.druid.pThorns)
     {
-        if (Player* pTarget = SelectBuffTarget(m_spells.druid.pThorns))
+        if (Player* pTarget = SelectThornsTarget())
         {
             if (keepsBearFormMana(m_spells.druid.pThorns) && CanTryToCastSpell(pTarget, m_spells.druid.pThorns))
             {
