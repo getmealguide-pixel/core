@@ -8415,6 +8415,7 @@ bool PartyBotAI::UpdateThreatCap()
     Creature* pBoss = FindWorldBossNear(me, 100.0f);
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
     {
+        m_aggroRunToMt = false;
         EndThreatCap("no boss fighting");
         return false;
     }
@@ -8477,6 +8478,34 @@ bool PartyBotAI::UpdateThreatCap()
     // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
     // hitting while the boss killed the ranged and the tanks ran him back).
     bool const bossLoose = GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE || !pBoss->CanReachWithMeleeAutoAttack(pHolder);
+
+    // 23 (user 2026-11-15, Vael 11:26: a fury warrior kept the boss 7 s in the melee group and got the
+    // tank bomb there): a melee damage dealer the boss attacks runs to the mt spot at once (the tanks take
+    // him back there) and walks back to its own spot once a tank has him.
+    if (m_role == ROLE_MELEE_DPS)
+    {
+        if (pHolder == me && !m_aggroRunToMt)
+        {
+            std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+            auto const mt = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == "mt"; });
+            if (mt != spots.end())
+            {
+                std::string const ownSpot = m_roleSpotName;
+                OrderHoldSpot(me->GetMapId(), mt->x, mt->y, mt->z);
+                m_roleSpotName = ownSpot;
+                m_aggroRunToMt = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: has the aggro of %s, runs to spot mt (%.1f yd)", me->GetName(),
+                    GetLogName(pBoss).c_str(), me->GetDistance(mt->x, mt->y, mt->z, SizeFactor::None));
+            }
+        }
+        else if (m_aggroRunToMt && pHolder != me)
+        {
+            m_aggroRunToMt = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: aggro lost (%s has %s), back to its own spot", me->GetName(),
+                pHolder->GetName(), GetLogName(pBoss).c_str());
+            GoToRoleSpot();
+        }
+    }
 
     if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose))
     {

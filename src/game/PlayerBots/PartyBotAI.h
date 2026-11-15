@@ -547,6 +547,7 @@ public:
     uint8 m_healJob = PB_HEAL_JOB_NONE;
     ObjectGuid m_healJobBossGuid;
     uint32 m_tankDistNoPlaceTime = 0;
+    bool m_aggroRunToMt = false;                  // 23: melee with the boss's aggro runs to spot mt
     std::vector<uint32> m_consumeQueue;           // items still to use (flask, elixirs)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);
