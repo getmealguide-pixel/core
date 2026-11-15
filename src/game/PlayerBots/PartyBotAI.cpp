@@ -10890,7 +10890,8 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
                 return;
         }
 
-        if (m_spells.hunter.pSerpentSting &&
+        // 25: a sting only on a boss or a 30k+ health target (adds die before it ticks out).
+        if (m_spells.hunter.pSerpentSting && (IsBossTarget(pVictim) || pVictim->GetHealth() >= 30000) &&
             CanTryToCastSpell(pVictim, m_spells.hunter.pSerpentSting))
         {
             if (DoCastSpell(pVictim, m_spells.hunter.pSerpentSting) == SPELL_CAST_OK)
@@ -11296,7 +11297,13 @@ void PartyBotAI::UpdateInCombatAI_Priest()
         // Shield allies being attacked.
         if (m_spells.priest.pPowerWordShield)
         {
-            if (Player* pTarget = SelectShieldTarget())
+            // 25 (Razorgore: 96 shields while everyone was hit, healers out of mana): raids shield only a tank or a
+            // player under 50% health.
+            Player* pTarget = SelectShieldTarget();
+            if (pTarget && me->GetMap()->IsRaid() && pTarget->GetHealthPercent() >= 50.0f &&
+                GetSlotOf(GetTankSlots(), pTarget) == PB_TANK_SLOT_NONE)
+                pTarget = nullptr;
+            if (pTarget)
             {
                 if (CanTryToCastSpell(pTarget, m_spells.priest.pPowerWordShield))
                 {
@@ -11489,7 +11496,10 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
-        if (m_spells.warlock.pSearingPain &&
+        bool const raid = me->GetMap()->IsRaid();
+        // 25: raids: no Searing Pain (less damage per mana than Shadow Bolt, high threat), no fears (feared adds
+        // run into the raid), Immolate only for the Conflagrate spec, Life Tap before the mana runs out.
+        if (!raid && m_spells.warlock.pSearingPain &&
            (pVictim->GetHealthPercent() < 20.0f) &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pSearingPain))
         {
@@ -11534,7 +11544,7 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
         // on a boss or a target with 30k+ health; quick kills get Shadow Bolt.
         bool const longTarget = IsBossTarget(pVictim) || pVictim->GetHealth() >= 30000;
 
-        if (longTarget && m_spells.warlock.pImmolate &&
+        if (longTarget && m_spells.warlock.pImmolate && (!raid || m_spells.warlock.pConflagrate) &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pImmolate))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pImmolate) == SPELL_CAST_OK)
@@ -11571,7 +11581,7 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
-        if (m_spells.warlock.pFear &&
+        if (!raid && m_spells.warlock.pFear &&
             pVictim->GetVictim() == me &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pFear))
         {
@@ -11594,11 +11604,19 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
             BeginChasing(pVictim);
         }
 
-        if (m_spells.warlock.pHowlofTerror &&
+        if (!raid && m_spells.warlock.pHowlofTerror &&
             GetAttackersInRangeCount(10.0f) > 1 &&
             CanTryToCastSpell(me, m_spells.warlock.pHowlofTerror))
         {
             if (DoCastSpell(me, m_spells.warlock.pHowlofTerror) == SPELL_CAST_OK)
+                return;
+        }
+
+        if (m_spells.warlock.pLifeTap && raid &&
+           (me->GetPowerPercent(POWER_MANA) < 30.0f) && (me->GetHealthPercent() > 60.0f) &&
+            CanTryToCastSpell(me, m_spells.warlock.pLifeTap))
+        {
+            if (DoCastSpell(me, m_spells.warlock.pLifeTap) == SPELL_CAST_OK)
                 return;
         }
 
@@ -11699,6 +11717,15 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
             if (DoCastSpell(pVictim, m_spells.warrior.pExecute) == SPELL_CAST_OK)
                 return;
         }
+
+        // 25: damage dealers: Bloodthirst / Mortal Strike / Whirlwind first (their main damage).
+        if (m_role != ROLE_TANK)
+            for (SpellEntry const* pMain : { m_spells.warrior.pBloodthirst, m_spells.warrior.pMortalStrike })
+                if (pMain && CanTryToCastSpell(pVictim, pMain) && DoCastSpell(pVictim, pMain) == SPELL_CAST_OK)
+                    return;
+        if (m_role != ROLE_TANK && m_spells.warrior.pWhirlwind && me->CanReachWithMeleeAutoAttack(pVictim) &&
+            CanTryToCastSpell(me, m_spells.warrior.pWhirlwind) && DoCastSpell(me, m_spells.warrior.pWhirlwind) == SPELL_CAST_OK)
+            return;
 
         if (m_spells.warrior.pOverpower &&
             CanTryToCastSpell(pVictim, m_spells.warrior.pOverpower))
@@ -11834,7 +11861,8 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
                 return;
         }
 
-        if (m_spells.warrior.pHamstring &&
+        bool const raidDps = m_role != ROLE_TANK && me->GetMap()->IsRaid();
+        if (m_spells.warrior.pHamstring && !raidDps &&
             pVictim->IsMoving() &&
            !pVictim->HasUnitState(UNIT_STATE_ROOT) &&
            !pVictim->HasAuraType(SPELL_AURA_MOD_DECREASE_SPEED) &&
@@ -11844,7 +11872,7 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
                 return;
         }
 
-        if (m_spells.warrior.pRend &&
+        if (m_spells.warrior.pRend && !me->GetMap()->IsRaid() &&
             CanTryToCastSpell(pVictim, m_spells.warrior.pRend))
         {
             if (DoCastSpell(pVictim, m_spells.warrior.pRend) == SPELL_CAST_OK)
@@ -11942,7 +11970,7 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
                 return;
         }
 
-        if (m_spells.warrior.pDisarm &&
+        if (m_spells.warrior.pDisarm && !me->GetMap()->IsRaid() &&
             IsMeleeWeaponClass(pVictim->GetClass()) &&
             CanTryToCastSpell(pVictim, m_spells.warrior.pDisarm))
         {
@@ -11975,7 +12003,14 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
             BeginChasing(pVictim);
         }
 
-        if (me->GetPower(POWER_RAGE) > 300)
+        // 25 (Razorgore: 454 Cleave + 238 Heroic Strike, only 65 Bloodthirst): damage dealers dump rage on the next
+        // swing only with 60+ rage, or 35+ while Bloodthirst/Mortal Strike and Whirlwind are on cooldown.
+        uint32 const rage = me->GetPower(POWER_RAGE);
+        bool const strikeReady = (m_spells.warrior.pBloodthirst && me->IsSpellReady(m_spells.warrior.pBloodthirst)) ||
+            (m_spells.warrior.pMortalStrike && me->IsSpellReady(m_spells.warrior.pMortalStrike)) ||
+            (m_spells.warrior.pWhirlwind && me->IsSpellReady(m_spells.warrior.pWhirlwind));
+        bool const dumpRage = m_role == ROLE_TANK ? rage > 300 : (rage >= 600 || (rage >= 350 && !strikeReady));
+        if (dumpRage)
         {
             if (m_spells.warrior.pCleave && me->GetEnemyCountInRadiusAround(pVictim, 8.0f) > 1)
             {
@@ -12143,10 +12178,12 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
             std::vector<SpellEntry const*> vSpells;
 
             // Give priority to Slice and Dice over other finishing moves.
-            if (m_spells.rogue.pSliceAndDice &&
-               !me->HasAura(m_spells.rogue.pSliceAndDice->Id) &&
+            SpellAuraHolder const* pSnD = m_spells.rogue.pSliceAndDice ? me->GetSpellAuraHolder(m_spells.rogue.pSliceAndDice->Id) : nullptr;
+            if (m_spells.rogue.pSliceAndDice && (!pSnD || pSnD->GetAuraDuration() < 3000) &&
                 pVictim->GetHealthPercent() > 10.0f)
                 vSpells.push_back(m_spells.rogue.pSliceAndDice);
+            else if (me->GetMap()->IsRaid() && m_spells.rogue.pEviscerate)
+                vSpells.push_back(m_spells.rogue.pEviscerate); // 25: raids: Eviscerate (no random Kidney/Expose/Rupture)
             else
             {
                 if (m_spells.rogue.pEviscerate)
@@ -12170,7 +12207,7 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
             }
         }
 
-        if (m_spells.rogue.pBlind)
+        if (m_spells.rogue.pBlind && !me->GetMap()->IsRaid())
         {
             if (Unit* pTarget = SelectAttackerDifferentFrom(pVictim))
             {
@@ -12187,8 +12224,9 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
             }
         }
 
+        // 25: raids: Adrenaline Rush on cooldown.
         if (m_spells.rogue.pAdrenalineRush &&
-           !me->GetPower(POWER_ENERGY) &&
+           (me->GetMap()->IsRaid() || !me->GetPower(POWER_ENERGY)) &&
             CanTryToCastSpell(me, m_spells.rogue.pAdrenalineRush))
         {
             if (DoCastSpell(me, m_spells.rogue.pAdrenalineRush) == SPELL_CAST_OK)
