@@ -2555,8 +2555,9 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     PartyBotBossProfile profile;
     if (tank && PartyBotAI::GetActiveBossProfile(pLeader->GetObjectGuid(), profile) && profile.healWaitSeconds > 0)
         healerDuration = uint32(profile.healWaitSeconds) * IN_MILLISECONDS;
+    // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
-        ObjectGuid(), false, healerDuration);
+        tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration);
     if (healerDuration)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: healers wait %u s (profile healwait)", pLeader->GetName(),
             healerDuration / IN_MILLISECONDS);

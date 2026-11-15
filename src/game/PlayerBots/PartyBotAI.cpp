@@ -9253,6 +9253,7 @@ void PartyBotAI::LogSweepRogueThreats()
 // follows; the job ends when someone else took the boss and the hunter is back. The pet gets no
 // order (hunter pets are always passive). Logged: run speed changes, walked distance, pickup.
 #define PB_SPOTPULL_TIMEOUT 20000           // no pull within 20 s (walk + shot) = failed
+#define PB_SPOTPULL_TANK_TIMEOUT 60000      // 27: a tank fetching a patrolling boss (Firemaw) gets 60 s
 #define PB_SPOTPULL_AFTER_SHOT 20000        // after the shot: pickup + walk back within 20 s
 #define PB_SPOTPULL_SHOT_WAIT 3000          // shot cast, boss not fighting after 3 s: shoot again
 #define PB_SPOTPULL_STEP 3.0f               // yd closer when out of range or sight
@@ -10928,7 +10929,7 @@ bool PartyBotAI::UpdateSpotPull()
                 pVictim ? pVictim->GetName() : "nobody", m_spotPullBackName.c_str(),
                 me->GetDistance(m_spotPullBackX, m_spotPullBackY, m_spotPullBackZ, SizeFactor::None));
         }
-        else if (WorldTimer::getMSTimeDiffToNow(m_spotPullStart) > PB_SPOTPULL_TIMEOUT)
+        else if (WorldTimer::getMSTimeDiffToNow(m_spotPullStart) > (m_spotPullTank ? PB_SPOTPULL_TANK_TIMEOUT : PB_SPOTPULL_TIMEOUT))
         {
             char why[128];
             snprintf(why, sizeof(why), "no pull within %u s (%s, last cast result %u)", PB_SPOTPULL_TIMEOUT / IN_MILLISECONDS,
@@ -10976,6 +10977,24 @@ bool PartyBotAI::UpdateSpotPull()
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: shoots %s at %s (+%.1f s, %.1f yd, run speed %.1f yd/s)", me->GetName(),
                     pShot->SpellName[0].c_str(), GetLogName(pBoss).c_str(), sinceStart, me->GetDistance(pBoss, SizeFactor::None),
                     me->GetSpeed(MOVE_RUN));
+                return true;
+            }
+            // 27 (Firemaw patrols his whole room, 74-91 yd from the pull spot at the pull): a tank walks toward the
+            // boss (to 15 yd of where he is now, again each time it arrives) until he sees it and fights; then the
+            // usual way back to the tank's spot. Only the timeout (60 s) ends it.
+            if (m_spotPullTank && (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT) &&
+                me->GetDistance(pBoss, SizeFactor::None) > 15.0f)
+            {
+                float const dist = me->GetDistance(pBoss, SizeFactor::None);
+                float const angle = me->GetAngle(pBoss);
+                float const walk = std::max(3.0f, dist - 15.0f);
+                m_spotPullX = me->GetPositionX() + walk * std::cos(angle);
+                m_spotPullY = me->GetPositionY() + walk * std::sin(angle);
+                m_spotPullZ = pBoss->GetPositionZ();
+                me->UpdateAllowedPositionZ(m_spotPullX, m_spotPullY, m_spotPullZ);
+                m_spotPullPhase = PB_SPOTPULL_WALK;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: boss %.1f yd away (patrol), walks %.0f yd toward him", me->GetName(),
+                    dist, walk);
                 return true;
             }
             if (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT)
