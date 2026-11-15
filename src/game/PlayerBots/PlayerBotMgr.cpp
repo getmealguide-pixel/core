@@ -1453,6 +1453,10 @@ bool ChatHandler::HandlePartyBotSlotCommand(char* args)
 
     Player* pPlayer = GetSession()->GetPlayer();
     Player* pTarget = GetSelectedPlayer(); // yourself when nothing is selected
+    // 27: "me" after the slot = always yourself, whatever is targeted (command buttons).
+    if (char* who = ExtractArg(&args))
+        if (std::string(who) == "me")
+            pTarget = pPlayer;
     if (!pTarget)
     {
         SendSysMessage(LANG_NO_CHAR_SELECTED);
