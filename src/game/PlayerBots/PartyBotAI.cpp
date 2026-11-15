@@ -1642,6 +1642,15 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
     UpdateBombWalk();
 
+    // 27: taunt swap (before the off-tank waits/holds below) and hiding from a stacking debuff.
+    if (UpdateTauntSwap())
+        return;
+    if (UpdateStackHide())
+    {
+        m_block = PB_BLOCK_HIDE;
+        return;
+    }
+
     // F3: a kiter with a boss runs its path (beats casts in progress, orders and stay).
     if (UpdateKite())
     {
@@ -1846,7 +1855,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     }
 
     // 20b: an off-tank holding its role spot takes over the main tank spot once it has a boss's aggro.
-    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt")
+    // 27: not in a taunt-swap fight (tanks take turns on their own spots; the boss would be dragged each swap).
+    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" &&
+        !GetBossSwapSpell(m_leaderGuid))
         for (auto const pAttacker : me->GetAttackers())
             if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             {
@@ -2417,13 +2428,13 @@ static std::mutex s_fightMutex;
 static std::map<ObjectGuid, PartyBotFightRecord> s_fights; // leader -> current / last fight
 static uint32 s_lastFightId = 0;
 
-static_assert(PB_BLOCK_COUNT == 22, "fight report: block names below");
+static_assert(PB_BLOCK_COUNT == 23, "fight report: block names below");
 static char const* GetFightBlockName(uint8 block)
 {
     static char const* const names[PB_BLOCK_COUNT] = { "", "orb job", "leader away", "potion/bandage", "consumables",
         "fire dodge", "kiting", "spot pull", "threat hold", "wand/gun running", "device job", "device camp",
         "stealth order", "ranged pull", "pull wait", "boss grab", "walk to spot", "off-tank wait", "off-tank threat hold",
-        "away from tank", "eat/drink", "buffing" };
+        "away from tank", "eat/drink", "buffing", "hiding from stacks" };
     return block < PB_BLOCK_COUNT ? names[block] : "?";
 }
 
@@ -5508,6 +5519,14 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
         m_diagLastHits.pop_front();
     if (m_fight.fightId) // 26: fight report, damage taken by source
         m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
+    // 27 taunt swap: the boss's swap spell (Firemaw Wing Buffet) hit this tank while he was hitting it.
+    if (pSpell && m_role == ROLE_TANK && pAttacker->GetVictim() == me && pSpell->Id == GetBossSwapSpell(m_leaderGuid))
+    {
+        m_swapHitMs = WorldTimer::getMSTime();
+        m_swapBossGuid = pAttacker->GetObjectGuid();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: hit by %s of %s (swap spell): the next tank taunts", me->GetName(),
+            pSpell->SpellName[0].c_str(), GetLogName(pAttacker).c_str());
+    }
 }
 
 Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
@@ -7201,6 +7220,42 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (profile.killOrder.empty())
                 problem("kill needs creature entries in order, e.g. kill 12420 12416");
         }
+        else if (key == "hide")
+        {
+            // 27: hide <aura spell> <stacks> [healer <stacks>]
+            uint32 aura = 0, stacks = 0, healerStacks = 0;
+            std::string word;
+            if (in >> aura >> stacks && aura && stacks >= 1 && stacks <= 100)
+            {
+                healerStacks = stacks;
+                if (in >> word && ToLower(word) == "healer" && !(in >> healerStacks && healerStacks >= 1 && healerStacks <= 100))
+                {
+                    problem("hide: healer needs stacks 1 to 100 (healers use " + std::to_string(stacks) + ")");
+                    healerStacks = stacks;
+                }
+                profile.hideAura = aura;
+                profile.hideStacks = uint8(stacks);
+                profile.hideHealerStacks = uint8(healerStacks);
+            }
+            else
+                problem("hide needs <aura spell> <stacks 1-100> [healer <stacks>], e.g. hide 23341 8 healer 10");
+        }
+        else if (key == "tankswap")
+        {
+            uint32 spell = 0;
+            if (in >> spell && spell)
+                profile.swapSpell = spell;
+            else
+                problem("tankswap needs the boss spell, e.g. tankswap 23339");
+        }
+        else if (key == "healwait")
+        {
+            int32 seconds = -1;
+            if (in >> seconds && seconds >= 1 && seconds <= 30)
+                profile.healWaitSeconds = seconds;
+            else
+                problem("healwait needs seconds 1 to 30");
+        }
         else if (key == "eggwait")
         {
             uint32 seconds = 0;
@@ -7311,6 +7366,11 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# aoe off: damage dealers cast no automatic area spells while the profile is on (no line: auto).\n"
             "# pets on: raid pets attack their master's target, adds too (no line: only a boss on a tank).\n"
             "# kill <entry> ..: damage dealers take fighting enemies of these creature entries first, in this order.\n"
+            "# hide <aura> <stacks> [healer <stacks>]: a bot with that many stacks of the aura walks to spot hide (out of\n"
+            "#   the boss's sight) and comes back when the aura is gone; never the tank he hits; at most half the healers.\n"
+            "# tankswap <spell>: when the boss's spell lands on the tank he hits, the next tank (MT, OT1, OT2, ..., in\n"
+            "#   melee, taunt ready, not hiding) taunts him; tanks keep their own spots (no move to spot mt).\n"
+            "# healwait <s>: on a tank pull healers wait only <s> seconds (no line: the whole pull timer).\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
@@ -7342,6 +7402,12 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "aoe off\n";
     if (profile.petsOn)
         file << "pets on\n";
+    if (profile.hideAura)
+        file << "hide " << profile.hideAura << ' ' << uint32(profile.hideStacks) << " healer " << uint32(profile.hideHealerStacks) << '\n';
+    if (profile.swapSpell)
+        file << "tankswap " << profile.swapSpell << '\n';
+    if (profile.healWaitSeconds > 0)
+        file << "healwait " << profile.healWaitSeconds << '\n';
     if (!profile.killOrder.empty())
     {
         file << "kill";
@@ -7589,6 +7655,25 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
 PartyBotAoEMode PartyBotAI::GetEffectiveAoEMode() const
 {
     return m_aoeMode == PB_AOE_AUTO && GetBossAoEOff(m_leaderGuid) ? PB_AOE_OFF : m_aoeMode;
+}
+
+bool PartyBotAI::GetBossHide(ObjectGuid leaderGuid, uint32& aura, uint8& stacks, uint8& healerStacks)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    if (itr == s_activeBoss.end() || !itr->second.hideAura)
+        return false;
+    aura = itr->second.hideAura;
+    stacks = itr->second.hideStacks;
+    healerStacks = itr->second.hideHealerStacks;
+    return true;
+}
+
+uint32 PartyBotAI::GetBossSwapSpell(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr == s_activeBoss.end() ? 0 : itr->second.swapSpell;
 }
 
 uint32 PartyBotAI::GetBossEggWait(ObjectGuid leaderGuid)
@@ -10607,6 +10692,180 @@ static bool WalkToPoint(Player* pBot, float x, float y, float z)
     }
     if (!pBot->IsMoving() || pBot->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
         pBot->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    return false;
+}
+
+#define PB_HIDE_SPOT "hide"          // 27: out of the boss's sight (.partybot spot save hide)
+#define PB_HIDE_MAX_MS 45000         // 27: back to the fight after this long even with the debuff still on
+#define PB_SWAP_WINDOW_MS 4000       // 27: the next tank taunts within this long after the swap spell hit
+
+// 27 (Firemaw Flame Buffet: every 2-3 s to everyone in his sight, +150 fire damage taken per stack, 20 s):
+// profile "hide <aura> <stacks> healer <stacks>". A bot with that many stacks walks to spot "hide", stands
+// there until the aura is gone (no new stacks out of sight), then goes back to its normal duty (its spot or
+// its target). Never the boss's current target; at most half of the healers at once.
+bool PartyBotAI::UpdateStackHide()
+{
+    uint32 aura = 0;
+    uint8 stacks = 0, healerStacks = 0;
+    if (!me->IsAlive() || !GetBossHide(m_leaderGuid, aura, stacks, healerStacks))
+    {
+        if (m_hiding)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: hiding ends (%s)", me->GetName(), me->IsAlive() ? "boss profile off" : "dead");
+        m_hiding = false;
+        return false;
+    }
+    SpellAuraHolder const* pHolder = me->GetSpellAuraHolder(aura);
+    uint32 const myStacks = pHolder ? pHolder->GetStackAmount() : 0;
+    Unit* pBoss = nullptr;
+    bool targeted = false;
+    for (Unit* pAttacker : me->GetAttackers())
+        if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
+            targeted = true;
+
+    if (m_hiding)
+    {
+        char const* end = !myStacks ? "debuff gone" : targeted ? "the boss attacks it" :
+            WorldTimer::getMSTimeDiffToNow(m_hideStartMs) > PB_HIDE_MAX_MS ? "45 s, debuff still on" : nullptr;
+        if (end)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: back to the fight (%s, %.1f s away, %u stacks)", me->GetName(), end,
+                WorldTimer::getMSTimeDiffToNow(m_hideStartMs) / 1000.0f, myStacks);
+            m_hiding = false;
+            return false;
+        }
+    }
+    else
+    {
+        if (!myStacks || targeted || !me->IsInCombat() || myStacks < (m_role == ROLE_HEALER ? healerStacks : stacks))
+            return false;
+        if (m_role == ROLE_HEALER)
+        {
+            uint32 healers = 0, hidden = 0;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                            if (pAI->m_role == ROLE_HEALER && pMember->IsAlive())
+                            {
+                                ++healers;
+                                if (pAI->m_hiding)
+                                    ++hidden;
+                            }
+            if ((hidden + 1) * 2 > healers)
+                return false; // half the healers are away: waits its turn
+        }
+        std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+        PartyBotSpot const* pSpot = FindSpot(spots, PB_HIDE_SPOT);
+        if (!pSpot)
+        {
+            if (!m_hideSpotMissingLogged)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %u stacks, but no spot \"hide\" saved: stays", me->GetName(), myStacks);
+            m_hideSpotMissingLogged = true;
+            return false;
+        }
+        m_hiding = true;
+        m_hideArrived = false;
+        m_hideStartMs = WorldTimer::getMSTime();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %u stacks of %s, walks to spot hide (%.1f yd)", me->GetName(), myStacks,
+            pHolder->GetSpellProto()->SpellName[0].c_str(), me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
+        if (me->IsNonMeleeSpellCasted(false))
+            me->InterruptNonMeleeSpells(false);
+        if (me->GetVictim())
+            me->AttackStop(true);
+    }
+
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, PB_HIDE_SPOT);
+    if (!pSpot)
+    {
+        m_hiding = false;
+        return false;
+    }
+    if (WalkToPoint(me, pSpot->x, pSpot->y, pSpot->z) && !m_hideArrived)
+    {
+        m_hideArrived = true;
+        if (pHolder)
+            pBoss = me->GetMap()->GetUnit(pHolder->GetCasterGuid());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: on spot hide after %.1f s (%s)", me->GetName(),
+            WorldTimer::getMSTimeDiffToNow(m_hideStartMs) / 1000.0f,
+            !pBoss ? "boss unknown" : me->IsWithinLOSInMap(pBoss) ? "BOSS STILL IN SIGHT: spot does not hide" : "out of his sight");
+    }
+    return true;
+}
+
+bool PartyBotAI::HasTauntReady(Unit* pEnemy) const
+{
+    for (auto const& pSpell : m_spellListTaunt)
+        if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pEnemy, pSpell))
+            return true;
+    return false;
+}
+
+// 27 (Firemaw Wing Buffet every 30 s: knocks the tank back, halves its threat): profile "tankswap <spell>".
+// When the spell hits the tank the boss is hitting, the next tank in slot order after it (MT, OT1, OT2, ...;
+// alive, not hiding, in melee reach of the boss, taunt ready) taunts within PB_SWAP_WINDOW_MS. Every tank
+// bot computes the same order; only the first one taunts. Done once another tank has him.
+bool PartyBotAI::UpdateTauntSwap()
+{
+    if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !GetBossSwapSpell(m_leaderGuid))
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    PartyBotAI const* pHitAI = nullptr;
+    Player* pHit = nullptr;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                if (pAI->m_swapHitMs && WorldTimer::getMSTimeDiffToNow(pAI->m_swapHitMs) <= PB_SWAP_WINDOW_MS &&
+                    (!pHitAI || WorldTimer::getMSTimeDiff(pHitAI->m_swapHitMs, pAI->m_swapHitMs) < 0x80000000))
+                {
+                    pHitAI = pAI;
+                    pHit = pMember;
+                }
+    if (!pHitAI || pHit == me)
+        return false;
+    Unit* pBoss = me->GetMap()->GetUnit(pHitAI->m_swapBossGuid);
+    if (!pBoss || !pBoss->IsAlive() || !pBoss->IsInCombat())
+        return false;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Unit const* pVictim = pBoss->GetVictim();
+    if (pVictim && pVictim != pHit && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+        return false; // another tank has him already
+
+    uint8 const hitSlot = GetSlotOf(slots, pHit);
+    Player* pNext = nullptr;
+    uint32 nextOrder = UINT32_MAX;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == pHit || !pMember->IsAlive() || !pMember->IsInMap(me))
+            continue;
+        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+        uint8 const slot = GetSlotOf(slots, pMember);
+        if (!pAI || pAI->m_role != ROLE_TANK || slot == PB_TANK_SLOT_NONE || pAI->m_hiding ||
+            pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) ||
+            !pMember->CanReachWithMeleeAutoAttack(pBoss) || !pAI->HasTauntReady(pBoss))
+            continue;
+        uint32 const order = (uint32(slot) + PB_TANK_SLOT_MAX - uint32(hitSlot)) % PB_TANK_SLOT_MAX; // next slots first
+        if (order < nextOrder)
+        {
+            nextOrder = order;
+            pNext = pMember;
+        }
+    }
+    if (pNext != me)
+        return false;
+    for (auto const& pSpell : m_spellListTaunt)
+        if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pBoss, pSpell) && DoCastSpell(pBoss, pSpell) == SPELL_CAST_OK)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: taunt swap: %s takes %s from %s (%.1f s after the swap spell)",
+                me->GetName(), pSpell->SpellName[0].c_str(), GetLogName(pBoss).c_str(), pHit->GetName(),
+                WorldTimer::getMSTimeDiffToNow(pHitAI->m_swapHitMs) / 1000.0f);
+            if (me->GetVictim() != pBoss)
+                me->Attack(pBoss, true);
+            return true;
+        }
     return false;
 }
 

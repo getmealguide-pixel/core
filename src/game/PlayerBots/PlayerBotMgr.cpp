@@ -2011,9 +2011,10 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 // placeNow (23 hostile pull, the boss is not hostile yet, e.g. Vaelastrasz's speech): everyone walks to its
 // own place at once (the waits still start when he fights), and healers do not wait at all (heavy damage
 // from the first seconds; user 2026-11-14).
+// healerDuration (27, profile healwait): healers on a tank pull wait only this long (0 = the whole duration).
 static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
     std::string& paused, std::string& healerCC, bool toRoleSpots = false, Unit* pBoss = nullptr,
-    ObjectGuid armedBossGuid = ObjectGuid(), bool placeNow = false)
+    ObjectGuid armedBossGuid = ObjectGuid(), bool placeNow = false, uint32 healerDuration = 0)
 {
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -2039,7 +2040,8 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
         if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
            (toRoleSpots && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark()))
         {
-            pAI->StartPullWait(duration, toRoleSpots, armedBossGuid);
+            pAI->StartPullWait(pAI->m_role == ROLE_HEALER && healerDuration ? std::min(duration, healerDuration) : duration,
+                toRoleSpots, armedBossGuid);
             if (placeNow)
                 pAI->GoToRoleSpot(); // walks there now, still waits (a move order keeps the wait)
             paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
@@ -2548,7 +2550,16 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     float const walk = pull != spots.end() ? 2.0f * pPuller->GetDistance(pull->x, pull->y, pull->z, SizeFactor::None) : 0.0f;
     uint32 const duration = waitSeconds ? waitSeconds * IN_MILLISECONDS : 10 * IN_MILLISECONDS + uint32(walk / 7.0f * IN_MILLISECONDS);
     std::string paused, healerCC;
-    PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss);
+    // 27: profile healwait: healers wait only that long on a tank pull (Firemaw hits the main tank from second one).
+    uint32 healerDuration = 0;
+    PartyBotBossProfile profile;
+    if (tank && PartyBotAI::GetActiveBossProfile(pLeader->GetObjectGuid(), profile) && profile.healWaitSeconds > 0)
+        healerDuration = uint32(profile.healWaitSeconds) * IN_MILLISECONDS;
+    PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
+        ObjectGuid(), false, healerDuration);
+    if (healerDuration)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: healers wait %u s (profile healwait)", pLeader->GetName(),
+            healerDuration / IN_MILLISECONDS);
 
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s pull %s by %s, %s paused %.1f s (%s): %s, healer CC: %s",
         pLeader->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(),
@@ -3728,13 +3739,22 @@ static Creature* GetStateBoss(Player* pLeader, BossProfileState const& state)
 
 static char const* PullText(PartyBotBossProfile const& profile)
 {
-    static char text[128];
+    static char text[256];
     std::string const otWait = profile.otWaitSeconds < 0 ? std::string("3 s or 1.5x threat") : std::to_string(profile.otWaitSeconds) + " s";
+    // 27: healer wait, stack hiding and taunt swap shown with the pull.
+    std::string extra;
+    if (profile.pull == PB_BOSS_PULL_TANK && profile.healWaitSeconds > 0)
+        extra += ", healers wait " + std::to_string(profile.healWaitSeconds) + " s";
+    if (profile.hideAura)
+        extra += ", hide at " + std::to_string(profile.hideStacks) + " stacks (healers " + std::to_string(profile.hideHealerStacks) +
+            ") of spell " + std::to_string(profile.hideAura);
+    if (profile.swapSpell)
+        extra += ", taunt swap after spell " + std::to_string(profile.swapSpell);
     if (profile.pull == PB_BOSS_PULL_NONE)
-        snprintf(text, sizeof(text), "none, off-tanks wait %s", otWait.c_str());
+        snprintf(text, sizeof(text), "none, off-tanks wait %s%s", otWait.c_str(), extra.c_str());
     else
-        snprintf(text, sizeof(text), "%s, DPS wait %u s, off-tanks wait %s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile",
-            profile.pullSeconds, otWait.c_str());
+        snprintf(text, sizeof(text), "%s, DPS wait %u s, off-tanks wait %s%s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile",
+            profile.pullSeconds, otWait.c_str(), extra.c_str());
     return text;
 }
 

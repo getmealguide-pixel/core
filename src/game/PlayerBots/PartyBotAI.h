@@ -48,6 +48,7 @@ enum PartyBotBlock : uint8
     PB_BLOCK_TANK_CLEAR,   // steps away from the boss's tank (cleave)
     PB_BLOCK_EAT_DRINK,
     PB_BLOCK_BUFFING,      // out of combat: buffs / a cast while the group fights
+    PB_BLOCK_HIDE,         // 27: out of the boss's sight until its stacking debuff is gone (Firemaw)
     PB_BLOCK_COUNT
 };
 
@@ -230,6 +231,12 @@ struct PartyBotBossProfile
     bool aoeOff = false;                  // 25: "aoe off": damage dealers' automatic area spells off while active
     bool petsOn = false;                  // 25: "pets on": raid pets attack the hunter's/warlock's target (adds too)
     std::vector<uint32> killOrder;        // 25: "kill <entry> ..": damage dealers take these first, in this order
+    uint32 hideAura = 0;                  // 27: "hide <aura> <stacks> healer <stacks>": at that many stacks a bot
+    uint8 hideStacks = 0;                 //     walks to spot "hide" (out of the boss's sight) until the aura is gone
+    uint8 hideHealerStacks = 0;
+    uint32 swapSpell = 0;                 // 27: "tankswap <spell>": after the boss's spell lands on its tank the
+                                          //     next tank taunts (MT, OT1, OT2, ...); tanks keep their own spots
+    int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -457,6 +464,8 @@ public:
     static bool HasActiveBossProfile(ObjectGuid leaderGuid);
     static bool GetBossHomeSpots(ObjectGuid leaderGuid);   // 25
     static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
+    static bool GetBossHide(ObjectGuid leaderGuid, uint32& aura, uint8& stacks, uint8& healerStacks); // 27
+    static uint32 GetBossSwapSpell(ObjectGuid leaderGuid); // 27
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
     static std::vector<uint32> GetBossKillOrder(ObjectGuid leaderGuid); // 25
@@ -534,6 +543,16 @@ public:
     void UpdateMeleeLeash();
     void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb
     bool m_bombSpotMissingLogged = false;
+    // 27 stacking-debuff hiding (profile "hide") and taunt swap (profile "tankswap")
+    bool UpdateStackHide();                      // true while walking to / standing on spot hide
+    bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
+    bool HasTauntReady(Unit* pEnemy) const;
+    bool m_hiding = false;
+    uint32 m_hideStartMs = 0;
+    bool m_hideArrived = false;
+    bool m_hideSpotMissingLogged = false;
+    ObjectGuid m_swapBossGuid;                   // boss whose swap spell hit this tank last
+    uint32 m_swapHitMs = 0;                      // when (0 = none; others taunt within PB_SWAP_WINDOW_MS)
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
     void StartOffTankDelay(Unit* pBoss, bool walkNow = false); // walkNow (23 hostile pull): to the slot spot at once
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
