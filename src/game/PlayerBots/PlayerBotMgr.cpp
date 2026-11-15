@@ -3246,9 +3246,27 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
         return false;
     }
     pAI->StartOrbJob(pOrb->GetObjectGuid());
-    PSendSysMessage("%s goes to the Orb of Domination.", pTarget->GetName());
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb job for %s", GetSession()->GetPlayer()->GetName(),
-        pTarget->GetName());
+
+    // The pull: every other bot except healers attacks the orb guards (Grethok the Controller first: he mind
+    // controls); after him they take the guards that fight them as usual.
+    Creature* pGuard = pOrb->FindNearestCreature(12557, 40.0f, true); // Grethok the Controller
+    if (!pGuard)
+        pGuard = pOrb->FindNearestCreature(14456, 40.0f, true);      // Blackwing Guardsman
+    std::string attackers;
+    if (pGuard && pLeader->GetGroup())
+        for (GroupReference* itr = pLeader->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != pLeader && pMember != pTarget)
+                    if (PartyBotAI* pMemberAI = GetCommandedPartyBotAI(pMember))
+                        if (pMemberAI->GetRole() != ROLE_HEALER && pMember->IsValidAttackTarget(pGuard))
+                        {
+                            pMemberAI->OrderAttack(pGuard, true);
+                            attackers += (attackers.empty() ? "" : ", ") + std::string(pMember->GetName());
+                        }
+    PSendSysMessage("%s goes to the Orb of Domination; %s.", pTarget->GetName(),
+        !pGuard ? "no orb guards alive" : attackers.empty() ? "no bot attacks the guards" : "the raid attacks the orb guards");
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb job for %s; %s %s: %s", pLeader->GetName(), pTarget->GetName(),
+        pGuard ? "attack on" : "no orb guard alive", pGuard ? pGuard->GetName() : "", attackers.c_str());
     return true;
 }
 

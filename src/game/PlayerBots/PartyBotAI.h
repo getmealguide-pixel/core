@@ -455,8 +455,8 @@ public:
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
     bool IsCamping() const { return !m_campGuid.IsEmpty(); }
     void SetStealthOrder(bool on) { m_stealthOrder = on; }
-    // 25: Razorgore's Orb of Domination (.partybot orb, test): walk to the orb, click it, steer the possessed
-    // boss to the nearest egg, break it with Destroy Egg, hold him until the control ends.
+    // 25: Razorgore's Orb of Domination (.partybot orb): walk to the orb, click it, steer the possessed boss from
+    // egg to egg (the orb egg last), click again whenever the control ends, until all eggs are broken.
     void StartOrbJob(ObjectGuid orbGuid);
     bool IsOrbJobActive() const { return m_orbState != PB_ORB_NONE; }
     bool PetMayAttack(Unit const* pVictim) const;  // 20b: never near an idle world boss
@@ -676,6 +676,14 @@ public:
     uint32 m_orbEggsBroken = 0;                  // eggs broken during this control
     int32 m_orbLastCastResult = -1;              // last logged failed cast result (log once per result)
     char const* m_orbWaitWhy = nullptr;          // last logged reason the bot waits at the orb
+    ObjectGuid m_orbLastEggGuid;                 // the egg nearest the orb (broken last)
+    std::set<ObjectGuid> m_orbSkippedEggs;       // eggs not broken in 30 s (tried again after the others)
+    uint32 m_orbStartTime = 0;                   // ms: job start
+    uint32 m_orbClicks = 0;                      // orb clicks this job
+    bool IsUntouchableRazorgore(Unit const* pTarget) const; // Razorgore while an egg stands
+    mutable ObjectGuid m_eggCheckGuid;           // cache of IsUntouchableRazorgore (1 s)
+    mutable uint32 m_eggCheckTime = 0;
+    mutable bool m_eggsStand = false;
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;

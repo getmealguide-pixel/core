@@ -159,7 +159,7 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_SPELL_MIND_EXHAUSTION 23958       // 25: the orb's lockout on the clicker (60 s)
 #define PB_ORB_EGG_REACH 6.0f                // 25: Razorgore stops this close to the egg (centre to egg, 2D)
 #define PB_ORB_WALK_TIMEOUT 30000            // 25: ms to reach the orb and see the fight start
-#define PB_ORB_EGG_TIMEOUT 20000             // 25: ms to reach and break one egg
+#define PB_ORB_EGG_TIMEOUT 30000             // 25: ms to reach and break one egg (else skipped for now)
 #define PB_ITEM_FLASK_TITANS 13510
 #define PB_ITEM_FLASK_WISDOM 13511
 #define PB_ITEM_ELIXIR_FORTITUDE 3825
@@ -1893,10 +1893,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             char const* reason = "";
             if (IsForbiddenTarget(pVictim))
             {
-                // Never hit a CC mark or a kited boss unless ordered to.
+                // Never hit a CC mark or a kited boss unless ordered to, never Razorgore while eggs stand.
                 Player const* pKiter = GetKiterOf(pVictim);
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Mark] %s: leaves %s (%s%s)", me->GetName(), GetLogName(pVictim).c_str(),
-                    pKiter ? "kited by " : "CC mark", pKiter ? pKiter->GetName() : "");
+                    IsUntouchableRazorgore(pVictim) ? "Razorgore while eggs stand" : pKiter ? "kited by " : "CC mark",
+                    pKiter && !IsUntouchableRazorgore(pVictim) ? pKiter->GetName() : "");
                 me->AttackStop(true);
                 pVictim = nullptr;
             }
@@ -4646,6 +4647,10 @@ Unit* PartyBotAI::GetFocusMarkTarget(char const*& reason) const
 
 bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
 {
+    // 25: never Razorgore while an egg stands, not even on an attack order.
+    if (IsUntouchableRazorgore(pTarget))
+        return true;
+
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
 
@@ -7550,28 +7555,36 @@ void PartyBotAI::EndCamp(char const* why)
     m_campReported = false;
 }
 
-// Encounter layer after the sweep: the camper stands stealthed beside its device (no fighting, no
-// pull wait, no role spot) and disarms it again as soon as it re-arms (normal device queue).
-// 25: .partybot orb (test of the Razorgore egg job). The bot walks to the Orb of Domination and clicks it
-// (the script casts Mind Exhaustion on the clicker and Possess on Razorgore, only while he fights). While it
-// controls him the bot's own AI is off: it walks Razorgore to the nearest egg and casts Destroy Egg (the spell
-// breaks the nearest egg in 10 yd). Test scope: ONE egg, then it holds him still until the control ends;
-// no re-click. Every step goes to the log as [Orb].
+// 25: Razorgore's egg phase (.partybot orb). The bot walks to the Orb of Domination and clicks it once the fight
+// runs (the script casts Mind Exhaustion 60 s on the clicker and Possess 90 s on Razorgore). While it controls him
+// the bot's own AI is off and its body stands still (a turn, stun or disorient ends the control channel): it walks
+// Razorgore to the nearest egg and casts Destroy Egg (3 s cast, 7 s cooldown, breaks the nearest egg in 10 yd);
+// the egg nearest the orb comes last. When the control ends it clicks again at once (the lockout is shorter than
+// the control). After the last egg the job ends: Razorgore turns on the bot (the script gives it endless threat)
+// and its normal tank duty takes over. Every step goes to the log as [Orb].
 void PartyBotAI::StartOrbJob(ObjectGuid orbGuid)
 {
     m_orbState = PB_ORB_WALK;
     m_orbGuid = orbGuid;
     m_orbEggGuid.Clear();
+    m_orbLastEggGuid.Clear();
+    m_orbSkippedEggs.clear();
     m_orbStateTime = WorldTimer::getMSTime();
+    m_orbStartTime = m_orbStateTime;
     m_orbControlTime = 0;
     m_orbEggTime = 0;
     m_orbCastTime = 0;
     m_orbEggsBroken = 0;
+    m_orbClicks = 0;
     m_orbLastCastResult = -1;
     m_orbWaitWhy = nullptr;
+    if (GameObject* pOrb = me->GetMap()->GetGameObject(orbGuid))
+        if (GameObject* pLastEgg = pOrb->FindNearestGameObject(PB_GO_BLACK_DRAGON_EGG, 60.0f))
+            m_orbLastEggGuid = pLastEgg->GetObjectGuid();
     me->InterruptNonMeleeSpells(false);
     me->AttackStop();
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: orb job started (walk to the Orb of Domination)", me->GetName());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: orb job started (walk to the Orb of Domination; %s)", me->GetName(),
+        m_orbLastEggGuid.IsEmpty() ? "no egg near the orb" : "the egg nearest the orb comes last");
 }
 
 void PartyBotAI::EndOrbJob(char const* why)
@@ -7580,11 +7593,29 @@ void PartyBotAI::EndOrbJob(char const* why)
         return;
     m_orbState = PB_ORB_NONE;
     SpellAuraHolder const* pExhaustion = me->GetSpellAuraHolder(PB_SPELL_MIND_EXHAUSTION);
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: orb job ended: %s (eggs broken %u, Mind Exhaustion %.1f s left)",
-        me->GetName(), why, m_orbEggsBroken, pExhaustion ? pExhaustion->GetAuraDuration() / 1000.0f : 0.0f);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: orb job ended after %.1f s: %s (eggs broken %u, clicks %u, Mind "
+        "Exhaustion %.1f s left)", me->GetName(), WorldTimer::getMSTimeDiff(m_orbStartTime, WorldTimer::getMSTime()) / 1000.0f,
+        why, m_orbEggsBroken, m_orbClicks, pExhaustion ? pExhaustion->GetAuraDuration() / 1000.0f : 0.0f);
     m_orbGuid.Clear();
     m_orbEggGuid.Clear();
+    m_orbLastEggGuid.Clear();
+    m_orbSkippedEggs.clear();
     WakeUp(); // back to normal duty on the next tick
+}
+
+// 25: Razorgore must not be hurt while an egg stands (his death then blows up the whole raid).
+bool PartyBotAI::IsUntouchableRazorgore(Unit const* pTarget) const
+{
+    if (pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() != PB_NPC_RAZORGORE)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_eggCheckGuid != pTarget->GetObjectGuid() || WorldTimer::getMSTimeDiff(m_eggCheckTime, now) >= 1000)
+    {
+        m_eggCheckGuid = pTarget->GetObjectGuid();
+        m_eggCheckTime = now;
+        m_eggsStand = pTarget->FindNearestGameObject(PB_GO_BLACK_DRAGON_EGG, 150.0f) != nullptr;
+    }
+    return m_eggsStand;
 }
 
 bool PartyBotAI::UpdateOrbJob()
@@ -7610,20 +7641,18 @@ bool PartyBotAI::UpdateOrbJob()
             EndOrbJob("the orb is gone");
             return false;
         }
-        if (WorldTimer::getMSTimeDiff(m_orbStateTime, now) > PB_ORB_WALK_TIMEOUT)
-        {
-            EndOrbJob("no click within 30 s (orb not reached, fight not started or the bot stayed disoriented)");
-            return false;
-        }
         if (!me->IsWithinDist(pOrb, INTERACTION_DISTANCE - 1.0f))
         {
+            if (WorldTimer::getMSTimeDiff(m_orbStateTime, now) > PB_ORB_WALK_TIMEOUT)
+            {
+                EndOrbJob("orb not reached in 30 s");
+                return false;
+            }
             if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
                 me->GetMotionMaster()->MovePoint(0, pOrb->GetPositionX(), pOrb->GetPositionY(), pOrb->GetPositionZ(),
                     MOVE_PATHFINDING | MOVE_RUN_MODE);
             return true;
         }
-        if (me->HasAura(PB_SPELL_MIND_EXHAUSTION))
-            return true; // still locked out: the click would do nothing
 
         // Stand still for good: a re-path or a turn would end the control channel at once.
         me->GetMotionMaster()->Clear(false, true);
@@ -7632,10 +7661,23 @@ bool PartyBotAI::UpdateOrbJob()
         me->AttackStop();
 
         Creature* pRaz = me->FindNearestCreature(PB_NPC_RAZORGORE, 200.0f, true);
-        // The orb works only while he fights; a disoriented, stunned or feared clicker loses the control
-        // channel at once (Conflagration, War Stomp): wait at the orb instead of wasting the click.
-        char const* waitWhy = !pRaz ? "Razorgore not found" : !pRaz->IsInCombat() ? "fight not started" :
-            pRaz->IsInEvadeMode() ? "Razorgore evading" :
+        if (!pRaz)
+        {
+            EndOrbJob("Razorgore not found (dead or gone)");
+            return false;
+        }
+        bool const fighting = pRaz->IsInCombat() && !pRaz->IsInEvadeMode();
+        // No fight: before the first click wait up to 30 s for the pull; after a control the script puts him
+        // back into the fight within a tick or two, so 5 s without it means the fight is over (wipe, reset).
+        if (!fighting && WorldTimer::getMSTimeDiff(m_orbStateTime, now) > (m_orbClicks ? 5000u : uint32(PB_ORB_WALK_TIMEOUT)))
+        {
+            EndOrbJob(m_orbClicks ? "the fight is over (Razorgore not fighting)" : "the fight did not start in 30 s");
+            return false;
+        }
+        // The orb works only while he fights; a disoriented, stunned or feared clicker loses the control channel
+        // at once (Conflagration, War Stomp), and Mind Exhaustion blocks the click: wait at the orb.
+        char const* waitWhy = !fighting ? "fight not running" :
+            me->HasAura(PB_SPELL_MIND_EXHAUSTION) ? "Mind Exhaustion" :
             me->HasUnitState(UNIT_STATE_CONFUSED) ? "bot disoriented" : me->HasUnitState(UNIT_STATE_STUNNED) ? "bot stunned" :
             me->HasUnitState(UNIT_STATE_FLEEING) ? "bot feared" : nullptr;
         if (waitWhy)
@@ -7647,11 +7689,11 @@ bool PartyBotAI::UpdateOrbJob()
             }
             return true;
         }
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: clicks the orb after %.1f s (Razorgore %s: in combat %u, evading %u, "
-            "possessed %u, hp %u/%u, %.1f yd away)", me->GetName(), WorldTimer::getMSTimeDiff(m_orbStateTime, now) / 1000.0f,
-            pRaz ? "found" : "NOT found", pRaz ? uint32(pRaz->IsInCombat()) : 0, pRaz ? uint32(pRaz->IsInEvadeMode()) : 0,
-            pRaz ? uint32(pRaz->HasUnitState(UNIT_STATE_POSSESSED)) : 0, pRaz ? pRaz->GetHealth() : 0,
-            pRaz ? pRaz->GetMaxHealth() : 0, pRaz ? me->GetDistance(pRaz) : 0.0f);
+        ++m_orbClicks;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: click %u, %.1f s after %s (Razorgore hp %u/%u, %.1f yd away)",
+            me->GetName(), m_orbClicks, WorldTimer::getMSTimeDiff(m_orbStateTime, now) / 1000.0f,
+            m_orbClicks == 1 ? "the job started" : "the control ended", pRaz->GetHealth(), pRaz->GetMaxHealth(),
+            me->GetDistance(pRaz));
         pOrb->Use(me);
         Spell const* pChannel = me->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: after the click: channel %u, Razorgore has Possess %u, control %u",
@@ -7659,29 +7701,38 @@ bool PartyBotAI::UpdateOrbJob()
             uint32(me->GetCharmGuid() == pRaz->GetObjectGuid()));
         m_orbState = PB_ORB_CONTROL;
         m_orbStateTime = now;
+        m_orbControlTime = 0;
+        m_orbWaitWhy = nullptr;
         return true;
     }
 
     // PB_ORB_CONTROL
     if (!pBoss)
     {
-        if (!m_orbControlTime)
+        if (!m_orbControlTime && WorldTimer::getMSTimeDiff(m_orbStateTime, now) < 1000)
+            return true; // the possess may land a tick later
+
+        std::list<GameObject*> eggs;
+        me->GetGameObjectListWithEntryInGrid(eggs, PB_GO_BLACK_DRAGON_EGG, 200.0f);
+        char why[200];
+        snprintf(why, sizeof(why), "%s after %.1f s (bot disoriented %u, stunned %u, feared %u), %u eggs left",
+            m_orbControlTime ? "control ended" : "the click gave no control",
+            WorldTimer::getMSTimeDiff(m_orbControlTime ? m_orbControlTime : m_orbStateTime, now) / 1000.0f,
+            uint32(me->HasUnitState(UNIT_STATE_CONFUSED)), uint32(me->HasUnitState(UNIT_STATE_STUNNED)),
+            uint32(me->HasUnitState(UNIT_STATE_FLEEING)), uint32(eggs.size()));
+        if (eggs.empty())
         {
-            if (WorldTimer::getMSTimeDiff(m_orbStateTime, now) < 1000)
-                return true; // the possess may land a tick later
-            char why[160];
-            snprintf(why, sizeof(why), "the click gave no control (bot disoriented %u, stunned %u, feared %u)",
-                uint32(me->HasUnitState(UNIT_STATE_CONFUSED)), uint32(me->HasUnitState(UNIT_STATE_STUNNED)),
-                uint32(me->HasUnitState(UNIT_STATE_FLEEING)));
-            EndOrbJob(why);
+            EndOrbJob("all eggs broken: Razorgore turns on the main tank");
             return false;
         }
-        char why[160];
-        snprintf(why, sizeof(why), "control ended after %.1f s (bot disoriented %u, stunned %u, feared %u)",
-            WorldTimer::getMSTimeDiff(m_orbControlTime, now) / 1000.0f, uint32(me->HasUnitState(UNIT_STATE_CONFUSED)),
-            uint32(me->HasUnitState(UNIT_STATE_STUNNED)), uint32(me->HasUnitState(UNIT_STATE_FLEEING)));
-        EndOrbJob(why);
-        return false;
+        // Click again at once (back at the orb: the body never left it).
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: %s, clicks again", me->GetName(), why);
+        m_orbState = PB_ORB_WALK;
+        m_orbStateTime = now;
+        m_orbControlTime = 0;
+        m_orbEggGuid.Clear();
+        m_orbCastTime = 0;
+        return true;
     }
 
     if (!m_orbControlTime)
@@ -7694,9 +7745,6 @@ bool PartyBotAI::UpdateOrbJob()
             pExhaustion ? pExhaustion->GetAuraDuration() / 1000.0f : 0.0f, pBoss->GetHealth(), pBoss->GetMaxHealth());
     }
 
-    if (m_orbEggsBroken >= 1)
-        return true; // test scope: one egg, then hold him until the control ends
-
     GameObject* pEgg = m_orbEggGuid.IsEmpty() ? nullptr : me->GetMap()->GetGameObject(m_orbEggGuid);
     if (!m_orbEggGuid.IsEmpty() && (!pEgg || !pEgg->isSpawned()))
     {
@@ -7705,8 +7753,8 @@ bool PartyBotAI::UpdateOrbJob()
         if (m_orbCastTime)
         {
             ++m_orbEggsBroken;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: egg broken %.1f s after it was chosen (%.1f s after the cast "
-                "started), %u eggs left", me->GetName(), WorldTimer::getMSTimeDiff(m_orbEggTime, now) / 1000.0f,
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: egg %u broken %.1f s after it was chosen (%.1f s after the cast "
+                "started), %u eggs left", me->GetName(), m_orbEggsBroken, WorldTimer::getMSTimeDiff(m_orbEggTime, now) / 1000.0f,
                 WorldTimer::getMSTimeDiff(m_orbCastTime, now) / 1000.0f, uint32(eggs.size()));
         }
         else
@@ -7714,35 +7762,56 @@ bool PartyBotAI::UpdateOrbJob()
                 me->GetName(), uint32(eggs.size()));
         m_orbEggGuid.Clear();
         m_orbCastTime = 0;
-        return true;
+        pEgg = nullptr;
     }
 
     if (!pEgg)
     {
-        pEgg = pBoss->FindNearestGameObject(PB_GO_BLACK_DRAGON_EGG, 200.0f);
-        if (!pEgg)
+        // Nearest egg to Razorgore; eggs he could not reach after the others; the egg nearest the orb last.
+        std::list<GameObject*> eggs;
+        pBoss->GetGameObjectListWithEntryInGrid(eggs, PB_GO_BLACK_DRAGON_EGG, 200.0f);
+        GameObject* pBest = nullptr;
+        int bestRank = 3;
+        float bestDist = 0.0f;
+        for (GameObject* pCandidate : eggs)
         {
-            EndOrbJob("no egg left within 200 yd");
-            return false;
+            if (!pCandidate->isSpawned())
+                continue;
+            int const rank = pCandidate->GetObjectGuid() == m_orbLastEggGuid ? 2 :
+                m_orbSkippedEggs.count(pCandidate->GetObjectGuid()) ? 1 : 0;
+            float const dist = pBoss->GetDistance2d(pCandidate->GetPositionX(), pCandidate->GetPositionY(), SizeFactor::None);
+            if (!pBest || rank < bestRank || (rank == bestRank && dist < bestDist))
+            {
+                pBest = pCandidate;
+                bestRank = rank;
+                bestDist = dist;
+            }
         }
+        if (!pBest)
+            return true; // the last egg broke: the script ends the control this tick, the branch above ends the job
+        if (bestRank == 1)
+            m_orbSkippedEggs.clear(); // only skipped eggs (and the orb egg) left: try them all again
+        pEgg = pBest;
         m_orbEggGuid = pEgg->GetObjectGuid();
         m_orbEggTime = now;
         m_orbCastTime = 0;
         m_orbLastCastResult = -1;
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: egg chosen at %.2f %.2f %.2f, %.1f yd from Razorgore (%.2f %.2f %.2f)",
-            me->GetName(), pEgg->GetPositionX(), pEgg->GetPositionY(), pEgg->GetPositionZ(),
-            pBoss->GetDistance2d(pEgg->GetPositionX(), pEgg->GetPositionY(), SizeFactor::None),
-            pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: egg chosen at %.2f %.2f %.2f, %.1f yd from Razorgore (%u eggs left%s)",
+            me->GetName(), pEgg->GetPositionX(), pEgg->GetPositionY(), pEgg->GetPositionZ(), bestDist, uint32(eggs.size()),
+            bestRank == 2 ? ", the orb egg" : bestRank == 1 ? ", retry" : "");
     }
 
     if (WorldTimer::getMSTimeDiff(m_orbEggTime, now) > PB_ORB_EGG_TIMEOUT)
     {
-        char why[140];
-        snprintf(why, sizeof(why), "egg not broken in 20 s (Razorgore %.1f yd from it, height %.1f vs %.1f)",
-            pBoss->GetDistance2d(pEgg->GetPositionX(), pEgg->GetPositionY(), SizeFactor::None), pBoss->GetPositionZ(),
-            pEgg->GetPositionZ());
-        EndOrbJob(why);
-        return false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: egg at %.2f %.2f %.2f not broken in 30 s (Razorgore %.1f yd from it, "
+            "height %.1f), skipped for now", me->GetName(), pEgg->GetPositionX(), pEgg->GetPositionY(), pEgg->GetPositionZ(),
+            pBoss->GetDistance2d(pEgg->GetPositionX(), pEgg->GetPositionY(), SizeFactor::None), pBoss->GetPositionZ());
+        m_orbSkippedEggs.insert(m_orbEggGuid);
+        m_orbEggGuid.Clear();
+        m_orbCastTime = 0;
+        if (pBoss->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
+            pBoss->GetMotionMaster()->MovementExpired(false);
+        return true;
     }
 
     if (pBoss->IsNonMeleeSpellCasted(false))
@@ -7756,11 +7825,15 @@ bool PartyBotAI::UpdateOrbJob()
         return true;
     }
 
-    // In reach: stop him (drop the walk, keep the idle base) and cast.
+    // In reach: stop him (drop the walk, keep the idle base) and cast once the 7 s cooldown is over.
     if (pBoss->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
         pBoss->GetMotionMaster()->MovementExpired(false);
     if (pBoss->IsMoving())
         pBoss->StopMoving();
+
+    SpellEntry const* pDestroyEgg = sSpellMgr.GetSpellEntry(PB_SPELL_DESTROY_EGG);
+    if (!pDestroyEgg || !pBoss->IsSpellReady(pDestroyEgg))
+        return true;
 
     SpellCastResult const result = pBoss->CastSpell(pBoss, PB_SPELL_DESTROY_EGG, false);
     if (result == SPELL_CAST_OK)
@@ -7778,6 +7851,8 @@ bool PartyBotAI::UpdateOrbJob()
     return true;
 }
 
+// Encounter layer after the sweep: the camper stands stealthed beside its device (no fighting, no
+// pull wait, no role spot) and disarms it again as soon as it re-arms (normal device queue).
 bool PartyBotAI::UpdateCampJob()
 {
     if (!IsCamping() || HasDeviceJob() || !me->IsAlive())
