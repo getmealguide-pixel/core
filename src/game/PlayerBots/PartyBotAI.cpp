@@ -1632,7 +1632,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         if (pCurrentSpell->getState() == SPELL_STATE_PREPARING &&
             pCurrentSpell->m_spellInfo->IsHealSpell())
         {
-            if (Unit* pTarget = pCurrentSpell->m_targets.getUnitTarget())
+            // 25: by GUID: the raw target pointer dangles once the target left the map (crash 2026-11-15).
+            if (Unit* pTarget = me->GetMap()->GetUnit(pCurrentSpell->m_targets.getUnitTargetGuid()))
             {
                 if (pTarget->GetHealth() == pTarget->GetMaxHealth())
                 {
@@ -3052,7 +3053,9 @@ void PartyBotAI::FaceCombatTarget()
 
     Unit* pTarget = me->GetVictim();
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
-        if (Unit* pSpellTarget = pSpell->m_targets.getUnitTarget())
+        // 25: by GUID: the raw target pointer dangles once the target left the map (a Razorgore add despawns
+        // the moment it dies; reading it crashed the server 2026-11-15 12:43).
+        if (Unit* pSpellTarget = me->GetMap()->GetUnit(pSpell->m_targets.getUnitTargetGuid()))
             if (pSpellTarget != me && me->IsHostileTo(pSpellTarget))
                 pTarget = pSpellTarget;
 
