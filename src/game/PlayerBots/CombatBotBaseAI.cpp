@@ -670,6 +670,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.hunter.pFeignDeath))
                         m_spells.hunter.pFeignDeath = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0] == "Frost Trap") // 25 (not "Frost Trap Aura")
+                {
+                    if (IsHigherRankSpell(m_spells.hunter.pFrostTrap))
+                        m_spells.hunter.pFrostTrap = pSpellEntry;
+                }
                 else if (pSpellEntry->SpellName[0].find("Scare Beast") != std::string::npos)
                 {
                     if (IsHigherRankSpell(m_spells.hunter.pScareBeast))
@@ -3938,6 +3943,10 @@ bool CombatBotBaseAI::StepIntoBigMeleeReach(Unit* pVictim) const
     float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
     if (z <= INVALID_HEIGHT)
         z = pVictim->GetPositionZ();
+    // 25 (Razorgore 13:50: bots stepped in from 51 yd straight up onto the orb platform): only a short step on the
+    // own floor; farther or another floor: the normal chase (path finding).
+    if (me->GetDistance(pVictim, SizeFactor::None) > reach + 8.0f || std::fabs(z - me->GetPositionZ()) > 3.0f)
+        return false;
     me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: steps in to %.1f yd of %s (melee reach %.1f yd, was %.1f yd; no chase into him)",
         me->GetName(), stand, GetLogName(pVictim).c_str(), reach, me->GetDistance(pVictim, SizeFactor::None));

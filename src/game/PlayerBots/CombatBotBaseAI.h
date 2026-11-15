@@ -462,6 +462,7 @@ public:
             SpellEntry const* pRaptorStrike;
             SpellEntry const* pDisengage;
             SpellEntry const* pFeignDeath;
+            SpellEntry const* pFrostTrap;       // 25
             SpellEntry const* pDistractingShot;
             SpellEntry const* pScareBeast;
             SpellEntry const* pVolley;

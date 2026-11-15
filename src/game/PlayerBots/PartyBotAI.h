@@ -471,6 +471,7 @@ public:
     SpellEntry const* GetAssignedBossCurse() const; // 20b: warlock 1 Curse of Shadow, warlock 2 Curse of the Elements
     bool UpdateBossCurse();
     ObjectGuid m_bossCurseLoggedGuid;             // 20b: boss whose curse reach problem was logged
+    bool m_feignTrapPending = false;              // 25: raid Feign Death loop: lay the Frost Trap while feigned
     uint32 m_threatFeignTime = 0;                 // 20b: Feign Death cast for threat at (ms), 0 = none                      // 20b: Feint / Fade / Feign Death / Vanish / Ice Block on bosses
     SpellEntry const* ChooseTotem(TotemSlot slot) const override;
     mutable std::string m_totemChoiceLogged;     // 20b: last logged totem choice

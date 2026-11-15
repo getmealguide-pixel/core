@@ -1506,6 +1506,16 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         me->RemoveSpellsCausingAura(SPELL_AURA_FEIGN_DEATH);
     // 20b (user 2026-11-14 10:40): Feign Death for threat wipes the threat when it lands; the hunter
     // stands up after PB_THREAT_FEIGN_MS and fights on (10:32 test: they lay there for the whole fight).
+    // 25 (user 2026-11-15): the Feign Death loop's Frost Trap goes down while the hunter is out of combat
+    // (feigned): traps cannot be laid in combat.
+    if (m_feignTrapPending && me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && me->GetClass() == CLASS_HUNTER)
+    {
+        m_feignTrapPending = false;
+        SpellCastResult const result = m_spells.hunter.pFrostTrap ? me->CastSpell(me, m_spells.hunter.pFrostTrap, false) :
+            SPELL_FAILED_UNKNOWN;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hunter] %s: Frost Trap while feigned: %s (result %u)", me->GetName(),
+            result == SPELL_CAST_OK ? "laid" : "failed", uint32(result));
+    }
     if (m_threatFeignTime && WorldTimer::getMSTimeDiffToNow(m_threatFeignTime) >= PB_THREAT_FEIGN_MS)
     {
         m_threatFeignTime = 0;
@@ -9534,6 +9544,8 @@ void PartyBotAI::UpdateMeleeLeash()
     float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
     if (z <= INVALID_HEIGHT)
         z = pVictim->GetPositionZ();
+    if (std::fabs(z - m_holdZ) > 3.0f)
+        return; // 25: never step out to another floor (balcony)
     me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
     if (!m_leashSteppedOut)
     {
@@ -10746,6 +10758,19 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
 void PartyBotAI::UpdateInCombatAI_Hunter()
 {
     MaintainHunterPet();
+
+    // 25 (user 2026-11-15): in a boss fight, Feign Death every time it is ready together with the Frost Trap, lay
+    // the trap while feigned (out of combat), stand up after PB_THREAT_FEIGN_MS and shoot on; the whole fight.
+    if (m_spells.hunter.pFeignDeath && m_spells.hunter.pFrostTrap && HasActiveBossProfile(m_leaderGuid) &&
+        !me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && !me->IsNonMeleeSpellCasted(false) &&
+        me->IsSpellReady(m_spells.hunter.pFeignDeath) && me->IsSpellReady(m_spells.hunter.pFrostTrap) &&
+        CanTryToCastSpell(me, m_spells.hunter.pFeignDeath) && DoCastSpell(me, m_spells.hunter.pFeignDeath) == SPELL_CAST_OK)
+    {
+        m_threatFeignTime = WorldTimer::getMSTime();
+        m_feignTrapPending = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hunter] %s: Feign Death for the Frost Trap", me->GetName());
+        return;
+    }
 
     if (Unit* pVictim = me->GetVictim())
     {
