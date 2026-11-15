@@ -8841,11 +8841,14 @@ bool PartyBotAI::UpdateBossTankDistance()
     if (!pTank || pTank == me)
         return false;
     auto const centreDist = [](float x1, float y1, float x2, float y2) { return std::sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2)); };
-    if (centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()) >= PB_TANK_CLEAR_DIST)
-        return false;
     float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
     float const radius = centreDist(me->GetPositionX(), me->GetPositionY(), bx, by);
     float const myAngle = pBoss->GetAngle(me), facing = pBoss->GetOrientation();
+    // Also when he turned and this bot is now off his sides (11:26 test: a rogue stood behind him).
+    float const myDiff = std::fabs(std::remainder(myAngle - facing, 2.0f * M_PI_F));
+    bool const offSide = myDiff < PB_TANK_CLEAR_CONE || myDiff > M_PI_F - PB_TANK_CLEAR_CONE;
+    if (!offSide && centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()) >= PB_TANK_CLEAR_DIST)
+        return false;
     for (int step = 1; step <= 12; ++step)
         for (int sign : { 1, -1 })
         {
@@ -8859,9 +8862,10 @@ bool PartyBotAI::UpdateBossTankDistance()
             me->UpdateAllowedPositionZ(x, y, z);
             if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pBoss->IsWithinLOS(x, y, z))
                 continue;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %.1f yd from %s (%s's target%s): moves %.1f yd around him (side %.0f deg)",
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %.1f yd from %s (%s's target%s)%s: moves %.1f yd around him (side %.0f deg)",
                 me->GetName(), centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()),
                 pTank->GetName(), GetLogName(pBoss).c_str(), IsDoomedToDie(pTank) ? ", bombed" : "",
+                offSide ? (myDiff < PB_TANK_CLEAR_CONE ? ", at his nose" : ", at his tail") : "",
                 centreDist(me->GetPositionX(), me->GetPositionY(), x, y), diff * 180.0f / M_PI_F);
             if (m_holdPosition)
             {
