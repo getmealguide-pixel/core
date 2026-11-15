@@ -148,6 +148,16 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_FIRST_AID_RANK_SKILL 75
 #define PB_SPELL_RECENTLY_BANDAGED 11196
 #define PB_ITEM_BOTTOMLESS_BAG 14156          // 18 slots (no 32-slot bag in 1.12)
+#define PB_ITEM_HEALTHSTONE 19013            // 23: Major Healthstone (Improved Healthstone 2/2, the bot warlocks' talents)
+#define PB_ITEM_FIRE_PROTECTION 13457        // 23: Greater Fire Protection Potion
+#define PB_SPELL_FIRE_PROTECTION 17543       // ... its shield aura
+#define PB_ITEM_FLASK_TITANS 13510
+#define PB_ITEM_FLASK_WISDOM 13511
+#define PB_ITEM_ELIXIR_FORTITUDE 3825
+#define PB_ITEM_ELIXIR_DEFENSE 13445
+#define PB_ITEM_ELIXIR_MONGOOSE 13452
+#define PB_ITEM_ELIXIR_GIANTS 9206
+#define PB_ITEM_ELIXIR_ARCANE 13454
 #define PB_POTION_HEALTH_PCT 35.0f            // warrior/rogue/tank: healing potion when attacked below this
 #define PB_MANA_POTION_PCT 50.0f              // mana users: mana potion at or below this
 #define PB_BANDAGE_HEALTH_PCT 50.0f          // tank, melee, ranged: bandage below this
@@ -1551,6 +1561,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // Survival layer (16c): potions, mana gem, bandages; also ends/stops a running bandage.
     if (UpdateSurvival())
+        return;
+    // 23: queued raid consumables (flask, elixirs).
+    if (UpdateConsumes())
         return;
 
     // F6: out of enemy ground fire, also on stay / move here, during a pull wait and while casting
@@ -3155,6 +3168,23 @@ bool PartyBotAI::UpdateSurvival()
         }
     }
 
+    // 23 (user 2026-11-15): a warlock in the raid = every member carries a Major Healthstone; used below
+    // PB_POTION_HEALTH_PCT by anyone (Fire Nova hits nobody "attacked"), before a healing potion.
+    if (me->GetHealthPercent() < PB_POTION_HEALTH_PCT && !IsDoomedToDie(me) && IsWarlockInGroup() &&
+        UseSupplyItem(PB_ITEM_HEALTHSTONE, "low health, healthstone of the raid's warlock"))
+    {
+        SetActiveLayer(PB_LAYER_SURVIVAL);
+        return true;
+    }
+
+    // 23: Greater Fire Protection Potion in a boss fight when the consumables are on (its shield gone).
+    if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) &&
+        HasActiveBossProfile(m_leaderGuid) && UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
+    {
+        SetActiveLayer(PB_LAYER_SURVIVAL);
+        return true;
+    }
+
     // Mana users: the mage's own gem first, then a mana potion. Not in Bear/Cat Form (rage/energy:
     // mana is useless there and the potion cooldown would block a healing potion).
     if (me->GetPowerType() == POWER_MANA &&
@@ -3212,6 +3242,85 @@ bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: could not use %s (%s)%s", me->GetName(),
         pProto->Name1, why, added ? ", added item removed" : "");
     return false;
+}
+
+static std::map<ObjectGuid, uint8> s_consumeModes;
+
+void PartyBotAI::SetConsumeMode(ObjectGuid leaderGuid, uint8 mode)
+{
+    s_consumeModes[leaderGuid] = mode;
+}
+
+// auto (no order given) = full in Blackwing Lair (map 469) only (user: not MC or Onyxia).
+uint8 PartyBotAI::GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId)
+{
+    auto const itr = s_consumeModes.find(leaderGuid);
+    uint8 const mode = itr == s_consumeModes.end() ? PB_CONSUMES_AUTO : itr->second;
+    if (mode != PB_CONSUMES_AUTO)
+        return mode;
+    return mapId == 469 ? PB_CONSUMES_FULL : PB_CONSUMES_OFF;
+}
+
+// Flask (Titans: tanks + melee; Distilled Wisdom: hunters, casters, healers) and role elixirs, used one by
+// one (elixirs share a 3 s cooldown) by UpdateConsumes. A buff already on is skipped.
+void PartyBotAI::QueueConsumes(char const* why)
+{
+    uint8 const mode = GetConsumeMode(m_leaderGuid, me->GetMapId());
+    m_consumeQueue.clear();
+    if (mode == PB_CONSUMES_OFF || me->GetLevel() < 50)
+        return;
+    bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS;
+    if (mode == PB_CONSUMES_FULL)
+        m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : PB_ITEM_FLASK_WISDOM);
+    switch (m_role)
+    {
+        case ROLE_TANK:      m_consumeQueue.insert(m_consumeQueue.end(), { PB_ITEM_ELIXIR_FORTITUDE, PB_ITEM_ELIXIR_DEFENSE }); break;
+        case ROLE_MELEE_DPS: m_consumeQueue.insert(m_consumeQueue.end(), { PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS }); break;
+        case ROLE_HEALER:    m_consumeQueue.push_back(PB_ITEM_ELIXIR_FORTITUDE); break;
+        default:
+            m_consumeQueue.push_back(me->GetClass() == CLASS_HUNTER ? PB_ITEM_ELIXIR_MONGOOSE : PB_ITEM_ELIXIR_ARCANE);
+            break;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
+        mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
+}
+
+// Consumables off: flask, elixir and fire shield buffs removed.
+void PartyBotAI::RemoveConsumes()
+{
+    m_consumeQueue.clear();
+    for (uint32 itemId : { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_ELIXIR_FORTITUDE, PB_ITEM_ELIXIR_DEFENSE,
+                           PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS, PB_ITEM_ELIXIR_ARCANE, PB_ITEM_FIRE_PROTECTION })
+        if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
+            me->RemoveAurasDueToSpell(pProto->Spells[0].SpellId);
+}
+
+// One queued consumable per update (not while casting); true when one was used.
+bool PartyBotAI::UpdateConsumes()
+{
+    if (m_consumeQueue.empty() || me->IsNonMeleeSpellCasted(false, false, true))
+        return false;
+    uint32 const itemId = m_consumeQueue.front();
+    ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
+    if (!pProto || me->HasAura(pProto->Spells[0].SpellId))
+    {
+        m_consumeQueue.erase(m_consumeQueue.begin());
+        return false;
+    }
+    if (!UseSupplyItem(itemId, "raid consumables"))
+        return false; // shared cooldown: next update
+    m_consumeQueue.erase(m_consumeQueue.begin());
+    return true;
+}
+
+bool PartyBotAI::IsWarlockInGroup() const
+{
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player const* pMember = itr->getSource())
+                if (pMember->GetClass() == CLASS_WARLOCK)
+                    return true;
+    return me->GetClass() == CLASS_WARLOCK;
 }
 
 // Mana potion of the bot's level at PB_MANA_POTION_PCT or less (user 2026-11-11: early, so the

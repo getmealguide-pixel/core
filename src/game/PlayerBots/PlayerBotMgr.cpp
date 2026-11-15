@@ -3908,6 +3908,49 @@ static void UpdateBossProfiles(uint32 diff)
     }
 }
 
+// 23 (user 2026-11-15): .partybot consumes on | noflask | off | auto: raid consumables of your bots (auto =
+// with flasks in Blackwing Lair only). on/noflask: flask (not noflask) + elixirs now and at every boss go,
+// Greater Fire Protection Potion in boss fights; off: buffs removed, nothing used.
+bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::string word;
+    if (char* arg = ExtractArg(&args))
+        word = arg;
+    std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    uint8 mode;
+    if (word == "on")
+        mode = PB_CONSUMES_FULL;
+    else if (word == "noflask")
+        mode = PB_CONSUMES_NOFLASK;
+    else if (word == "off")
+        mode = PB_CONSUMES_OFF;
+    else if (word == "auto")
+        mode = PB_CONSUMES_AUTO;
+    else
+    {
+        SendSysMessage("Use .partybot consumes on | noflask | off | auto (auto = with flasks in Blackwing Lair only).");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    PartyBotAI::SetConsumeMode(pPlayer->GetObjectGuid(), mode);
+    uint8 const effective = PartyBotAI::GetConsumeMode(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
+    uint32 count = 0;
+    for (auto const& bot : GetLeaderBots(pPlayer))
+    {
+        if (effective == PB_CONSUMES_OFF)
+            bot.second->RemoveConsumes();
+        else
+            bot.second->QueueConsumes("your order");
+        ++count;
+    }
+    char const* text = effective == PB_CONSUMES_FULL ? "ON (flask, elixirs, fire protection potion)" :
+        effective == PB_CONSUMES_NOFLASK ? "ON without flasks (elixirs, fire protection potion)" : "OFF (buffs removed)";
+    PSendSysMessage("Consumables %s for %u bot(s).", text, count);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s order), %u bots", pPlayer->GetName(), text, word.c_str(), count);
+    return true;
+}
+
 // .partybot boss [name] | off | info | go (22).
 bool ChatHandler::HandlePartyBotBossCommand(char* args)
 {
@@ -4107,7 +4150,8 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             SetSentErrorMessage(true);
             return false;
         }
-        if (pPlayer->IsGameMaster())
+        // 23: a hostile-pull boss (Vael) is started by talking to him, which needs GM mode: boss go is allowed then.
+        if (pPlayer->IsGameMaster() && profile.pull != PB_BOSS_PULL_HOSTILE)
         {
             SendSysMessage("Turn GM mode off first (.gm off): enemies ignore a GM, so the opening would not match a real run.");
             SetSentErrorMessage(true);
@@ -4127,6 +4171,9 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             return false;
         }
         pState->goSweep = false;
+        // 23: raid consumables (flask + elixirs; auto = Blackwing Lair only).
+        for (auto const& bot : GetLeaderBots(pPlayer))
+            bot.second->QueueConsumes("boss go");
         std::string const gear = ApplyProfileGear(pPlayer, *pState); // bots added or revived since the activation
         if (!gear.empty())
             SendSysMessage(gear.c_str());

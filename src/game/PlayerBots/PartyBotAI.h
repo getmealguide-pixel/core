@@ -165,6 +165,7 @@ struct PartyBotBossProfile
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
+enum PartyBotConsumeMode : uint8 { PB_CONSUMES_AUTO, PB_CONSUMES_FULL, PB_CONSUMES_NOFLASK, PB_CONSUMES_OFF };
 
 struct PlayerPremadeSpecTemplate;
 
@@ -529,6 +530,15 @@ public:
     // ready, used at once; a failed use destroys the added item. Full bags: skipped, logged once per fight.
     bool UseSupplyItem(uint32 itemId, char const* why);
     bool UseManaPotion();
+    // 23 (user 2026-11-15): raid consumables. Mode per leader: auto (= full in Blackwing Lair only), full,
+    // noflask, off. Flasks + elixirs go on at boss go or the order; Greater Fire Protection Potion in boss fights.
+    static void SetConsumeMode(ObjectGuid leaderGuid, uint8 mode);
+    static uint8 GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId);
+    void QueueConsumes(char const* why);
+    void RemoveConsumes();
+    bool UpdateConsumes();
+    bool IsWarlockInGroup() const;
+    std::vector<uint32> m_consumeQueue;           // items still to use (flask, elixirs)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);
     void EndBandage();
