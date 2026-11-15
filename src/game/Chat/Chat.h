@@ -322,6 +322,7 @@ class ChatHandler
         bool HandlePartyBotClearMarksCommand(char * args);
         bool HandlePartyBotMarkCommand(char * args);
         bool HandlePartyBotUseGObjectCommand(char * args);
+        bool HandlePartyBotOrbCommand(char * args);
         bool HandlePartyBotPauseCommand(char * args);
         bool HandlePartyBotUnpauseCommand(char * args);
         bool HandlePartyBotStayCommand(char * args);

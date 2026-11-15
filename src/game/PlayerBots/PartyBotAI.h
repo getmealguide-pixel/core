@@ -455,6 +455,10 @@ public:
     void SetCampDevice(ObjectGuid guid, uint32 dbGuid);
     bool IsCamping() const { return !m_campGuid.IsEmpty(); }
     void SetStealthOrder(bool on) { m_stealthOrder = on; }
+    // 25: Razorgore's Orb of Domination (.partybot orb, test): walk to the orb, click it, steer the possessed
+    // boss to the nearest egg, break it with Destroy Egg, hold him until the control ends.
+    void StartOrbJob(ObjectGuid orbGuid);
+    bool IsOrbJobActive() const { return m_orbState != PB_ORB_NONE; }
     bool PetMayAttack(Unit const* pVictim) const;  // 20b: never near an idle world boss
     bool UpdateCampJob();                         // true while camping (encounter layer)
     void EndCamp(char const* why);
@@ -658,6 +662,19 @@ public:
     bool m_threatCapped = false;                 // 20b: threat cap holds this damage dealer back
     uint32 m_threatCapSince = 0;                 // 20b: hold start (ms)
     bool m_stealthOrder = false;                 // .partybot stealth: rogue stays stealthed, no attacks
+    // 25: orb job (see StartOrbJob).
+    enum OrbState { PB_ORB_NONE, PB_ORB_WALK, PB_ORB_CONTROL };
+    bool UpdateOrbJob();                          // true while the orb job owns the bot (top of UpdateAI)
+    void EndOrbJob(char const* why);
+    OrbState m_orbState = PB_ORB_NONE;
+    ObjectGuid m_orbGuid;                        // the Orb of Domination
+    ObjectGuid m_orbEggGuid;                     // egg Razorgore walks to / breaks
+    uint32 m_orbStateTime = 0;                   // ms: walk start, or the click
+    uint32 m_orbControlTime = 0;                 // ms: control began (0 = not yet)
+    uint32 m_orbEggTime = 0;                     // ms: egg chosen
+    uint32 m_orbCastTime = 0;                    // ms: Destroy Egg cast started on m_orbEggGuid (0 = none)
+    uint32 m_orbEggsBroken = 0;                  // eggs broken during this control
+    int32 m_orbLastCastResult = -1;              // last logged failed cast result (log once per result)
     uint32 m_returnProgressTime = 0;
     float m_returnBestDistance = 0.0f;
     uint32 m_holdMapId = 0;

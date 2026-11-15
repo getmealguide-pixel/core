@@ -3208,6 +3208,38 @@ bool ChatHandler::HandlePartyBotUseGObjectCommand(char* args)
     return false;
 }
 
+// 25: .partybot orb (test): the selected bot walks to Razorgore's Orb of Domination, takes control of him,
+// breaks the nearest egg and holds him until the control ends (log [Orb]).
+bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
+{
+    Player* pTarget = GetSelectedPlayer();
+    PartyBotAI* pAI = (pTarget && pTarget != GetSession()->GetPlayer()) ? GetCommandedPartyBotAI(pTarget) : nullptr;
+    if (!pAI)
+    {
+        SendSysMessage("Select one of your bots first.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    if (pAI->IsOrbJobActive())
+    {
+        PSendSysMessage("%s is already on the orb job.", pTarget->GetName());
+        SetSentErrorMessage(true);
+        return false;
+    }
+    GameObject* pOrb = pTarget->FindNearestGameObject(177808, 150.0f); // Orb of Domination
+    if (!pOrb || !pOrb->isSpawned())
+    {
+        PSendSysMessage("%s: no Orb of Domination within 150 yards (Razorgore's room, boss not dead).", pTarget->GetName());
+        SetSentErrorMessage(true);
+        return false;
+    }
+    pAI->StartOrbJob(pOrb->GetObjectGuid());
+    PSendSysMessage("%s goes to the Orb of Domination.", pTarget->GetName());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb job for %s", GetSession()->GetPlayer()->GetName(),
+        pTarget->GetName());
+    return true;
+}
+
 bool HandlePartyBotPauseApplyHelper(Player* pTarget, uint32 duration)
 {
     if (pTarget->AI())
