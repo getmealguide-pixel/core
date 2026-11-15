@@ -4647,7 +4647,9 @@ Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
                 return pOrdered;
             }
 
-    return GetFocusMarkTarget(reason);
+    if (Unit* pMark = GetFocusMarkTarget(reason))
+        return pMark;
+    return GetKillOrderTarget(reason); // 25
 }
 
 // The skull is always a focus mark; focusmark adds more. A mark counts only once it is fighting
@@ -5955,8 +5957,9 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
     Pet* pPet = me->GetPet();
     if (!pPet || !pPet->IsAlive() || pPet->GetVictim() == pVictim || !pPet->GetCharmInfo() || !PetMayAttack(pVictim))
         return;
-    // Raids: the pet is sent only at a world boss that is on a tank (never at whelps / trash).
-    if (me->GetMap()->IsRaid())
+    // Raids: the pet is sent only at a world boss that is on a tank (never at whelps / trash); 25: the boss
+    // profile's "pets on" sends it at the master's target (adds).
+    if (me->GetMap()->IsRaid() && !GetBossPetsOn(m_leaderGuid))
     {
         Creature const* pBoss = pVictim->ToCreature();
         if (!pBoss || !pBoss->IsWorldBoss() || !pBoss->GetVictim() ||
@@ -6304,6 +6307,25 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("aoe needs off (no automatic area spells of damage dealers) or auto");
         }
+        else if (key == "pets")
+        {
+            std::string mode;
+            in >> mode;
+            mode = ToLower(mode);
+            if (mode == "on" || mode == "off")
+                profile.petsOn = mode == "on";
+            else
+                problem("pets needs on (raid pets attack adds too) or off");
+        }
+        else if (key == "kill")
+        {
+            profile.killOrder.clear();
+            uint32 entry = 0;
+            while (in >> entry)
+                profile.killOrder.push_back(entry);
+            if (profile.killOrder.empty())
+                problem("kill needs creature entries in order, e.g. kill 12420 12416");
+        }
         else if (key == "eggwait")
         {
             uint32 seconds = 0;
@@ -6412,6 +6434,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   The mt spot is always held. No line: spots are held (the bots fight from them).\n"
             "# eggwait <s>: Razorgore: damage dealers wait <s> after the last egg (they stand on their spot meanwhile).\n"
             "# aoe off: damage dealers cast no automatic area spells while the profile is on (no line: auto).\n"
+            "# pets on: raid pets attack their master's target, adds too (no line: only a boss on a tank).\n"
+            "# kill <entry> ..: damage dealers take fighting enemies of these creature entries first, in this order.\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
@@ -6441,6 +6465,15 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "eggwait " << profile.eggWaitSeconds << '\n';
     if (profile.aoeOff)
         file << "aoe off\n";
+    if (profile.petsOn)
+        file << "pets on\n";
+    if (!profile.killOrder.empty())
+    {
+        file << "kill";
+        for (uint32 entry : profile.killOrder)
+            file << ' ' << entry;
+        file << '\n';
+    }
     for (auto const& data : profile.resetData)
         file << "resetdata " << data.first << ' ' << data.second << '\n';
     if (profile.healTank || profile.healBomb)
@@ -6562,6 +6595,78 @@ bool PartyBotAI::GetBossAoEOff(ObjectGuid leaderGuid)
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
     return itr != s_activeBoss.end() && itr->second.aoeOff;
+}
+
+bool PartyBotAI::GetBossPetsOn(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() && itr->second.petsOn;
+}
+
+std::vector<uint32> PartyBotAI::GetBossKillOrder(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr == s_activeBoss.end() ? std::vector<uint32>() : itr->second.killOrder;
+}
+
+// 25: damage dealers: the fighting enemy within 40 yd that comes first in the profile's kill order (nearest of
+// the same kind); looked up every 500 ms.
+Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
+{
+    if (m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS)
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (WorldTimer::getMSTimeDiff(m_killOrderTime, now) < 500)
+    {
+        Unit* pCached = m_killOrderGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_killOrderGuid);
+        if (pCached && pCached->IsAlive() && IsValidHostileTarget(pCached) && !IsForbiddenTarget(pCached))
+        {
+            reason = "kill order";
+            return pCached;
+        }
+        if (m_killOrderGuid.IsEmpty())
+            return nullptr;
+    }
+    m_killOrderTime = now;
+    m_killOrderGuid.Clear();
+    std::vector<uint32> const order = GetBossKillOrder(m_leaderGuid);
+    if (order.empty())
+        return nullptr;
+    std::list<Unit*> units;
+    MaNGOS::AnyUnitInObjectRangeCheck check(me, 40.0f);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+    Cell::VisitAllObjects(me, searcher, 40.0f);
+    Unit* pBest = nullptr;
+    size_t bestRank = order.size();
+    float bestDist = 0.0f;
+    for (Unit* pUnit : units)
+    {
+        if (pUnit->GetTypeId() != TYPEID_UNIT || !pUnit->IsAlive() || !pUnit->IsInCombat())
+            continue;
+        size_t const rank = std::find(order.begin(), order.end(), pUnit->GetEntry()) - order.begin();
+        if (rank >= order.size() || rank > bestRank)
+            continue;
+        if (!IsValidHostileTarget(pUnit) || IsForbiddenTarget(pUnit))
+            continue;
+        float const dist = me->GetDistance(pUnit);
+        if (!pBest || rank < bestRank || dist < bestDist)
+        {
+            pBest = pUnit;
+            bestRank = rank;
+            bestDist = dist;
+        }
+    }
+    if (!pBest)
+        return nullptr;
+    // Keep the current target when it is of the same kind (no switching between two mages).
+    if (Unit* pVictim = me->GetVictim())
+        if (pVictim != pBest && pVictim->IsAlive() && pVictim->GetEntry() == pBest->GetEntry() && IsValidHostileTarget(pVictim))
+            pBest = pVictim;
+    m_killOrderGuid = pBest->GetObjectGuid();
+    reason = "kill order";
+    return pBest;
 }
 
 PartyBotAoEMode PartyBotAI::GetEffectiveAoEMode() const
@@ -8350,7 +8455,8 @@ void PartyBotAI::GoToRoleSpot()
     OrderHoldSpot(me->GetMapId(), x, y, z);
     m_roleSpotName = name;
     m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
-    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
+    // 25 (user): hunters move freely in fights (range, line of sight), like melee.
+    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS && me->GetClass() != CLASS_HUNTER;
     m_roleSpotLeash = m_role == ROLE_MELEE_DPS ? !m_homeSpot : m_role == ROLE_TANK && m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
         me->GetDistance(x, y, z, SizeFactor::None), !m_homeSpot ? (m_roleSpotLeash ? ", melee leash" : "") :
@@ -11390,7 +11496,11 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
             }
         }
 
-        if (m_spells.warlock.pImmolate &&
+        // 25 (Razorgore: 251 damage-over-time casts on adds of 7-9k health, 45 Shadow Bolts): damage over time only
+        // on a boss or a target with 30k+ health; quick kills get Shadow Bolt.
+        bool const longTarget = IsBossTarget(pVictim) || pVictim->GetHealth() >= 30000;
+
+        if (longTarget && m_spells.warlock.pImmolate &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pImmolate))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pImmolate) == SPELL_CAST_OK)
@@ -11404,7 +11514,7 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
-        if (m_spells.warlock.pCorruption &&
+        if (longTarget && m_spells.warlock.pCorruption &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pCorruption))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pCorruption) == SPELL_CAST_OK)
@@ -11437,7 +11547,7 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
 
         // 20b: a warlock with an assigned boss curse never replaces it with Curse of Agony on a boss
         // (one curse per warlock and target).
-        if (m_spells.warlock.pCurseofAgony && !(IsBossTarget(pVictim) && GetAssignedBossCurse()) &&
+        if (longTarget && m_spells.warlock.pCurseofAgony && !(IsBossTarget(pVictim) && GetAssignedBossCurse()) &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pCurseofAgony))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pCurseofAgony) == SPELL_CAST_OK)

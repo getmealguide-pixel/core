@@ -167,6 +167,8 @@ struct PartyBotBossProfile
     bool homeSpots = false;               // 25: "spots home": role spots only while nothing is to be fought
     uint32 eggWaitSeconds = 0;            // 25: damage dealers wait this long after Razorgore's last egg (0 = no wait)
     bool aoeOff = false;                  // 25: "aoe off": damage dealers' automatic area spells off while active
+    bool petsOn = false;                  // 25: "pets on": raid pets attack the hunter's/warlock's target (adds too)
+    std::vector<uint32> killOrder;        // 25: "kill <entry> ..": damage dealers take these first, in this order
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -376,6 +378,11 @@ public:
     static bool GetBossHomeSpots(ObjectGuid leaderGuid);   // 25
     static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
+    static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
+    static std::vector<uint32> GetBossKillOrder(ObjectGuid leaderGuid); // 25
+    Unit* GetKillOrderTarget(char const*& reason) const;   // 25
+    mutable ObjectGuid m_killOrderGuid;                    // 25: cached kill-order target (500 ms)
+    mutable uint32 m_killOrderTime = 0;
     static bool GetBossCurses(ObjectGuid leaderGuid);
     static bool GetBossCamp(ObjectGuid leaderGuid);
     static int32 GetBossOtWait(ObjectGuid leaderGuid);  // seconds, -1 = default (no active profile or no otwait line)

@@ -1978,45 +1978,42 @@ SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* p
 template <class T>
 SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* pTarget, int32 missingHealth, std::set<SpellEntry const*, T>& spellList) const
 {
-    SpellEntry const* pHealSpell = nullptr;
-    int32 healthDiff = INT32_MAX;
-
-    // Find most efficient healing spell.
-    for (const auto pSpellEntry : spellList)
+    // 25 (2026-11-15 Razorgore: 153x Lesser Heal rank 1): the weakest castable rank whose real heal (with the
+    // healer's +healing) covers the missing health; nothing covers it: the strongest castable rank.
+    SpellEntry const* pStrongest = nullptr;
+    SpellEntry const* pBest = nullptr;
+    for (const auto pSpellEntry : spellList) // sorted from strongest to weakest
     {
-        if (CanTryToCastSpell(pTarget, pSpellEntry))
+        if (!CanTryToCastSpell(pTarget, pSpellEntry))
+            continue;
+        float heal = 0.0f;
+        for (uint32 i = 0; i < MAX_SPELL_EFFECTS; i++)
         {
-            int32 basePoints = 0;
-            for (uint32 i = 0; i < MAX_SPELL_EFFECTS; i++)
+            switch (pSpellEntry->Effect[i])
             {
-                switch (pSpellEntry->Effect[i])
-                {
-                    case SPELL_EFFECT_HEAL:
-                        basePoints += pSpellEntry->EffectBasePoints[i];
-                        break;
-                    case SPELL_EFFECT_APPLY_AURA:
-                    case SPELL_EFFECT_PERSISTENT_AREA_AURA:
-                    case SPELL_EFFECT_APPLY_AREA_AURA_PARTY:
-                        if (pSpellEntry->EffectApplyAuraName[i] == SPELL_AURA_PERIODIC_HEAL)
-                            basePoints += ((pSpellEntry->GetDuration() / pSpellEntry->EffectAmplitude[i]) * pSpellEntry->EffectBasePoints[i]);
-                        break;
-                }
+                case SPELL_EFFECT_HEAL:
+                    heal += me->SpellHealingBonusDone(pTarget, pSpellEntry, SpellEffectIndex(i),
+                        float(pSpellEntry->EffectBasePoints[i] + 1), HEAL);
+                    break;
+                case SPELL_EFFECT_APPLY_AURA:
+                case SPELL_EFFECT_PERSISTENT_AREA_AURA:
+                case SPELL_EFFECT_APPLY_AREA_AURA_PARTY:
+                    if (pSpellEntry->EffectApplyAuraName[i] == SPELL_AURA_PERIODIC_HEAL && pSpellEntry->EffectAmplitude[i])
+                        heal += (pSpellEntry->GetDuration() / pSpellEntry->EffectAmplitude[i]) *
+                            me->SpellHealingBonusDone(pTarget, pSpellEntry, SpellEffectIndex(i),
+                                float(pSpellEntry->EffectBasePoints[i] + 1), DOT);
+                    break;
             }
-
-            int32 const diff = basePoints - missingHealth;
-            if (std::abs(diff) < healthDiff)
-            {
-                healthDiff = diff;
-                pHealSpell = pSpellEntry;
-            }
-
-            // Healing spells are sorted from strongest to weakest.
-            if (diff < 0)
-                break;
         }
+        if (!pStrongest)
+            pStrongest = pSpellEntry;
+        if (heal >= float(missingHealth))
+            pBest = pSpellEntry;
+        else
+            break;
     }
 
-    return pHealSpell;
+    return pBest ? pBest : pStrongest;
 }
 
 int32 CombatBotBaseAI::GetIncomingdamage(Unit const* pTarget) const
@@ -2060,7 +2057,9 @@ bool CombatBotBaseAI::HealInjuredTargetPeriodic(Unit* pTarget)
 
 bool CombatBotBaseAI::HealInjuredTargetDirect(Unit* pTarget)
 {
-    if (SpellEntry const* pHealSpell = SelectMostEfficientHealingSpell(pTarget, m_spellListDirectHeal))
+    // 25: the heal lands after its cast: count the melee damage coming in meanwhile.
+    int32 const need = int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + GetIncomingdamage(pTarget);
+    if (SpellEntry const* pHealSpell = SelectMostEfficientHealingSpell(pTarget, need, m_spellListDirectHeal))
         if (DoCastSpell(pTarget, pHealSpell) == SPELL_CAST_OK)
             return true;
 
