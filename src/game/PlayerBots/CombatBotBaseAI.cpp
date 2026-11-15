@@ -1985,13 +1985,14 @@ SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* p
 {
     // 25 (2026-11-15 Razorgore: 153x Lesser Heal rank 1): the weakest castable rank whose real heal (with the
     // healer's +healing) covers the missing health; nothing covers it: the strongest castable rank.
+    // 26 (kill 21:46: druids 88-105x Rejuvenation rank 1, shamans 54-83x Healing Wave rank 1, priests up to 75x
+    // Lesser Heal rank 1, almost all while out of mana): the 35% floor counts from the strongest rank the healer
+    // knows, not the strongest it can pay; nothing castable above it = no cast (mana regenerates meanwhile).
     SpellEntry const* pStrongest = nullptr;
     SpellEntry const* pBest = nullptr;
-    float strongestHeal = 0.0f;
+    float strongestHeal = -1.0f;
     for (const auto pSpellEntry : spellList) // sorted from strongest to weakest
     {
-        if (!CanTryToCastSpell(pTarget, pSpellEntry))
-            continue;
         float heal = 0.0f;
         for (uint32 i = 0; i < MAX_SPELL_EFFECTS; i++)
         {
@@ -2011,14 +2012,15 @@ SpellEntry const* CombatBotBaseAI::SelectMostEfficientHealingSpell(Unit const* p
                     break;
             }
         }
-        if (!pStrongest)
-        {
-            pStrongest = pSpellEntry;
+        if (strongestHeal < 0.0f)
             strongestHeal = heal;
-        }
         // 25 (14:45 test: 227x Healing Wave rank 1): never a rank under 35% of the strongest one (useless casts).
         if (heal < strongestHeal * 0.35f)
             break;
+        if (!CanTryToCastSpell(pTarget, pSpellEntry))
+            continue;
+        if (!pStrongest)
+            pStrongest = pSpellEntry;
         if (heal >= float(missingHealth))
             pBest = pSpellEntry;
         else

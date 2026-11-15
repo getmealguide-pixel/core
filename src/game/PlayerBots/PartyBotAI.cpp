@@ -231,6 +231,7 @@ enum PartyBotSpells
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
 #define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
+#define PB_KILL_FINISH_PCT 35.0f     // 26: a kill-order enemy under this health is finished before switching kinds
 #define PB_CLEAVE_RANGE 12.0f        // 26: a non-boss enemy's front cleave reaches group members this close to it
 #define PB_CLEAVE_CONE (60.0f * M_PI_F / 180.0f) // 26: ... within this angle of its facing
 #define PB_CLEAVE_MOVE_MS 3000       // 26: one step around an enemy per this time (no dancing)
@@ -7109,8 +7110,12 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
             continue;
         if (!IsValidHostileTarget(pUnit) || IsForbiddenTarget(pUnit))
             continue;
+        // 26 (user 2026-11-15 kill: "not focused on killing them, mages almost kill a mob and then switch"; 482
+        // kill-order switches of 8 mages in 4 min, each bot took the nearest): of the top kind the one with the
+        // least health, so the damage dealers converge on one enemy; same health: the nearest.
         float const dist = me->GetDistance(pUnit);
-        if (!pBest || rank < bestRank || dist < bestDist)
+        if (!pBest || rank < bestRank || pUnit->GetHealth() < pBest->GetHealth() ||
+           (pUnit->GetHealth() == pBest->GetHealth() && dist < bestDist))
         {
             pBest = pUnit;
             bestRank = rank;
@@ -7119,9 +7124,13 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     }
     if (!pBest)
         return nullptr;
-    // Keep the current target when it is of the same kind (no switching between two mages).
+    // Keep the current target when it is of the same kind (no switching between two mages), and (26) any kill-order
+    // enemy under PB_KILL_FINISH_PCT health is finished before a higher kind is taken.
     if (Unit* pVictim = me->GetVictim())
-        if (pVictim != pBest && pVictim->IsAlive() && pVictim->GetEntry() == pBest->GetEntry() && IsValidHostileTarget(pVictim))
+        if (pVictim != pBest && pVictim->IsAlive() && IsValidHostileTarget(pVictim) && !IsForbiddenTarget(pVictim) &&
+           (pVictim->GetEntry() == pBest->GetEntry() ||
+           (pVictim->GetHealthPercent() < PB_KILL_FINISH_PCT &&
+            std::find(order.begin(), order.end(), pVictim->GetEntry()) != order.end())))
             pBest = pVictim;
     m_killOrderGuid = pBest->GetObjectGuid();
     reason = "kill order";
@@ -9959,8 +9968,12 @@ bool PartyBotAI::UpdateBossTankDistance()
     float const radius = centreDist(me->GetPositionX(), me->GetPositionY(), bx, by);
     float const myAngle = pBoss->GetAngle(me), facing = pBoss->GetOrientation();
     // Also when he turned and this bot is now off his sides (11:26 test: a rogue stood behind him).
+    // 26 (Razorgore kill: all 7 deaths = melee, his Cleave + War Stomp, "no free place on his sides"): behind is
+    // only closed for bosses with a tail attack (scripts: Onyxia, Nefarian, Vaelastrasz, Sapphiron).
+    uint32 const bossEntry = pBoss->GetEntry();
+    bool const tailAttack = bossEntry == 10184 || bossEntry == 11583 || bossEntry == 13020 || bossEntry == 15989;
     float const myDiff = std::fabs(std::remainder(myAngle - facing, 2.0f * M_PI_F));
-    bool const offSide = myDiff < PB_TANK_CLEAR_CONE || myDiff > M_PI_F - PB_TANK_CLEAR_CONE;
+    bool const offSide = myDiff < PB_TANK_CLEAR_CONE || (tailAttack && myDiff > M_PI_F - PB_TANK_CLEAR_CONE);
     if (!offSide && centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()) >= PB_TANK_CLEAR_DIST)
         return false;
     for (int step = 1; step <= 12; ++step)
@@ -9968,7 +9981,7 @@ bool PartyBotAI::UpdateBossTankDistance()
         {
             float const angle = myAngle + sign * step * (M_PI_F / 18.0f); // 10 degree steps
             float diff = std::fabs(std::remainder(angle - facing, 2.0f * M_PI_F)); // 0 = nose, pi = tail
-            if (diff < PB_TANK_CLEAR_CONE || diff > M_PI_F - PB_TANK_CLEAR_CONE)
+            if (diff < PB_TANK_CLEAR_CONE || (tailAttack && diff > M_PI_F - PB_TANK_CLEAR_CONE))
                 continue;
             float x = bx + radius * std::cos(angle), y = by + radius * std::sin(angle), z = me->GetPositionZ();
             if (centreDist(x, y, pTank->GetPositionX(), pTank->GetPositionY()) < PB_TANK_CLEAR_DIST)
