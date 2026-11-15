@@ -10983,11 +10983,11 @@ bool PartyBotAI::UpdateSpotPull()
             // boss (to 15 yd of where he is now, again each time it arrives) until he sees it and fights; then the
             // usual way back to the tank's spot. Only the timeout (60 s) ends it.
             if (m_spotPullTank && (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT) &&
-                me->GetDistance(pBoss, SizeFactor::None) > 15.0f)
+                me->GetDistance(pBoss, SizeFactor::None) > 25.0f)
             {
                 float const dist = me->GetDistance(pBoss, SizeFactor::None);
                 float const angle = me->GetAngle(pBoss);
-                float const walk = std::max(3.0f, dist - 15.0f);
+                float const walk = std::max(3.0f, dist - 25.0f); // gun range 30: shoots him from 25 yd
                 m_spotPullX = me->GetPositionX() + walk * std::cos(angle);
                 m_spotPullY = me->GetPositionY() + walk * std::sin(angle);
                 m_spotPullZ = pBoss->GetPositionZ();
