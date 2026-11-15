@@ -223,6 +223,7 @@ enum PartyBotSpells
 #define PB_LAST_STAND_HEALTH_PCT 25.0f // 23 (was 20): tank Last Stand below this health
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
+#define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
 #define PB_THREAT_FEIGN_MS 1500     // 20b: a hunter feigning for threat stands up after this (ms)
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
@@ -505,7 +506,7 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
         // (forced AoE of damage dealers excepted), never pull enemies that are not fighting yet
         // (weak ones excepted). Damage dealers with aoe off cast no damaging area spells.
         bool const dps = m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS;
-        if (dps && m_aoeMode == PB_AOE_OFF && IsDamageAreaSpell(pSpellEntry))
+        if (dps && GetEffectiveAoEMode() == PB_AOE_OFF && IsDamageAreaSpell(pSpellEntry))
             return false;
         bool const forced = dps && m_aoeMode == PB_AOE_FORCED;
 
@@ -624,7 +625,7 @@ Unit* PartyBotAI::SelectAttackTarget(Player* pLeader, char const*& reason) const
         // Who is the leader attacking.
         if (Unit* pVictim = pLeader->GetVictim())
         {
-            if (IsValidHostileTarget(pVictim) && !IsForbiddenTarget(pVictim))
+            if (IsValidHostileTarget(pVictim) && !IsForbiddenTarget(pVictim) && !IsOutsideTankArea(pVictim))
             {
                 reason = "leader's target";
                 return pVictim;
@@ -692,13 +693,14 @@ Unit* PartyBotAI::SelectPartyAttackTarget() const
             for (const auto pAttacker : pMember->GetAttackers())
             {
                 if (IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker) &&
-                    me->IsWithinDist(pAttacker, 50.0f))
+                    me->IsWithinDist(pAttacker, 50.0f) && !IsOutsideTankArea(pAttacker))
                     return pAttacker;
             }
             // 25: enemies hitting a creature a member controls (Razorgore on the orb) count too.
             if (Unit* pCharm = pMember->GetCharm())
                 for (const auto pAttacker : pCharm->GetAttackers())
-                    if (IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker) && me->IsWithinDist(pAttacker, 50.0f))
+                    if (IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker) && me->IsWithinDist(pAttacker, 50.0f) &&
+                        !IsOutsideTankArea(pAttacker))
                         return pAttacker;
         }
     }
@@ -1279,10 +1281,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (m_initialized && me->IsInWorld())
     {
         // Toggle: always; other follow modes: out of combat (a cast must not hold the bot back).
-        if (!m_holdPosition && (m_followMode == PB_FOLLOW_STACKED || !me->IsInCombat()))
+        // 25: a bot with a home spot never follows (it goes back to the spot instead).
+        if (!m_holdPosition && !m_homeSpot && (m_followMode == PB_FOLLOW_STACKED || !me->IsInCombat()))
             ReactToLeaderMovement();
 
-        if (!m_holdPosition)
+        if (!m_holdPosition && !m_homeSpot)
             StandUpToFollow();
 
         FaceCombatTarget();
@@ -1911,6 +1914,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Mark] %s: leaves %s (%s%s)", me->GetName(), GetLogName(pVictim).c_str(),
                     IsUntouchableRazorgore(pVictim) ? "Razorgore while eggs stand" : pKiter ? "kited by " : "CC mark",
                     pKiter && !IsUntouchableRazorgore(pVictim) ? pKiter->GetName() : "");
+                me->AttackStop(true);
+                pVictim = nullptr;
+            }
+            else if (IsOutsideTankArea(pVictim))
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: leaves %s (more than %.0f yd from its spot %s)", me->GetName(),
+                    GetLogName(pVictim).c_str(), PB_TANK_LEASH, m_roleSpotName.c_str());
                 me->AttackStop(true);
                 pVictim = nullptr;
             }
@@ -2947,6 +2957,8 @@ void PartyBotAI::OrderHoldSpot(uint32 mapId, float x, float y, float z)
 
 void PartyBotAI::OrderFollow()
 {
+    m_orbMt = false;
+    m_pullTargetGuids.clear();
     ClearOrderedTarget();
     m_hostilePullGuid.Clear();
     EndPullWait("follow order");
@@ -4749,7 +4761,8 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
 
         for (auto const pAttacker : pMember->GetAttackers())
         {
-            if (!IsValidHostileTarget(pAttacker) || IsForbiddenTarget(pAttacker) || !me->IsWithinDist(pAttacker, 50.0f))
+            if (!IsValidHostileTarget(pAttacker) || IsForbiddenTarget(pAttacker) || !me->IsWithinDist(pAttacker, 50.0f) ||
+                IsOutsideTankArea(pAttacker))
                 continue;
 
             if (filter != PB_LOOSE_ANY && IsBossTarget(pAttacker) != (filter == PB_LOOSE_BOSSES_ONLY))
@@ -5391,7 +5404,7 @@ void PartyBotAI::UpdateInCombatAI()
     // Area spells of damage dealers: auto on a pack of PartyBot.AutoAoE.MinTargets+ enemies around
     // the target, forced on any pack. CanTryToCastSpell keeps the crowd control and not-yet-pulled
     // rules (forced: not-yet-pulled only).
-    if (m_aoeMode != PB_AOE_OFF && !IsInDuel() && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS))
+    if (GetEffectiveAoEMode() != PB_AOE_OFF && !IsInDuel() && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS))
     {
         if (Unit* pVictim = me->GetVictim())
         {
@@ -6281,6 +6294,16 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("spots needs home (only while nothing is fought) or hold");
         }
+        else if (key == "aoe")
+        {
+            std::string mode;
+            in >> mode;
+            mode = ToLower(mode);
+            if (mode == "off" || mode == "auto")
+                profile.aoeOff = mode == "off";
+            else
+                problem("aoe needs off (no automatic area spells of damage dealers) or auto");
+        }
         else if (key == "eggwait")
         {
             uint32 seconds = 0;
@@ -6388,6 +6411,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# spots home: bots use their spot only while nothing is fought (and in a wait); fighting they move freely.\n"
             "#   The mt spot is always held. No line: spots are held (the bots fight from them).\n"
             "# eggwait <s>: Razorgore: damage dealers wait <s> after the last egg (they stand on their spot meanwhile).\n"
+            "# aoe off: damage dealers cast no automatic area spells while the profile is on (no line: auto).\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
@@ -6415,6 +6439,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "spots home\n";
     if (profile.eggWaitSeconds)
         file << "eggwait " << profile.eggWaitSeconds << '\n';
+    if (profile.aoeOff)
+        file << "aoe off\n";
     for (auto const& data : profile.resetData)
         file << "resetdata " << data.first << ' ' << data.second << '\n';
     if (profile.healTank || profile.healBomb)
@@ -6529,6 +6555,18 @@ bool PartyBotAI::GetBossHomeSpots(ObjectGuid leaderGuid)
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
     return itr != s_activeBoss.end() && itr->second.homeSpots;
+}
+
+bool PartyBotAI::GetBossAoEOff(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() && itr->second.aoeOff;
+}
+
+PartyBotAoEMode PartyBotAI::GetEffectiveAoEMode() const
+{
+    return m_aoeMode == PB_AOE_AUTO && GetBossAoEOff(m_leaderGuid) ? PB_AOE_OFF : m_aoeMode;
 }
 
 uint32 PartyBotAI::GetBossEggWait(ObjectGuid leaderGuid)
@@ -7641,6 +7679,7 @@ void PartyBotAI::StartOrbJob(ObjectGuid orbGuid)
     m_orbClicks = 0;
     m_orbLastCastResult = -1;
     m_orbWaitWhy = nullptr;
+    m_orbMt = true;
     if (GameObject* pOrb = me->GetMap()->GetGameObject(orbGuid))
         if (GameObject* pLastEgg = pOrb->FindNearestGameObject(PB_GO_BLACK_DRAGON_EGG, 60.0f))
             m_orbLastEggGuid = pLastEgg->GetObjectGuid();
@@ -7801,6 +7840,13 @@ bool PartyBotAI::UpdateOrbJob()
                                 pAI->StartPullWait(wait * IN_MILLISECONDS);
                                 ++count;
                             }
+            // Phase 2: ranged, healers and corner tanks leave their spots in the fight (the middle is out of range of
+            // the wall below the orb); everyone comes back to the spot once nothing is fought.
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                            pAI->ReleaseHomeSpotsHold();
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: last egg: %u damage dealer(s) wait %u s", me->GetName(), count, wait);
             return false;
         }
@@ -8243,6 +8289,10 @@ void PartyBotAI::StartHostilePull(Unit* pBoss)
 
 void PartyBotAI::CancelBossOpening(char const* why)
 {
+    m_orbMt = false;
+    m_pullTargetGuids.clear();
+    if (m_homeSpot)
+        LeaveRoleSpot(why); // 25: the profile is off: follow again
     if (!m_pullWaitArmedGuid.IsEmpty())
         EndPullWait(why);
     if (!m_hostilePullGuid.IsEmpty())
@@ -8300,13 +8350,19 @@ void PartyBotAI::GoToRoleSpot()
     OrderHoldSpot(me->GetMapId(), x, y, z);
     m_roleSpotName = name;
     m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
-    m_roleSpotLeash = m_role == ROLE_MELEE_DPS && !m_homeSpot;
+    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
+    m_roleSpotLeash = m_role == ROLE_MELEE_DPS ? !m_homeSpot : m_role == ROLE_TANK && m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
-        me->GetDistance(x, y, z, SizeFactor::None), m_homeSpot ? ", home spot (free in a fight)" : m_roleSpotLeash ? ", melee leash" : "");
+        me->GetDistance(x, y, z, SizeFactor::None), !m_homeSpot ? (m_roleSpotLeash ? ", melee leash" : "") :
+        m_role == ROLE_TANK ? ", home spot (fights what comes within 20 yd of it)" : m_homeHoldInFight ? ", home spot (held in fights)" :
+        ", home spot (free in a fight)");
 }
 
 std::string PartyBotAI::GetRoleSpotName() const
 {
+    // 25: the bot that took Razorgore's orb tanks him on spot mt, whatever its slot.
+    if (m_orbMt && m_role == ROLE_TANK)
+        return "mt";
     // 23 (user 2026-11-15): a spot saved under this bot's name, then under its class (hunter, mage, ..),
     // beats its role spot. Tanks keep their slot spots (mt, ot1..).
     if (m_role != ROLE_TANK)
@@ -8422,6 +8478,13 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     return text;
 }
 
+// 25: a tank holding its home spot (corner) fights only enemies within PB_TANK_LEASH of the spot.
+bool PartyBotAI::IsOutsideTankArea(Unit const* pUnit) const
+{
+    return m_role == ROLE_TANK && m_homeSpot && m_holdPosition && pUnit->GetMapId() == m_holdMapId &&
+        pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH;
+}
+
 // 25 (user 2026-11-15): a home spot is held only while nothing is to be fought (no target, no attack order, no
 // enemy on this bot, a group member or what a member controls) or while waiting; then the bot walks back to it.
 // In a fight it moves freely (it does not freeze in a bad place).
@@ -8430,8 +8493,23 @@ void PartyBotAI::UpdateHomeSpot(bool waiting)
     if (!m_homeSpot || m_roleSpotName.empty() || me->GetMapId() != m_holdMapId)
         return;
     Unit const* pOrdered = m_orderedTargetGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_orderedTargetGuid);
-    bool const fight = !waiting && (me->GetVictim() || (pOrdered && pOrdered->IsAlive()) || !me->GetAttackers().empty() ||
-        SelectPartyAttackTarget());
+    bool orderAlive = pOrdered && pOrdered->IsAlive();
+    // The pull's attack orders in a row (orb guards), then the spot.
+    if (!orderAlive && !m_pullTargetGuids.empty())
+    {
+        for (ObjectGuid const& guid : m_pullTargetGuids)
+            if (Unit* pNext = me->GetMap()->GetUnit(guid))
+                if (pNext->IsAlive() && IsValidHostileTarget(pNext))
+                {
+                    OrderAttack(pNext, true);
+                    orderAlive = true;
+                    break;
+                }
+        if (!orderAlive)
+            m_pullTargetGuids.clear();
+    }
+    bool const fight = !waiting && (orderAlive || (!m_homeHoldInFight && (me->GetVictim() || !me->GetAttackers().empty() ||
+        SelectPartyAttackTarget())));
     if (fight && m_holdPosition)
     {
         m_holdPosition = false;
@@ -8461,7 +8539,7 @@ bool PartyBotAI::IsLeashTargetNear() const
         return false;
     Unit const* pVictim = me->GetVictim();
     return pVictim && pVictim->IsAlive() && pVictim->GetMapId() == m_holdMapId &&
-        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= PB_MELEE_LEASH;
+        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= (m_role == ROLE_TANK ? PB_TANK_LEASH : PB_MELEE_LEASH);
 }
 
 // Off-tank on a tank pull: holds where it stands (walking in early could aggro the boss before the

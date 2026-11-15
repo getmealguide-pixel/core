@@ -3212,28 +3212,40 @@ bool ChatHandler::HandlePartyBotUseGObjectCommand(char* args)
 // breaks the nearest egg and holds him until the control ends (log [Orb]).
 bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
 {
-    // A selected bot, else the group's main tank bot (tank slot mt).
+    // A selected bot, else the group's tank bot with the lowest slot (mt, else ot1 when you hold mt yourself).
     Player* pLeader = GetSession()->GetPlayer();
     Player* pTarget = GetSelectedPlayer();
-    if ((!pTarget || pTarget == pLeader) && pLeader->GetGroup())
-    {
+    if (pTarget && (pTarget == pLeader || !GetCommandedPartyBotAI(pTarget)))
         pTarget = nullptr;
+    if (!pTarget && pLeader->GetGroup())
+    {
         PartyBotTankSlotMap slots;
         PartyBotAI::ResolveTankSlots(pLeader->GetGroup(), slots);
-        for (GroupReference* itr = pLeader->GetGroup()->GetFirstMember(); itr != nullptr && !pTarget; itr = itr->next())
+        uint8 bestSlot = PB_TANK_SLOT_MAX;
+        for (GroupReference* itr = pLeader->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
             if (Player* pMember = itr->getSource())
-                if (pMember != pLeader && PartyBotAI::GetSlotOf(slots, pMember) == PB_TANK_SLOT_MT)
-                    pTarget = pMember;
+                if (pMember != pLeader && GetCommandedPartyBotAI(pMember))
+                {
+                    uint8 const slot = PartyBotAI::GetSlotOf(slots, pMember);
+                    if (slot != PB_TANK_SLOT_NONE && slot < bestSlot)
+                    {
+                        bestSlot = slot;
+                        pTarget = pMember;
+                    }
+                }
     }
-    PartyBotAI* pAI = (pTarget && pTarget != pLeader) ? GetCommandedPartyBotAI(pTarget) : nullptr;
+    PartyBotAI* pAI = pTarget ? GetCommandedPartyBotAI(pTarget) : nullptr;
     if (!pAI)
     {
-        SendSysMessage("No main tank bot: select a bot, or add a tank bot.");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb pull refused: no tank bot", pLeader->GetName());
+        SendSysMessage("No tank bot: add a tank bot, or select the bot that should take the orb.");
         SetSentErrorMessage(true);
         return false;
     }
     if (pAI->IsOrbJobActive())
     {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb pull refused: %s is already on the orb job", pLeader->GetName(),
+            pTarget->GetName());
         PSendSysMessage("%s is already on the orb job.", pTarget->GetName());
         SetSentErrorMessage(true);
         return false;
@@ -3241,6 +3253,8 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
     GameObject* pOrb = pTarget->FindNearestGameObject(177808, 150.0f); // Orb of Domination
     if (!pOrb || !pOrb->isSpawned())
     {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb pull refused: %s is more than 150 yd from the orb", pLeader->GetName(),
+            pTarget->GetName());
         PSendSysMessage("%s: no Orb of Domination within 150 yards (Razorgore's room, boss not dead).", pTarget->GetName());
         SetSentErrorMessage(true);
         return false;
@@ -3249,9 +3263,17 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
 
     // The pull: every other bot except healers attacks the orb guards (Grethok the Controller first: he mind
     // controls); after him they take the guards that fight them as usual.
-    Creature* pGuard = pOrb->FindNearestCreature(12557, 40.0f, true); // Grethok the Controller
-    if (!pGuard)
-        pGuard = pOrb->FindNearestCreature(14456, 40.0f, true);      // Blackwing Guardsman
+    // Kill order: Grethok the Controller (12557) first, then the Blackwing Guardsmen (14456).
+    std::vector<ObjectGuid> guards;
+    for (uint32 const entry : { 12557u, 14456u })
+    {
+        std::list<Creature*> found;
+        pOrb->GetCreatureListWithEntryInGrid(found, entry, 40.0f);
+        for (Creature* pFound : found)
+            if (pFound->IsAlive())
+                guards.push_back(pFound->GetObjectGuid());
+    }
+    Creature* pGuard = guards.empty() ? nullptr : pLeader->GetMap()->GetCreature(guards.front());
     std::string attackers;
     if (pGuard && pLeader->GetGroup())
         for (GroupReference* itr = pLeader->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
@@ -3265,6 +3287,7 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
                             pMemberAI->GoToRoleSpot();
                         if (pMemberAI->GetRole() != ROLE_HEALER && pMember->IsValidAttackTarget(pGuard))
                         {
+                            pMemberAI->SetPullTargets(guards);
                             pMemberAI->OrderAttack(pGuard, true);
                             attackers += (attackers.empty() ? "" : ", ") + std::string(pMember->GetName());
                         }

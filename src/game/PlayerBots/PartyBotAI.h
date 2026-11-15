@@ -166,6 +166,7 @@ struct PartyBotBossProfile
     uint8 healBomb = 0;                   // 23: healers that heal only bombed players (druids first)
     bool homeSpots = false;               // 25: "spots home": role spots only while nothing is to be fought
     uint32 eggWaitSeconds = 0;            // 25: damage dealers wait this long after Razorgore's last egg (0 = no wait)
+    bool aoeOff = false;                  // 25: "aoe off": damage dealers' automatic area spells off while active
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -374,6 +375,7 @@ public:
     static bool HasActiveBossProfile(ObjectGuid leaderGuid);
     static bool GetBossHomeSpots(ObjectGuid leaderGuid);   // 25
     static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
+    static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossCurses(ObjectGuid leaderGuid);
     static bool GetBossCamp(ObjectGuid leaderGuid);
     static int32 GetBossOtWait(ObjectGuid leaderGuid);  // seconds, -1 = default (no active profile or no otwait line)
@@ -430,8 +432,17 @@ public:
     void LeaveRoleSpot(char const* why);          // logged; back to following
     // 25: a home spot (profile "spots home", every role spot but mt): held only while nothing is to be fought or
     // during a wait; in a fight the bot moves freely and comes back afterwards.
+    // Melee leave it in any fight; ranged, healers and tanks hold it (tanks fight what comes near it) and leave
+    // it only for an attack order (the orb guards at the pull).
     void UpdateHomeSpot(bool waiting);
     bool m_homeSpot = false;
+    bool m_homeHoldInFight = false;              // 25: ranged/healer/tank: the home spot is held in fights too
+    std::vector<ObjectGuid> m_pullTargetGuids;   // 25: attack orders in a row (orb guards), then the home spot
+    bool m_orbMt = false;                        // 25: took Razorgore's orb: its role spot is mt (phase 2)
+    bool IsOutsideTankArea(Unit const* pUnit) const; // 25: a corner tank fights only near its home spot
+    PartyBotAoEMode GetEffectiveAoEMode() const;     // 25: auto is off while the boss profile says aoe off
+    void SetPullTargets(std::vector<ObjectGuid> const& guids) { m_pullTargetGuids = guids; }
+    void ReleaseHomeSpotsHold() { m_homeHoldInFight = false; } // 25: last egg: everyone fights freely
     bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
     void UpdateMeleeLeash();
     void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb
