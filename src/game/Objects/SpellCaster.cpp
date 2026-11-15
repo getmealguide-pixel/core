@@ -27,6 +27,7 @@
 #include "WorldPacket.h"
 #include "Opcodes.h"
 #include "Utilities/Random.h"
+#include "PlayerBotAI.h"
 
 Unit* SpellCaster::SelectMagnetTarget(Unit* victim, Spell* spell, SpellEffectIndex eff)
 {
@@ -1032,6 +1033,12 @@ int32 SpellCaster::DealHeal(Unit* pVictim, uint32 addhealth, SpellEntry const* s
         pVictim->AI()->HealedBy(pUnit, addhealth);
 
     int32 gain = pVictim->ModifyHealth(int32(addhealth));
+
+    // Project 26: healing done by party bots (also their totems) for the fight report.
+    if (pUnit)
+        if (Player* pBotHealer = pUnit->GetCharmerOrOwnerPlayerOrPlayerItself())
+            if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(pBotHealer->AI()))
+                pBotAI->OnHealDone(pVictim, addhealth, gain);
 
     SpellCaster* pHealer = this;
 

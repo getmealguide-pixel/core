@@ -42,6 +42,8 @@ class PlayerBotAI: public PlayerAI
         void UpdateAI(uint32 const /*diff*/) override; // Handle delayed teleports
         virtual void OnPlayerLogin() {}
         virtual void OnDamageTaken(Unit* /*pAttacker*/, uint32 /*damage*/, SpellEntry const* /*pSpell*/) {} // 23: death-cause log
+        virtual void OnDamageDone(Unit* /*pVictim*/, uint32 /*damage*/, bool /*byPet*/) {} // 26: fight report
+        virtual void OnHealDone(Unit* /*pVictim*/, uint32 /*amount*/, int32 /*gain*/) {}   // 26: fight report
         virtual void BeforeAddToMap(Player* player) {} // me=nullptr at call
         // Helpers
         // gender: GENDER_MALE / GENDER_FEMALE, anything else = random (ignored when cloning).

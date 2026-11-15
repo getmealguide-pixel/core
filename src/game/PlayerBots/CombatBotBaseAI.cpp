@@ -4028,10 +4028,13 @@ bool CombatBotBaseAI::UseItemEffect(Item* pItem, bool onlyToBreakCC)
                     if (onlyToBreakCC && !pSpellEntry->HasAttribute(SPELL_ATTR_EX_IMMUNITY_PURGES_EFFECT))
                         continue;
 
-                    if (pSpellEntry->IsPositiveSpell())
-                        return me->CastSpell(me, pSpellEntry, false, pItem) == SPELL_CAST_OK;
-                    else if (me->GetVictim())
-                        return me->CastSpell(me->GetVictim(), pSpellEntry, false, pItem) == SPELL_CAST_OK;
+                    Unit* pTarget = pSpellEntry->IsPositiveSpell() ? me : me->GetVictim();
+                    if (!pTarget)
+                        continue;
+                    if (me->CastSpell(pTarget, pSpellEntry, false, pItem) != SPELL_CAST_OK)
+                        return false;
+                    OnCastStarted(pTarget, pSpellEntry); // 26: fight report counts item spells too
+                    return true;
                 }
             }
         }

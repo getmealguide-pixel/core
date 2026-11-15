@@ -22,17 +22,72 @@
 #include "Group.h"
 #include "ObjectAccessor.h"
 
-// Brain layers, highest priority first. Each update the top layer that wants control
-// becomes active; higher layers may also restrict lower ones (e.g. "stay" forbids movement
-// while role duty still heals and fights).
-enum PartyBotLayer : uint8
+// 26 fight report: what kept a bot from its role duty on its last think tick (each early return of
+// UpdateAI sets one). Order of UpdateAI = brain priority (survival > encounter > commands > role duty).
+enum PartyBotBlock : uint8
 {
-    PB_LAYER_NONE,
-    PB_LAYER_SURVIVAL,  // potions, mana gem, bandages (task 16c)
-    PB_LAYER_ENCOUNTER, // encounter jobs (20a: disarm devices); beats orders and stay
-    PB_LAYER_COMMAND,   // player orders (stay)
-    PB_LAYER_ROLE_DUTY, // class/role logic: tank, heal, dps
-    PB_LAYER_FOLLOW,    // follow the leader
+    PB_BLOCK_NONE,
+    PB_BLOCK_ORB,          // Razorgore orb job
+    PB_BLOCK_LEADER_AWAY,  // leader in a battleground or on a taxi
+    PB_BLOCK_SURVIVAL,     // potion, healthstone, mana gem, bandage
+    PB_BLOCK_CONSUMES,     // flask, elixirs
+    PB_BLOCK_FIRE,         // walks out of ground fire
+    PB_BLOCK_KITE,
+    PB_BLOCK_SPOT_PULL,
+    PB_BLOCK_THREAT_CAP,   // damage dealer holds back (threat cap, boss not on a tank)
+    PB_BLOCK_AUTOREPEAT,   // wand or gun running (not hunters)
+    PB_BLOCK_DEVICE,
+    PB_BLOCK_CAMP,
+    PB_BLOCK_STEALTH,
+    PB_BLOCK_RANGED_PULL,
+    PB_BLOCK_PULL_WAIT,
+    PB_BLOCK_GRAB,         // tank runs out for a boss on a non-tank
+    PB_BLOCK_SPOT_WALK,    // walks back to its spot
+    PB_BLOCK_OT_WAIT,      // off-tank waits for the main tank's threat
+    PB_BLOCK_OT_HOLD,      // off-tank holds under the holding tank's threat
+    PB_BLOCK_TANK_CLEAR,   // steps away from the boss's tank (cleave)
+    PB_BLOCK_EAT_DRINK,
+    PB_BLOCK_BUFFING,      // out of combat: buffs / a cast while the group fights
+    PB_BLOCK_COUNT
+};
+
+// 26 fight report: where a bot's fight time went (one bucket per tick).
+enum PartyBotFightState : uint8
+{
+    PB_FS_CAST,       // a cast or channel runs
+    PB_FS_BLOCKED,    // a PartyBotBlock reason
+    PB_FS_GCD,        // global cooldown after its last spell
+    PB_FS_SWING,      // only auto-attack / auto shot running
+    PB_FS_MOVE,       // running (chase, follow, spot)
+    PB_FS_IDLE,       // nothing at all
+    PB_FS_DEAD,
+    PB_FS_NO_CONTROL, // stunned, feared, charmed
+    PB_FS_COUNT
+};
+
+struct PartyBotFightStats
+{
+    uint32 fightId = 0;                  // raid fight these numbers belong to
+    uint32 startMs = 0;                  // raid fight start (ms)
+    uint32 joinedAfterMs = 0;            // counted from this long after the fight start
+    uint32 lastTickMs = 0;
+    uint32 stateMs[PB_FS_COUNT] = {};
+    uint32 blockMs[PB_BLOCK_COUNT] = {};
+    std::map<uint32, uint32> casts;      // spell id -> casts started
+    uint32 cancels = 0;                  // own casts the bot stopped (heal target full, threat hold)
+    uint32 targetSwitches = 0;
+    ObjectGuid lastVictimGuid;
+    bool oom = false;                    // below PB_FIGHT_OOM_PCT mana now
+    uint32 oomCount = 0;
+    uint32 oomFirstMs = 0;               // ms after the fight start
+    uint32 oomMs = 0;
+    uint32 lastMana = 0;
+    uint64 damage = 0;                   // effective (no overkill), own
+    uint64 petDamage = 0;                // pet, totem, possessed creature
+    uint64 heal = 0;                     // effective
+    uint64 overheal = 0;
+    uint64 manaSpent = 0;
+    std::vector<std::string> deaths;     // "m:ss killer (last hit)"
 };
 
 // How the follow layer follows the leader.
@@ -176,6 +231,7 @@ enum PartyBotConsumeMode : uint8 { PB_CONSUMES_AUTO, PB_CONSUMES_FULL, PB_CONSUM
 enum PartyBotHealJob : uint8 { PB_HEAL_JOB_NONE, PB_HEAL_JOB_RAID, PB_HEAL_JOB_TANK, PB_HEAL_JOB_BOMB };
 
 struct PlayerPremadeSpecTemplate;
+struct PartyBotFightRecord; // 26: one raid fight per leader (PartyBotAI.cpp)
 
 class PartyBotAI : public CombatBotBaseAI
 {
@@ -231,10 +287,16 @@ public:
     bool ShouldEnterStealth() const;
     bool EnterStealthIfNeeded(SpellEntry const* pStealthSpell);
 
-    PartyBotLayer SelectLayer() const;
-    void SetActiveLayer(PartyBotLayer layer);
     void WakeUp();
-    char const* GetLayerName(PartyBotLayer layer) const;
+    // 26 fight report (PlayerBots.log [Fight], one block per raid fight).
+    void UpdateFightReport();                    // every tick: raid fight start/end, this bot's time buckets
+    void CountFightCast(uint32 spellId);
+    void OnDamageDone(Unit* pVictim, uint32 damage, bool byPet) override;
+    void OnHealDone(Unit* pVictim, uint32 amount, int32 gain) override;
+    void SaveFightLineOnRemoval();               // bot removed mid-fight: its line stays in the report
+    std::string BuildFightLine(uint64& damage, uint64& heal, uint64& overheal) const;
+    void EvaluateFight(PartyBotFightRecord& rec, uint32 now);
+    void WriteFightReport(PartyBotFightRecord& rec, char const* why, uint32 endMs);
     void OrderStay();
     // Player's attack/pull order: leaves stay/hold and attacks; the target beats the skull and
     // other marks until it dies or another order replaces it. overrideCC (attack, not pull): the
@@ -817,8 +879,8 @@ public:
     uint32 m_joinTime = 0;                       // set up at: out-of-fight spending refilled for PB_JOIN_TOPUP_MS
     mutable PartyBotTankSlotMap m_tankSlotCache;
     mutable uint32 m_tankSlotCacheTime = 0;
-    PartyBotLayer m_activeLayer = PB_LAYER_NONE;
-    char const* m_activeLayerName = "None";
+    PartyBotBlock m_block = PB_BLOCK_NONE;       // 26: early return of the last think tick
+    PartyBotFightStats m_fight;                  // 26: this bot's numbers of the current raid fight
 };
 
 #endif

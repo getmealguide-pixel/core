@@ -429,6 +429,10 @@ void PlayerBotMgr::Update(uint32 diff)
             {
                 if (iter->second->ai && iter->second->ai->me)
                 {
+                    // 26: a bot leaving mid-fight keeps its line in the fight report.
+                    if (PartyBotAI* pPartyAI = dynamic_cast<PartyBotAI*>(iter->second->ai.get()))
+                        pPartyAI->SaveFightLineOnRemoval();
+
                     if (!iter->second->ai->me->IsAlive())
                     {
                         // don't leave permanent corpse

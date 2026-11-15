@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <ctime>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -231,6 +232,10 @@ enum PartyBotSpells
 #define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
 #define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
 #define PB_DEATH_LOG_HITS 4          // 23: hits kept for the death log
+#define PB_FIGHT_EVAL_MS 200         // 26: raid fight start/end checked this often
+#define PB_FIGHT_QUIET_MS 5000       // 26: fight over once no live member fought this long (combat ends ~5 s after the last hit)
+#define PB_FIGHT_STALE_MS 30000      // 26: no bot of the leader checked the fight this long: written as it is
+#define PB_FIGHT_OOM_PCT 10.0f       // 26: out of mana below this
 #define PB_OT_HOLD_HIGH 0.9f         // 23: off-tank stops attacking at this share of the holding tank's boss threat
 #define PB_OT_HOLD_LOW 0.8f          // 23: ... and attacks again below this share
 #define PB_OT_WAIT_MAX 25            // 23: profile otwait limit (s), below PB_OT_DELAY_TIMEOUT
@@ -1274,9 +1279,16 @@ void PartyBotAI::OnPlayerLogin()
 
 void PartyBotAI::UpdateAI(uint32 const diff)
 {
+    // 26: raid fight report (also for the orb bot, dead and crowd-controlled bots).
+    if (m_initialized && me->IsInWorld())
+        UpdateFightReport();
+
     // 25: the orb job owns the bot completely, every world tick (its own body stands still while it steers).
     if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateOrbJob())
+    {
+        m_block = PB_BLOCK_ORB;
         return;
+    }
 
     if (m_initialized && me->IsInWorld())
     {
@@ -1356,6 +1368,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     if (!me->IsInWorld() || me->IsBeingTeleported())
         return;
+
+    // 26: a think tick; each early return below names what kept the bot from its role duty.
+    m_block = PB_BLOCK_NONE;
 
     if (!m_initialized)
     {
@@ -1487,6 +1502,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         }
 
         // Remain idle until we can join battleground.
+        m_block = PB_BLOCK_LEADER_AWAY;
         return;
     }
 
@@ -1497,6 +1513,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             me->GetMotionMaster()->Clear(false, true);
             me->GetMotionMaster()->MoveIdle();
         }
+        m_block = PB_BLOCK_LEADER_AWAY;
         return;
     }
 
@@ -1513,6 +1530,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_feignTrapPending = false;
         SpellCastResult const result = m_spells.hunter.pFrostTrap ? me->CastSpell(me, m_spells.hunter.pFrostTrap, false) :
             SPELL_FAILED_UNKNOWN;
+        if (result == SPELL_CAST_OK)
+            CountFightCast(m_spells.hunter.pFrostTrap->Id);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hunter] %s: Frost Trap while feigned: %s (result %u)", me->GetName(),
             result == SPELL_CAST_OK ? "laid" : "failed", uint32(result));
     }
@@ -1594,26 +1613,41 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // Survival layer (16c): potions, mana gem, bandages; also ends/stops a running bandage.
     if (UpdateSurvival())
+    {
+        m_block = PB_BLOCK_SURVIVAL;
         return;
+    }
     // 23: queued raid consumables (flask, elixirs).
     if (UpdateConsumes())
+    {
+        m_block = PB_BLOCK_CONSUMES;
         return;
+    }
 
     // F6: out of enemy ground fire, also on stay / move here, during a pull wait and while casting
     // (the kiter is left out while it kites).
     if (UpdateGroundFire())
+    {
+        m_block = PB_BLOCK_FIRE;
         return;
+    }
 
     // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
     UpdateBombWalk();
 
     // F3: a kiter with a boss runs its path (beats casts in progress, orders and stay).
     if (UpdateKite())
+    {
+        m_block = PB_BLOCK_KITE;
         return;
+    }
 
     // 20a encounter layer: hunter pull from the pull spot (beats auto shot, pull wait, stay, role duty).
     if (UpdateSpotPull())
+    {
+        m_block = PB_BLOCK_SPOT_PULL;
         return;
+    }
 
     // 20b threat cap (user 2026-11-14): a damage dealer too close to the off-tanks' boss threat holds
     // back like during a pull wait (survival, fire dodge, kite above still run). Before the casting
@@ -1625,6 +1659,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (UpdateThreatCap())
     {
         UpdatePullWait();
+        m_block = PB_BLOCK_THREAT_CAP;
         return;
     }
 
@@ -1640,6 +1675,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             else
                 UpdateInCombatAI_Hunter();
         }
+        else
+            m_block = PB_BLOCK_AUTOREPEAT;
 
         return;
     }
@@ -1656,6 +1693,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 if (pTarget->GetHealth() == pTarget->GetMaxHealth())
                 {
                     me->InterruptSpell(CURRENT_GENERIC_SPELL, true);
+                    ++m_fight.cancels;
                 }
             }
         }
@@ -1666,10 +1704,16 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // 20a encounter layer: a rogue with devices to disarm (beats ranged pull, pull wait, stay, role duty).
     if (UpdateDeviceJob())
+    {
+        m_block = PB_BLOCK_DEVICE;
         return;
+    }
     // 20b: a rogue camping a device (after the sweep) stays there and disarms it again.
     if (UpdateCampJob())
+    {
+        m_block = PB_BLOCK_CAMP;
         return;
+    }
     // .partybot stealth: the rogue gets stealthed (Vanish in combat) and attacks nothing (it still
     // follows the leader); ends with .partybot stealth off, an attack order or the walk to its spot.
     if (m_stealthOrder)
@@ -1678,22 +1722,29 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         if (pStealth && !me->HasAura(pStealth->Id))
         {
             if (!me->IsInCombat() && CanTryToCastSpell(me, pStealth) && DoCastSpell(me, pStealth) == SPELL_CAST_OK)
+            {
+                m_block = PB_BLOCK_STEALTH;
                 return;
+            }
             if (me->IsInCombat() && m_spells.rogue.pVanish && CanTryToCastSpell(me, m_spells.rogue.pVanish) &&
                 DoCastSpell(me, m_spells.rogue.pVanish) == SPELL_CAST_OK)
             {
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: Vanish for the stealth order (in combat)", me->GetName());
+                m_block = PB_BLOCK_STEALTH;
                 return;
             }
         }
         if (me->GetVictim())
             me->AttackStop(true);
-        SetActiveLayer(PB_LAYER_COMMAND);
+        m_block = PB_BLOCK_STEALTH;
         return;
     }
 
     if (!m_rangedPullGuid.IsEmpty() && UpdateRangedPull())
+    {
+        m_block = PB_BLOCK_RANGED_PULL;
         return;
+    }
 
     // 22: an armed wait (user main tank, event boss) starts its timer once the boss fights.
     if (IsPullWaiting() && !m_pullWaitArmedGuid.IsEmpty())
@@ -1743,6 +1794,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 GoToRoleSpot();
             }
             UpdatePullWait();
+            m_block = PB_BLOCK_PULL_WAIT;
             return;
         }
     }
@@ -1750,7 +1802,6 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (me->GetTargetGuid() == me->GetObjectGuid())
         me->ClearTarget();
 
-    SetActiveLayer(SelectLayer());
     bool const mayFollow = !m_holdPosition;
     // "toggle": stay stacked on the leader at all times, also in combat.
     bool const stackedFollow = mayFollow && m_followMode == PB_FOLLOW_STACKED;
@@ -1784,7 +1835,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // 20b: the top live tank runs out for a boss on a non-tank (taunt reach is melee) and brings it back.
     if (UpdateSpotGrab())
+    {
+        m_block = PB_BLOCK_GRAB;
         return;
+    }
 
     // 20b: an off-tank holding its role spot takes over the main tank spot once it has a boss's aggro.
     if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt")
@@ -1808,15 +1862,27 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // Holding position: getting back to the spot comes before role duty.
     if (m_holdPosition && ReturnToHoldSpot())
+    {
+        m_block = PB_BLOCK_SPOT_WALK;
         return;
+    }
     FaceBossOnSpot();
     UpdateMeleeLeash();
     if (UpdateOffTankDelay())
+    {
+        m_block = PB_BLOCK_OT_WAIT;
         return;
+    }
     if (UpdateOffTankThreatHold())
+    {
+        m_block = PB_BLOCK_OT_HOLD;
         return;
+    }
     if (UpdateBossTankDistance())
+    {
+        m_block = PB_BLOCK_TANK_CLEAR;
         return;
+    }
 
     // The group is fighting (a member within 50 yd is attacked) but this bot is not hit yet:
     // it joins the fight or heals instead of sitting down or buffing; a sitting bot stands up.
@@ -1852,6 +1918,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             }
             else if (me->IsMounted())
                 me->RemoveSpellsCausingAura(SPELL_AURA_MOUNTED);
+            m_block = PB_BLOCK_EAT_DRINK;
             return;
         }
 
@@ -1889,13 +1956,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
         if (mayFollow && pLeader->IsMoving())
             m_isBuffing = false;
-        else
+        else if (m_isBuffing || me->IsNonMeleeSpellCasted())
         {
-            if (m_isBuffing)
-                return;
-
-            if (me->IsNonMeleeSpellCasted())
-                return;
+            m_block = PB_BLOCK_BUFFING;
+            return;
         }
     }
 
@@ -2031,47 +2095,6 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         UpdateInCombatAI();
 }
 
-
-PartyBotLayer PartyBotAI::SelectLayer() const
-{
-    if (m_holdPosition || m_followMode == PB_FOLLOW_STACKED)
-        return PB_LAYER_COMMAND;
-
-    if (me->IsInCombat() || me->GetVictim())
-        return PB_LAYER_ROLE_DUTY;
-
-    return PB_LAYER_FOLLOW;
-}
-
-char const* PartyBotAI::GetLayerName(PartyBotLayer layer) const
-{
-    switch (layer)
-    {
-        case PB_LAYER_SURVIVAL:
-            return "Survival";
-        case PB_LAYER_ENCOUNTER:
-            return "Encounter(devices)";
-        case PB_LAYER_COMMAND:
-            return m_holdPosition ? "Command(stay)" : "Command(toggle)";
-        case PB_LAYER_ROLE_DUTY:
-            return "RoleDuty";
-        case PB_LAYER_FOLLOW:
-            return "Follow";
-        default:
-            return "None";
-    }
-}
-
-void PartyBotAI::SetActiveLayer(PartyBotLayer layer)
-{
-    char const* const name = GetLayerName(layer);
-    if (name == m_activeLayerName)
-        return;
-
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: %s -> %s", me->GetName(), m_activeLayerName, name);
-    m_activeLayer = layer;
-    m_activeLayerName = name;
-}
 
 void PartyBotAI::OrderStay()
 {
@@ -2335,6 +2358,7 @@ bool PartyBotAI::HealsBeforeCC()
 // (e.g. druid Hibernate on its own attacker). A new one first judges the previous one.
 void PartyBotAI::OnCastStarted(Unit* pTarget, SpellEntry const* pSpellEntry)
 {
+    CountFightCast(pSpellEntry->Id);
     bool const isCC = pSpellEntry == GetCrowdControlSpell() ||
         (me->GetClass() == CLASS_WARLOCK && pSpellEntry == m_spells.warlock.pFear);
     if (!isCC || pTarget == me)
@@ -2350,6 +2374,426 @@ void PartyBotAI::OnCastStarted(Unit* pTarget, SpellEntry const* pSpellEntry)
     m_ccCastTime = pSpellEntry->GetCastTime(me);
     m_ccCastX = me->GetPositionX();
     m_ccCastY = me->GetPositionY();
+}
+
+// 26 fight report (PlayerBots.log [Fight]): one block per raid fight. A fight starts when a member of the
+// leader's group (on the checking bot's map) fights and ends PB_FIGHT_QUIET_MS after the last live member
+// left combat (kill, wipe, reset). One line per bot: damage, healing, mana, where its time went (cast,
+// global cooldown, auto-attack, moving, idle, held back by an early return of UpdateAI, dead, no control),
+// casts per spell, cancelled casts, target switches, out-of-mana time, deaths.
+struct PartyBotFightLine
+{
+    uint8 order;      // tanks, healers, melee, ranged
+    std::string name;
+    std::string text;
+};
+
+struct PartyBotFightRecord
+{
+    uint32 id = 0;
+    bool active = false;
+    uint32 startMs = 0;
+    time_t startTime = 0;
+    uint32 quietSince = 0;                       // no live member in combat since (ms), 0 = fighting
+    uint32 lastEvalMs = 0;
+    ObjectGuid bossGuid;                         // first world boss seen fighting
+    std::string bossName;
+    std::vector<PartyBotFightLine> removedLines; // bots removed during the fight
+    uint64 removedDamage = 0;
+    uint64 removedHeal = 0;
+    uint64 removedOverheal = 0;
+};
+
+static std::mutex s_fightMutex;
+static std::map<ObjectGuid, PartyBotFightRecord> s_fights; // leader -> current / last fight
+static uint32 s_lastFightId = 0;
+
+static_assert(PB_BLOCK_COUNT == 22, "fight report: block names below");
+static char const* GetFightBlockName(uint8 block)
+{
+    static char const* const names[PB_BLOCK_COUNT] = { "", "orb job", "leader away", "potion/bandage", "consumables",
+        "fire dodge", "kiting", "spot pull", "threat hold", "wand/gun running", "device job", "device camp",
+        "stealth order", "ranged pull", "pull wait", "boss grab", "walk to spot", "off-tank wait", "off-tank threat hold",
+        "away from tank", "eat/drink", "buffing" };
+    return block < PB_BLOCK_COUNT ? names[block] : "?";
+}
+
+static std::string FormatFightAmount(uint64 amount)
+{
+    char buffer[32];
+    if (amount >= 1000000)
+        snprintf(buffer, sizeof(buffer), "%.2fm", amount / 1000000.0);
+    else if (amount >= 1000)
+        snprintf(buffer, sizeof(buffer), "%.1fk", amount / 1000.0);
+    else
+        snprintf(buffer, sizeof(buffer), "%u", uint32(amount));
+    return buffer;
+}
+
+// m:ss
+static std::string FormatFightTime(uint32 ms)
+{
+    char buffer[16];
+    snprintf(buffer, sizeof(buffer), "%u:%02u", ms / 60000, (ms / 1000) % 60);
+    return buffer;
+}
+
+static std::string FormatClock(time_t time)
+{
+    std::tm parts = {};
+#ifdef _WIN32
+    localtime_s(&parts, &time);
+#else
+    localtime_r(&time, &parts);
+#endif
+    char buffer[16];
+    strftime(buffer, sizeof(buffer), "%H:%M:%S", &parts);
+    return buffer;
+}
+
+static uint8 FightRoleOrder(CombatBotRoles role)
+{
+    return role == ROLE_TANK ? 0 : role == ROLE_HEALER ? 1 : role == ROLE_MELEE_DPS ? 2 : 3;
+}
+
+static uint32 FightSeconds(uint32 ms)
+{
+    return (ms + 500) / 1000;
+}
+
+void PartyBotAI::UpdateFightReport()
+{
+    uint32 const now = WorldTimer::getMSTime();
+    uint32 fightId = 0, fightStart = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_fightMutex);
+        PartyBotFightRecord& rec = s_fights[m_leaderGuid];
+        // Nobody checked this fight for a long time (all its bots gone): written as it is.
+        if (rec.active && WorldTimer::getMSTimeDiff(rec.lastEvalMs, now) > PB_FIGHT_STALE_MS)
+            WriteFightReport(rec, "no bot left to watch it", rec.lastEvalMs);
+        if (!rec.lastEvalMs || WorldTimer::getMSTimeDiff(rec.lastEvalMs, now) >= PB_FIGHT_EVAL_MS)
+        {
+            rec.lastEvalMs = now;
+            EvaluateFight(rec, now);
+        }
+        if (rec.active)
+        {
+            fightId = rec.id;
+            fightStart = rec.startMs;
+        }
+    }
+    if (!fightId)
+        return;
+
+    uint32 const mana = me->GetMaxPower(POWER_MANA) ? me->GetPower(POWER_MANA) : 0;
+    if (m_fight.fightId != fightId)
+    {
+        m_fight = PartyBotFightStats();
+        m_fight.fightId = fightId;
+        m_fight.startMs = fightStart;
+        m_fight.joinedAfterMs = WorldTimer::getMSTimeDiff(fightStart, now);
+        m_fight.lastTickMs = now;
+        m_fight.lastMana = mana;
+        if (Unit const* pVictim = me->GetVictim())
+            m_fight.lastVictimGuid = pVictim->GetObjectGuid();
+        return;
+    }
+    uint32 const slice = WorldTimer::getMSTimeDiff(m_fight.lastTickMs, now);
+    m_fight.lastTickMs = now;
+
+    Unit* pVictim = me->GetVictim();
+    PartyBotFightState state;
+    if (!me->IsAlive())
+        state = PB_FS_DEAD;
+    else if (me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        state = PB_FS_NO_CONTROL;
+    else if (me->IsNonMeleeSpellCasted(false, false, true))
+        state = PB_FS_CAST;
+    else if (m_block != PB_BLOCK_NONE)
+        state = PB_FS_BLOCKED;
+    else if (me->HasGCD(nullptr))
+        state = PB_FS_GCD;
+    else if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL) ||
+            (pVictim && me->HasUnitState(UNIT_STATE_MELEE_ATTACKING) && me->CanReachWithMeleeAutoAttack(pVictim)))
+        state = PB_FS_SWING;
+    else if (me->IsMoving())
+        state = PB_FS_MOVE;
+    else
+        state = PB_FS_IDLE;
+    m_fight.stateMs[state] += slice;
+    if (state == PB_FS_BLOCKED)
+        m_fight.blockMs[m_block] += slice;
+
+    // A switch = a new enemy while the last one still lives (picking the next after a kill is none).
+    if (pVictim && pVictim->GetObjectGuid() != m_fight.lastVictimGuid)
+    {
+        if (Unit const* pOld = m_fight.lastVictimGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_fight.lastVictimGuid))
+            if (pOld->IsAlive())
+                ++m_fight.targetSwitches;
+        m_fight.lastVictimGuid = pVictim->GetObjectGuid();
+    }
+
+    if (me->GetMaxPower(POWER_MANA))
+    {
+        if (me->IsAlive() && mana < m_fight.lastMana)
+            m_fight.manaSpent += m_fight.lastMana - mana;
+        m_fight.lastMana = mana;
+        bool const oom = me->IsAlive() && me->GetPowerPercent(POWER_MANA) < PB_FIGHT_OOM_PCT;
+        if (oom && !m_fight.oom)
+        {
+            ++m_fight.oomCount;
+            if (!m_fight.oomFirstMs)
+                m_fight.oomFirstMs = std::max(1u, WorldTimer::getMSTimeDiff(m_fight.startMs, now));
+        }
+        if (oom)
+            m_fight.oomMs += slice;
+        m_fight.oom = oom;
+    }
+}
+
+void PartyBotAI::EvaluateFight(PartyBotFightRecord& rec, uint32 now)
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return;
+    uint32 members = 0, dead = 0;
+    bool fighting = false;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (pMember->IsInMap(me))
+            {
+                ++members;
+                if (!pMember->IsAlive())
+                    ++dead;
+                else if (pMember->IsInCombat())
+                    fighting = true;
+            }
+
+    if (!rec.active)
+    {
+        if (!fighting)
+            return;
+        rec = PartyBotFightRecord();
+        rec.id = ++s_lastFightId;
+        rec.active = true;
+        rec.startMs = now;
+        rec.startTime = time(nullptr);
+        rec.lastEvalMs = now;
+        return;
+    }
+
+    if (rec.bossGuid.IsEmpty())
+        if (Creature* pBoss = FindWorldBossNear(me, 100.0f))
+            if (pBoss->IsInCombat())
+            {
+                rec.bossGuid = pBoss->GetObjectGuid();
+                rec.bossName = pBoss->GetName();
+            }
+
+    if (fighting)
+    {
+        rec.quietSince = 0;
+        return;
+    }
+    if (!rec.quietSince)
+    {
+        rec.quietSince = now;
+        return;
+    }
+    if (WorldTimer::getMSTimeDiff(rec.quietSince, now) < PB_FIGHT_QUIET_MS)
+        return;
+    char why[64];
+    if (dead == members)
+        snprintf(why, sizeof(why), "wipe, all %u dead", members);
+    else
+        snprintf(why, sizeof(why), "%u of %u dead", dead, members);
+    WriteFightReport(rec, why, rec.quietSince);
+}
+
+void PartyBotAI::WriteFightReport(PartyBotFightRecord& rec, char const* why, uint32 endMs)
+{
+    std::vector<PartyBotFightLine> lines = rec.removedLines;
+    uint64 damage = rec.removedDamage, heal = rec.removedHeal, overheal = rec.removedOverheal;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsInMap(me))
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_fight.fightId == rec.id)
+                            lines.push_back({ FightRoleOrder(pAI->m_role), pMember->GetName(), pAI->BuildFightLine(damage, heal, overheal) });
+    std::sort(lines.begin(), lines.end(), [](PartyBotFightLine const& a, PartyBotFightLine const& b)
+    {
+        return a.order != b.order ? a.order < b.order : a.name < b.name;
+    });
+
+    uint32 const durationMs = WorldTimer::getMSTimeDiff(rec.startMs, endMs);
+    std::string boss = "none";
+    if (!rec.bossGuid.IsEmpty())
+    {
+        Creature const* pBoss = me->GetMap()->GetCreature(rec.bossGuid);
+        boss = rec.bossName + (!pBoss ? " (gone)" : pBoss->IsAlive() ? " (alive)" : " (dead)");
+    }
+    uint32 const seconds = std::max(1u, FightSeconds(durationMs));
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u %s-%s (%u s) | end: %s | boss: %s | %u bots: damage %s (%u dps), healing %s (overheal %u%%)",
+        rec.id, FormatClock(rec.startTime).c_str(), FormatClock(rec.startTime + time_t(durationMs / 1000)).c_str(), FightSeconds(durationMs),
+        why, boss.c_str(), uint32(lines.size()), FormatFightAmount(damage).c_str(), uint32(damage / seconds), FormatFightAmount(heal).c_str(),
+        heal + overheal ? uint32(overheal * 100 / (heal + overheal)) : 0);
+    for (PartyBotFightLine const& line : lines)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u %s", rec.id, line.text.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u end of report", rec.id);
+    rec.active = false;
+}
+
+std::string PartyBotAI::BuildFightLine(uint64& damage, uint64& heal, uint64& overheal) const
+{
+    static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+    std::ostringstream out;
+    out << me->GetName() << ' ' << (me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) ? classNames[me->GetClass()] : "?") << ' '
+        << (m_role == ROLE_TANK ? "tank" : m_role == ROLE_HEALER ? "healer" : m_role == ROLE_MELEE_DPS ? "melee" : m_role == ROLE_RANGE_DPS ? "ranged" : "?");
+    if (m_role == ROLE_TANK)
+    {
+        uint8 const slot = GetSlotOf(GetTankSlots(), me);
+        if (slot != PB_TANK_SLOT_NONE)
+            out << ' ' << GetTankSlotName(slot);
+    }
+    if (m_fight.joinedAfterMs > 3000)
+        out << " (joined at " << FormatFightTime(m_fight.joinedAfterMs) << ')';
+
+    uint32 countedMs = 0;
+    for (uint32 const ms : m_fight.stateMs)
+        countedMs += ms;
+    uint32 const seconds = std::max(1u, FightSeconds(countedMs));
+    uint64 const ownDamage = m_fight.damage + m_fight.petDamage;
+    damage += ownDamage;
+    heal += m_fight.heal;
+    overheal += m_fight.overheal;
+    out << " | damage " << FormatFightAmount(ownDamage) << " (" << ownDamage / seconds << " dps";
+    if (m_fight.petDamage)
+        out << ", pet " << FormatFightAmount(m_fight.petDamage);
+    out << ')';
+    if (m_fight.heal || m_fight.overheal)
+        out << " heal " << FormatFightAmount(m_fight.heal) << " (" << m_fight.heal / seconds << " hps, overheal "
+            << m_fight.overheal * 100 / (m_fight.heal + m_fight.overheal) << "%)";
+    if (m_fight.manaSpent)
+    {
+        out << " | mana spent " << FormatFightAmount(m_fight.manaSpent);
+        if (m_fight.heal)
+        {
+            char ratio[16];
+            snprintf(ratio, sizeof(ratio), "%.1f", double(m_fight.heal) / m_fight.manaSpent);
+            out << " (" << ratio << " heal per mana)";
+        }
+    }
+
+    static char const* const stateNames[PB_FS_COUNT] = { "cast", "", "gcd", "swing", "move", "idle", "dead", "no control" };
+    out << " | time " << FightSeconds(countedMs) << " s:";
+    for (uint8 i = 0; i < PB_FS_COUNT; ++i)
+        if (i != PB_FS_BLOCKED && FightSeconds(m_fight.stateMs[i]))
+            out << ' ' << stateNames[i] << ' ' << FightSeconds(m_fight.stateMs[i]);
+    if (FightSeconds(m_fight.stateMs[PB_FS_BLOCKED]))
+    {
+        std::vector<std::pair<uint32, uint8>> blocks;
+        for (uint8 i = 1; i < PB_BLOCK_COUNT; ++i)
+            if (FightSeconds(m_fight.blockMs[i]))
+                blocks.push_back({ m_fight.blockMs[i], i });
+        std::sort(blocks.rbegin(), blocks.rend());
+        out << " held back " << FightSeconds(m_fight.stateMs[PB_FS_BLOCKED]) << " (";
+        for (size_t i = 0; i < blocks.size(); ++i)
+            out << (i ? ", " : "") << GetFightBlockName(blocks[i].second) << ' ' << FightSeconds(blocks[i].first);
+        out << ')';
+    }
+
+    std::vector<std::pair<uint32, uint32>> casts; // count, spell
+    uint32 castCount = 0;
+    for (auto const& itr : m_fight.casts)
+    {
+        casts.push_back({ itr.second, itr.first });
+        castCount += itr.second;
+    }
+    std::sort(casts.begin(), casts.end(), [](std::pair<uint32, uint32> const& a, std::pair<uint32, uint32> const& b)
+    {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    out << " | casts " << castCount;
+    for (size_t i = 0; i < casts.size(); ++i)
+    {
+        SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(casts[i].second);
+        out << (i ? ", " : ": ") << (pSpell ? pSpell->SpellName[0].c_str() : "?");
+        if (uint8 const rank = sSpellMgr.GetSpellRank(casts[i].second))
+            out << " r" << uint32(rank);
+        out << ' ' << casts[i].first;
+    }
+    if (m_fight.cancels)
+        out << " | cancelled " << m_fight.cancels;
+    out << " | target switches " << m_fight.targetSwitches;
+    if (me->GetMaxPower(POWER_MANA))
+    {
+        if (m_fight.oomCount)
+            out << " | OOM " << m_fight.oomCount << "x from " << FormatFightTime(m_fight.oomFirstMs) << ", "
+                << FightSeconds(m_fight.oomMs) << " s";
+        else
+            out << " | OOM no";
+    }
+    if (!m_fight.deaths.empty())
+    {
+        out << " | died";
+        for (size_t i = 0; i < m_fight.deaths.size(); ++i)
+            out << (i ? "; " : " ") << m_fight.deaths[i];
+    }
+    return out.str();
+}
+
+void PartyBotAI::CountFightCast(uint32 spellId)
+{
+    if (m_fight.fightId)
+        ++m_fight.casts[spellId];
+}
+
+void PartyBotAI::OnDamageDone(Unit* /*pVictim*/, uint32 damage, bool byPet)
+{
+    if (!m_fight.fightId)
+        return;
+    if (byPet)
+        m_fight.petDamage += damage;
+    else
+        m_fight.damage += damage;
+}
+
+void PartyBotAI::OnHealDone(Unit* /*pVictim*/, uint32 amount, int32 gain)
+{
+    if (!m_fight.fightId)
+        return;
+    uint32 const effective = gain > 0 ? uint32(gain) : 0;
+    m_fight.heal += effective;
+    if (amount > effective)
+        m_fight.overheal += amount - effective;
+}
+
+// Called by PlayerBotMgr before a bot leaves (remove, leader gone): its line stays in the running fight's
+// report; the last bot of the fight writes the report at once.
+void PartyBotAI::SaveFightLineOnRemoval()
+{
+    if (!me || !m_fight.fightId)
+        return;
+    std::lock_guard<std::mutex> lock(s_fightMutex);
+    auto const itr = s_fights.find(m_leaderGuid);
+    if (itr == s_fights.end() || !itr->second.active || itr->second.id != m_fight.fightId)
+        return;
+    PartyBotFightRecord& rec = itr->second;
+    uint32 const now = WorldTimer::getMSTime();
+    std::string const text = BuildFightLine(rec.removedDamage, rec.removedHeal, rec.removedOverheal) +
+        " | removed at " + FormatFightTime(WorldTimer::getMSTimeDiff(rec.startMs, now));
+    rec.removedLines.push_back({ FightRoleOrder(m_role), me->GetName(), text });
+    m_fight.fightId = 0;
+
+    bool otherBot = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* gitr = pGroup->GetFirstMember(); gitr != nullptr && !otherBot; gitr = gitr->next())
+            if (Player* pMember = gitr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    otherBot = pAI->m_fight.fightId == rec.id;
+    if (!otherBot)
+        WriteFightReport(rec, "all bots removed", now);
 }
 
 // B12 diagnostics, every tick (also while the bot is crowd-controlled or dead):
@@ -2379,6 +2823,9 @@ void PartyBotAI::UpdateDiagnostics()
                 hits += (hits.empty() ? "" : " | ") + hit;
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: dies (enemy last on it: %s; last hits: %s)", me->GetName(),
                 pKiller ? GetLogName(pKiller).c_str() : "unknown", hits.empty() ? "none" : hits.c_str());
+            if (m_fight.fightId) // 26: fight report
+                m_fight.deaths.push_back(FormatFightTime(WorldTimer::getMSTimeDiff(m_fight.startMs, WorldTimer::getMSTime())) + " " +
+                    (pKiller ? pKiller->GetName() : "unknown") + (m_diagLastHits.empty() ? "" : " (last hit " + m_diagLastHits.back() + ")"));
             m_diagLastHits.clear();
         }
         m_diagAlive = alive;
@@ -3225,7 +3672,6 @@ bool PartyBotAI::UpdateSurvival()
         {
             if (UseSupplyItem(itemId, "low health while attacked"))
             {
-                SetActiveLayer(PB_LAYER_SURVIVAL);
                 return true;
             }
         }
@@ -3236,7 +3682,6 @@ bool PartyBotAI::UpdateSurvival()
     if (me->GetHealthPercent() < PB_POTION_HEALTH_PCT && !IsDoomedToDie(me) && IsWarlockInGroup() &&
         UseSupplyItem(PB_ITEM_HEALTHSTONE, "low health, healthstone of the raid's warlock"))
     {
-        SetActiveLayer(PB_LAYER_SURVIVAL);
         return true;
     }
 
@@ -3244,7 +3689,6 @@ bool PartyBotAI::UpdateSurvival()
     if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) &&
         HasActiveBossProfile(m_leaderGuid) && UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
-        SetActiveLayer(PB_LAYER_SURVIVAL);
         return true;
     }
 
@@ -3253,14 +3697,12 @@ bool PartyBotAI::UpdateSurvival()
     if (me->GetPowerType() == POWER_MANA &&
        ((me->GetClass() == CLASS_MAGE && UseManaGem()) || UseManaPotion()))
     {
-        SetActiveLayer(PB_LAYER_SURVIVAL);
         return true;
     }
 
     char const* why = "";
     if (ShouldBandage(why) && StartBandage(why))
     {
-        SetActiveLayer(PB_LAYER_SURVIVAL);
         return true;
     }
 
@@ -7628,7 +8070,6 @@ bool PartyBotAI::UpdateDeviceJob()
 {
     if (!HasDeviceJob())
         return false;
-    SetActiveLayer(PB_LAYER_ENCOUNTER);
     SpellEntry const* pStealth = m_spells.rogue.pStealth;
     bool const stealthed = pStealth && me->HasAura(pStealth->Id);
     float const elapsed = WorldTimer::getMSTimeDiffToNow(m_deviceJobStart) / 1000.0f;
@@ -8107,7 +8548,6 @@ bool PartyBotAI::UpdateCampJob()
         EndCamp("device gone");
         return false;
     }
-    SetActiveLayer(PB_LAYER_ENCOUNTER);
     if (me->GetVictim())
         me->AttackStop(true);
 
@@ -8774,7 +9214,6 @@ bool PartyBotAI::UpdateSpotGrab()
     }
     m_grabOnMeSince = 0;
 
-    SetActiveLayer(PB_LAYER_ENCOUNTER);
     if (me->GetVictim() != pBoss)
         me->Attack(pBoss, true);
     if (!me->CanReachWithMeleeAutoAttack(pBoss))
@@ -9157,10 +9596,16 @@ bool PartyBotAI::UpdateThreatCap()
         me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
         if (pSpell->m_targets.getUnitTarget() == pBoss)
+        {
             me->InterruptSpell(CURRENT_GENERIC_SPELL, true);
+            ++m_fight.cancels;
+        }
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
         if (pSpell->m_targets.getUnitTarget() == pBoss || !pSpell->m_spellInfo->IsPositiveSpell())
+        {
             me->InterruptSpell(CURRENT_CHANNELED_SPELL, true);
+            ++m_fight.cancels;
+        }
     if (me->GetVictim())
         me->AttackStop(true);
     if (Pet* pPet = me->GetPet())
@@ -9356,7 +9801,6 @@ bool PartyBotAI::UpdateOffTankDelay()
     }
     if (me->GetVictim())
         me->AttackStop(true);
-    SetActiveLayer(PB_LAYER_ENCOUNTER);
     // 23 (user 2026-11-14): holding for the pull with no fight yet: eat/drink there; stand up once
     // the boss or this bot fights.
     if (!pBoss->IsInCombat() && !me->IsInCombat() && !me->IsMoving())
@@ -9412,7 +9856,6 @@ bool PartyBotAI::UpdateOffTankThreatHold()
     }
     if (me->GetVictim())
         me->AttackStop(true);
-    SetActiveLayer(PB_LAYER_ENCOUNTER);
     return true;
 }
 
@@ -9623,8 +10066,6 @@ bool PartyBotAI::UpdateSpotPull()
     // A tank back on its spot already fights (role duty, holding the spot); the job only waits
     // for the arrival log.
     bool const tankOnSpot = m_spotPullTank && m_spotPullBackDone;
-    if (!tankOnSpot)
-        SetActiveLayer(PB_LAYER_ENCOUNTER);
     float const sinceStart = WorldTimer::getMSTimeDiffToNow(m_spotPullStart) / 1000.0f;
 
     if (m_spotPullPhase != PB_SPOTPULL_BACK)
@@ -10855,7 +11296,9 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
                 default:
                     break;
             }
-            if (result != SPELL_CAST_OK)
+            if (result == SPELL_CAST_OK)
+                CountFightCast(PB_SPELL_AUTO_SHOT);
+            else
                 snprintf(idle, sizeof(idle), "Auto Shot fails (result %u), %.1f yd combat distance, sight %s, facing %s",
                     uint32(result), me->GetCombatDistance(pVictim), me->IsWithinLOSInMap(pVictim) ? "yes" : "NO",
                     me->HasInArc(pVictim, M_PI_F / 3) ? "yes" : "NO");
@@ -11179,7 +11622,8 @@ void PartyBotAI::UpdateInCombatAI_Mage()
            !me->IsMoving() &&
            (me->GetPowerPercent(POWER_MANA) < 5.0f) &&
            !me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
-            me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false);
+            if (me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false) == SPELL_CAST_OK)
+                CountFightCast(PB_SPELL_SHOOT_WAND);
     }
 }
 
@@ -11418,7 +11862,8 @@ void PartyBotAI::UpdateInCombatAI_Priest()
            !me->IsMoving() &&
            (me->GetPowerPercent(POWER_MANA) < 10.0f) &&
            !me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
-            me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false);
+            if (me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false) == SPELL_CAST_OK)
+                CountFightCast(PB_SPELL_SHOOT_WAND);
     }
 }
 
@@ -11640,7 +12085,8 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
            !me->IsMoving() &&
            (me->GetPowerPercent(POWER_MANA) < 5.0f) &&
            !me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
-            me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false);
+            if (me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false) == SPELL_CAST_OK)
+                CountFightCast(PB_SPELL_SHOOT_WAND);
     }
 }
 

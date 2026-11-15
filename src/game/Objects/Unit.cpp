@@ -698,6 +698,11 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
     if (damage && pVictim->IsPlayer())
         if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(static_cast<Player*>(pVictim)->AI()))
             pBotAI->OnDamageTaken(this, damage, spellProto);
+    // Project 26: damage done by party bots (own, pets, totems, possessed creatures) for the fight report; no overkill.
+    if (damage && pVictim != this && !pVictim->IsPlayer())
+        if (Player* pDealer = GetCharmerOrOwnerPlayerOrPlayerItself())
+            if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(pDealer->AI()))
+                pBotAI->OnDamageDone(pVictim, std::min(damage, pVictim->GetHealth()), pDealer != this);
 
     auto ShouldEnterCombat = [&]()
     {
