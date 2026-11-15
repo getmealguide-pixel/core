@@ -164,6 +164,8 @@ struct PartyBotBossProfile
     std::vector<std::pair<uint32, uint32>> resetData; // 23: instance data <type> <value> set by .partybot boss reset
     uint8 healTank = 0;                   // 23: healers that heal only the boss's target (priests first)
     uint8 healBomb = 0;                   // 23: healers that heal only bombed players (druids first)
+    bool homeSpots = false;               // 25: "spots home": role spots only while nothing is to be fought
+    uint32 eggWaitSeconds = 0;            // 25: damage dealers wait this long after Razorgore's last egg (0 = no wait)
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -370,6 +372,8 @@ public:
     // Settings for the bots of a leader: active profile, else the defaults (threatcap.txt, curses, camp on).
     static PartyBotThreatMode GetBossThreatMode(ObjectGuid leaderGuid, uint8& stopPct, uint8& startPct);
     static bool HasActiveBossProfile(ObjectGuid leaderGuid);
+    static bool GetBossHomeSpots(ObjectGuid leaderGuid);   // 25
+    static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
     static bool GetBossCurses(ObjectGuid leaderGuid);
     static bool GetBossCamp(ObjectGuid leaderGuid);
     static int32 GetBossOtWait(ObjectGuid leaderGuid);  // seconds, -1 = default (no active profile or no otwait line)
@@ -424,6 +428,10 @@ public:
     std::string GetRoleSpotName() const;          // melee, ranged, healer; tanks their slot (mt, ot1, ..); "" = none
     std::string GetOwnSpotPoint(PartyBotSpot const& spot, float& x, float& y, float& z) const; // 23a close/spread place
     void LeaveRoleSpot(char const* why);          // logged; back to following
+    // 25: a home spot (profile "spots home", every role spot but mt): held only while nothing is to be fought or
+    // during a wait; in a fight the bot moves freely and comes back afterwards.
+    void UpdateHomeSpot(bool waiting);
+    bool m_homeSpot = false;
     bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
     void UpdateMeleeLeash();
     void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb

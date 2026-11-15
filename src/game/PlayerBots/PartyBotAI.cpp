@@ -695,6 +695,11 @@ Unit* PartyBotAI::SelectPartyAttackTarget() const
                     me->IsWithinDist(pAttacker, 50.0f))
                     return pAttacker;
             }
+            // 25: enemies hitting a creature a member controls (Razorgore on the orb) count too.
+            if (Unit* pCharm = pMember->GetCharm())
+                for (const auto pAttacker : pCharm->GetAttackers())
+                    if (IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker) && me->IsWithinDist(pAttacker, 50.0f))
+                        return pAttacker;
         }
     }
 
@@ -1693,6 +1698,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     }
     if (IsPullWaiting())
     {
+        // 25: waiting on a home spot: stand there.
+        UpdateHomeSpot(true);
+        if (m_homeSpot && m_holdPosition)
+            ReturnToHoldSpot();
+
         // 23: a bot that ate/drank while it waited stands up the moment a fight starts.
         if ((IsEating(me) || IsDrinking(me)) && (me->IsInCombat() || SelectPartyAttackTarget()))
         {
@@ -1780,6 +1790,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 }
                 break;
             }
+
+    UpdateHomeSpot(false);
 
     // Holding position: getting back to the spot comes before role duty.
     if (m_holdPosition && ReturnToHoldSpot())
@@ -2090,7 +2102,15 @@ void PartyBotAI::OrderAttack(Unit* pTarget, bool overrideCC, bool ranged)
             }
 
     BreakCurrentActions();
-    if (m_holdPosition)
+    if (m_holdPosition && m_homeSpot)
+    {
+        // 25: a home spot stays: the bot comes back to it once nothing is left to fight.
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Attack] %s: leaves home spot %s to attack %s", me->GetName(),
+            m_roleSpotName.c_str(), GetLogName(pTarget).c_str());
+        m_holdPosition = false;
+        m_returningToHoldSpot = false;
+    }
+    else if (m_holdPosition)
     {
         // After the fight the bot follows the leader again (it does not return to the spot).
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Attack] %s: leaves stay to attack %s", me->GetName(), GetLogName(pTarget).c_str());
@@ -3540,6 +3560,7 @@ void PartyBotAI::SetHoldPosition(bool hold)
     m_returningToHoldSpot = false;
     // Any new stay / move order or release replaces a 20b role spot (GoToRoleSpot sets it afterwards).
     m_roleSpotName.clear();
+    m_homeSpot = false;
     m_roleSpotLeash = false;
     m_leashSteppedOut = false;
     m_otDelayBossGuid.Clear();
@@ -6250,6 +6271,24 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("resetdata needs <type> <value> (instance data numbers)");
         }
+        else if (key == "spots")
+        {
+            std::string mode;
+            in >> mode;
+            mode = ToLower(mode);
+            if (mode == "home" || mode == "hold")
+                profile.homeSpots = mode == "home";
+            else
+                problem("spots needs home (only while nothing is fought) or hold");
+        }
+        else if (key == "eggwait")
+        {
+            uint32 seconds = 0;
+            if (in >> seconds && seconds <= 60)
+                profile.eggWaitSeconds = seconds;
+            else
+                problem("eggwait needs seconds 0 to 60");
+        }
         else if (key == "otwait")
         {
             int32 seconds = -1;
@@ -6346,6 +6385,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# pull tank <s> (a tank pulls from spot pull, the others wait <s>) | hostile <s> (tanks on their spots,\n"
             "#   timer starts when he fights) | none. You as main tank: no bot pull, timer from your first hit.\n"
             "# otwait <s>: off-tanks attack once he is on a tank <s> seconds (no line: 3 s or tank 1.5x threat).\n"
+            "# spots home: bots use their spot only while nothing is fought (and in a wait); fighting they move freely.\n"
+            "#   The mt spot is always held. No line: spots are held (the bots fight from them).\n"
+            "# eggwait <s>: Razorgore: damage dealers wait <s> after the last egg (they stand on their spot meanwhile).\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
@@ -6369,6 +6411,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     file << '\n';
     if (profile.otWaitSeconds >= 0)
         file << "otwait " << profile.otWaitSeconds << '\n';
+    if (profile.homeSpots)
+        file << "spots home\n";
+    if (profile.eggWaitSeconds)
+        file << "eggwait " << profile.eggWaitSeconds << '\n';
     for (auto const& data : profile.resetData)
         file << "resetdata " << data.first << ' ' << data.second << '\n';
     if (profile.healTank || profile.healBomb)
@@ -6476,6 +6522,20 @@ bool PartyBotAI::HasActiveBossProfile(ObjectGuid leaderGuid)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
     return s_activeBoss.count(leaderGuid) != 0;
+}
+
+bool PartyBotAI::GetBossHomeSpots(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() && itr->second.homeSpots;
+}
+
+uint32 PartyBotAI::GetBossEggWait(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr == s_activeBoss.end() ? 0 : itr->second.eggWaitSeconds;
 }
 
 bool PartyBotAI::GetBossCurses(ObjectGuid leaderGuid)
@@ -7726,6 +7786,22 @@ bool PartyBotAI::UpdateOrbJob()
         if (eggs.empty())
         {
             EndOrbJob("all eggs broken: Razorgore turns on the main tank");
+            // 25 (user): the main tank takes him to its spot mt (the wall below the orb); the damage dealers wait
+            // the profile's eggwait on their spots so the off-tanks get second place on his threat (Conflagration).
+            GoToRoleSpot();
+            uint32 const wait = GetBossEggWait(m_leaderGuid);
+            uint32 count = 0;
+            if (Group* pGroup = wait ? me->GetGroup() : nullptr)
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                            if (pMember != me && (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS) && !pAI->IsCamping())
+                            {
+                                pMember->AttackStop(true);
+                                pAI->StartPullWait(wait * IN_MILLISECONDS);
+                                ++count;
+                            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Orb] %s: last egg: %u damage dealer(s) wait %u s", me->GetName(), count, wait);
             return false;
         }
         // Click again at once (back at the orb: the body never left it).
@@ -8223,9 +8299,10 @@ void PartyBotAI::GoToRoleSpot()
     std::string const where = GetOwnSpotPoint(*pSpot, x, y, z);
     OrderHoldSpot(me->GetMapId(), x, y, z);
     m_roleSpotName = name;
-    m_roleSpotLeash = m_role == ROLE_MELEE_DPS;
+    m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
+    m_roleSpotLeash = m_role == ROLE_MELEE_DPS && !m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
-        me->GetDistance(x, y, z, SizeFactor::None), m_roleSpotLeash ? ", melee leash" : "");
+        me->GetDistance(x, y, z, SizeFactor::None), m_homeSpot ? ", home spot (free in a fight)" : m_roleSpotLeash ? ", melee leash" : "");
 }
 
 std::string PartyBotAI::GetRoleSpotName() const
@@ -8343,6 +8420,31 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     }
     snprintf(text, sizeof(text), " (close: no free place for bot %u, stands on the spot)", index + 1);
     return text;
+}
+
+// 25 (user 2026-11-15): a home spot is held only while nothing is to be fought (no target, no attack order, no
+// enemy on this bot, a group member or what a member controls) or while waiting; then the bot walks back to it.
+// In a fight it moves freely (it does not freeze in a bad place).
+void PartyBotAI::UpdateHomeSpot(bool waiting)
+{
+    if (!m_homeSpot || m_roleSpotName.empty() || me->GetMapId() != m_holdMapId)
+        return;
+    Unit const* pOrdered = m_orderedTargetGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_orderedTargetGuid);
+    bool const fight = !waiting && (me->GetVictim() || (pOrdered && pOrdered->IsAlive()) || !me->GetAttackers().empty() ||
+        SelectPartyAttackTarget());
+    if (fight && m_holdPosition)
+    {
+        m_holdPosition = false;
+        m_returningToHoldSpot = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: leaves home spot %s for the fight", me->GetName(), m_roleSpotName.c_str());
+    }
+    else if (!fight && !m_holdPosition)
+    {
+        m_holdPosition = true;
+        m_returningToHoldSpot = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %s, back to home spot %s (%.1f yd)", me->GetName(),
+            waiting ? "waits" : "nothing to fight", m_roleSpotName.c_str(), me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+    }
 }
 
 void PartyBotAI::LeaveRoleSpot(char const* why)

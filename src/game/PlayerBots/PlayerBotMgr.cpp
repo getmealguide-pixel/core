@@ -3258,11 +3258,17 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
             if (Player* pMember = itr->getSource())
                 if (pMember != pLeader && pMember != pTarget)
                     if (PartyBotAI* pMemberAI = GetCommandedPartyBotAI(pMember))
+                    {
+                        // 25: with home spots (profile "spots home") every bot gets its spot first; it is held
+                        // only while nothing is fought.
+                        if (PartyBotAI::GetBossHomeSpots(pLeader->GetObjectGuid()))
+                            pMemberAI->GoToRoleSpot();
                         if (pMemberAI->GetRole() != ROLE_HEALER && pMember->IsValidAttackTarget(pGuard))
                         {
                             pMemberAI->OrderAttack(pGuard, true);
                             attackers += (attackers.empty() ? "" : ", ") + std::string(pMember->GetName());
                         }
+                    }
     PSendSysMessage("%s goes to the Orb of Domination; %s.", pTarget->GetName(),
         !pGuard ? "no orb guards alive" : attackers.empty() ? "no bot attacks the guards" : "the raid attacks the orb guards");
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: orb job for %s; %s %s: %s", pLeader->GetName(), pTarget->GetName(),
