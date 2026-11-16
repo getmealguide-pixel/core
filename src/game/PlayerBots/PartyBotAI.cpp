@@ -763,6 +763,7 @@ Player* PartyBotAI::SelectShieldTarget() const
                 continue;
 
             if ((pMember->GetHealthPercent() < 90.0f) &&
+                IsHealTargetAllowed(pMember) && // 28 stage 4: melee-side healers shield only the melee group
                 !pMember->GetAttackers().empty() &&
                 !pMember->IsImmuneToMechanic(MECHANIC_SHIELD))
                 return pMember;
@@ -5123,7 +5124,7 @@ bool PartyBotAI::CastGroupHeal()
     auto const isHurt = [&](Player const* pMember)
     {
         return pMember->IsAlive() && pMember->GetHealthPercent() < healPct && !IsDoomedToDie(pMember) &&
-            me->IsValidHelpfulTarget(pMember);
+            me->IsValidHelpfulTarget(pMember) && IsHealTargetAllowed(pMember); // 28 stage 4: melee side counts melee only
     };
 
     Unit* pTarget = nullptr;
@@ -7399,6 +7400,28 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 profile.actions.emplace_back(label, commands);
         }
+        else if (key == "healgroup")
+        {
+            // 28 stage 4: healgroup melee <healerN|<class>N> ..: melee-side healers (role or class numbers).
+            std::string group, who;
+            in >> group;
+            std::vector<std::string> names;
+            bool ok = ToLower(group) == "melee";
+            while (ok && in >> who)
+            {
+                who = ToLower(who);
+                size_t const digit = who.find_first_of("0123456789");
+                std::string const kind = digit == std::string::npos ? who : who.substr(0, digit);
+                ok = digit != std::string::npos && digit > 0 && who.find_first_not_of("0123456789", digit) == std::string::npos &&
+                    (kind == "healer" || kind == "priest" || kind == "shaman" || kind == "druid" || kind == "paladin");
+                if (ok)
+                    names.push_back(who);
+            }
+            if (ok && !names.empty())
+                profile.healMelee = names;
+            else
+                problem("healgroup needs melee and healer numbers (healer2, shaman1, priest1, ..)");
+        }
         else if (key == "maintank")
         {
             std::string who;
@@ -7464,6 +7487,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n"
             "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n"
             "# maintank auto|me|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots).\n"
+            "# healgroup melee <healerN|shamanN|priestN|..> ..: melee-side healers: stand on spot melee, heal only melee (and\n"
+            "#   each other), hide at spot hidemelee, wait the pull timer with the melee. The other healers heal the raid.\n"
             "# Spots named pre_<role|slot|class|bot> are Prepare spots (Get in position); spot close <yards> = spacing.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
@@ -7529,6 +7554,13 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "action " << action.first << '~' << action.second << '\n';
     if (profile.mainTank != "auto")
         file << "maintank " << profile.mainTank << '\n';
+    if (!profile.healMelee.empty())
+    {
+        file << "healgroup melee";
+        for (auto const& name : profile.healMelee)
+            file << ' ' << name;
+        file << '\n';
+    }
     for (auto const& note : profile.notes)
         file << "note " << note << '\n';
     return bool(file);
@@ -7800,6 +7832,13 @@ bool PartyBotAI::GetBossHide(ObjectGuid leaderGuid, uint32& aura, uint8& stacks,
     stacks = itr->second.hideStacks;
     healerStacks = itr->second.hideHealerStacks;
     return true;
+}
+
+std::vector<std::string> PartyBotAI::GetBossHealMelee(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr == s_activeBoss.end() ? std::vector<std::string>() : itr->second.healMelee;
 }
 
 uint32 PartyBotAI::GetBossSwapSpell(ObjectGuid leaderGuid)
@@ -9706,7 +9745,7 @@ std::string PartyBotAI::GetRoleSpotName() const
     {
         case ROLE_MELEE_DPS: name = "melee"; break;
         case ROLE_RANGE_DPS: name = "ranged"; break;
-        case ROLE_HEALER:    name = "healer"; break;
+        case ROLE_HEALER:    name = IsMeleeHealer() ? "melee" : "healer"; break; // 28 stage 4: melee-side healers
         case ROLE_TANK:
         {
             name = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
@@ -9789,6 +9828,38 @@ std::string PartyBotAI::GetClassNumberName() const
     return classNames[me->GetClass()] + std::to_string(GetClassNumber());
 }
 
+// 28 stage 4 (user 2026-11-16, Firemaw): a healer named in the active plan's "healgroup melee" line (by role number
+// healer2 or class number shaman1) is a melee-side healer. Checked once a second (numbers change with the roster).
+bool PartyBotAI::IsMeleeHealer() const
+{
+    if (m_role != ROLE_HEALER)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_meleeHealerCheckMs && WorldTimer::getMSTimeDiff(m_meleeHealerCheckMs, now) < IN_MILLISECONDS)
+        return m_meleeHealer;
+    m_meleeHealerCheckMs = now ? now : 1;
+    std::vector<std::string> const names = GetBossHealMelee(m_leaderGuid);
+    std::string const number = GetNumberName(), classNumber = GetClassNumberName();
+    bool const melee = std::find(names.begin(), names.end(), number) != names.end() ||
+        std::find(names.begin(), names.end(), classNumber) != names.end();
+    if (melee != m_meleeHealer)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, melee ? "[Heal] %s (%s, %s): melee-side healer (spot melee, heals the melee group, hides at hidemelee)" :
+            "[Heal] %s (%s, %s): no longer a melee-side healer (heals the raid)", me->GetName(), number.c_str(), classNumber.c_str());
+    m_meleeHealer = melee;
+    return melee;
+}
+
+// 28 stage 4: a melee-side healer heals only the melee group: itself, melee damage dealers and the other melee-side
+// healers. Tanks, ranged, the other healers and players are the raid-side healers' job.
+bool PartyBotAI::IsHealTargetAllowed(Unit const* pTarget) const
+{
+    if (pTarget == me || !IsMeleeHealer())
+        return true;
+    Player const* pPlayer = pTarget->ToPlayer();
+    PartyBotAI const* pAI = pPlayer ? dynamic_cast<PartyBotAI const*>(const_cast<Player*>(pPlayer)->AI()) : nullptr;
+    return pAI && (pAI->GetRole() == ROLE_MELEE_DPS || pAI->IsMeleeHealer());
+}
+
 // 28 stage 2 Prepare phase: the bot's pre-pull spot.
 std::string PartyBotAI::GetPrepareSpotName() const
 {
@@ -9804,7 +9875,7 @@ std::string PartyBotAI::GetPrepareSpotName() const
     {
         case ROLE_MELEE_DPS: role = "melee"; break;
         case ROLE_RANGE_DPS: role = "ranged"; break;
-        case ROLE_HEALER:    role = "healer"; break;
+        case ROLE_HEALER:    role = IsMeleeHealer() ? "melee" : "healer"; break; // 28 stage 4
         case ROLE_TANK:
             role = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
             std::transform(role.begin(), role.end(), role.begin(), ::tolower);
@@ -11203,7 +11274,8 @@ bool PartyBotAI::UpdateStackHide()
     }
 
     // 27 (user 2026-11-16 Firemaw): melee wait out the pull timer on spot hide (no stacks before they start).
-    bool const pullHide = m_role == ROLE_MELEE_DPS && IsPullWaiting() && !m_dpsPause && me->IsInCombat() && !targeted;
+    // 28 stage 4: melee-side healers wait it out with them (they get the whole timer, not healwait).
+    bool const pullHide = (m_role == ROLE_MELEE_DPS || IsMeleeHealer()) && IsPullWaiting() && !m_dpsPause && me->IsInCombat() && !targeted;
     if (m_hiding && m_hideForPull)
     {
         if (pullHide || myStacks)
@@ -11237,7 +11309,7 @@ bool PartyBotAI::UpdateStackHide()
         // 27 (Firemaw test 01:20: healers held back by a "half the healers" cap took 12-15 stacks and died first):
         // no cap; hidden healers keep healing from the hide spot (below).
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-        PartyBotSpot const* pSpot = FindHideSpot(spots, m_role);
+        PartyBotSpot const* pSpot = FindHideSpot(spots, IsMeleeHealer() ? uint8(ROLE_MELEE_DPS) : uint8(m_role));
         if (!pSpot)
         {
             if (!m_hideSpotMissingLogged)
@@ -11258,7 +11330,7 @@ bool PartyBotAI::UpdateStackHide()
     }
 
     std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-    PartyBotSpot const* pSpot = FindHideSpot(spots, m_role);
+    PartyBotSpot const* pSpot = FindHideSpot(spots, IsMeleeHealer() ? uint8(ROLE_MELEE_DPS) : uint8(m_role));
     if (!pSpot)
     {
         m_hiding = false;

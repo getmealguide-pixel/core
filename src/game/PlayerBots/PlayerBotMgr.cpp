@@ -1891,7 +1891,8 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
         if (pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS ||
            (toRoleSpots && pAI->m_role == ROLE_HEALER && !pAI->HasPendingCCMark()))
         {
-            pAI->StartPullWait(pAI->m_role == ROLE_HEALER && healerDuration ? std::min(duration, healerDuration) : duration,
+            // 28 stage 4: melee-side healers wait the whole timer with the melee (spot hidemelee), not healwait.
+            pAI->StartPullWait(pAI->m_role == ROLE_HEALER && healerDuration && !pAI->IsMeleeHealer() ? std::min(duration, healerDuration) : duration,
                 toRoleSpots, armedBossGuid);
             if (placeNow)
                 pAI->GoToRoleSpot(); // walks there now, still waits (a move order keeps the wait)
@@ -4390,7 +4391,8 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
                 std::string names;
                 for (uint8 cls : classes)
                     for (auto const& healer : healers)
-                        if (count && healer.first->GetClass() == cls && !picked.count(healer.first))
+                        if (count && healer.first->GetClass() == cls && !picked.count(healer.first) &&
+                            !healer.second->IsMeleeHealer()) // 28 stage 4: melee-side healers keep their group
                         {
                             healer.second->SetHealJob(job);
                             picked.insert(healer.first);
@@ -4686,6 +4688,21 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     PlanReply(pLeader, sw + "nuke~" + (switches.nuke ? "on" : "off") + "~Nuke");
     if (plan.swapSpell)
         PlanReply(pLeader, sw + "rotation~" + (switches.swapOff ? "off" : "on") + "~Tank rotation");
+    // 28 stage 4: melee-side healers (plan line healgroup melee) with the bot that has the number now.
+    if (!plan.healMelee.empty())
+    {
+        std::string list;
+        for (auto const& number : plan.healMelee)
+        {
+            std::string name = "-";
+            for (auto const& bot : GetLeaderBots(pLeader))
+                if (bot.second->GetRole() == ROLE_HEALER &&
+                    (bot.second->GetNumberName() == number || bot.second->GetClassNumberName() == number))
+                    name = bot.first->GetName();
+            list += (list.empty() ? "" : ",") + number + ":" + name;
+        }
+        PlanReply(pLeader, "BP~healers~" + std::to_string(plan.mapId) + "~" + plan.name + "~melee~" + list);
+    }
     PlanReply(pLeader, "BP~setdone~" + std::to_string(plan.mapId) + "~" + plan.name);
 }
 

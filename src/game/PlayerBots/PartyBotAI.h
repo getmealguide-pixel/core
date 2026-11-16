@@ -250,6 +250,8 @@ struct PartyBotBossProfile
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
     std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
     std::string mainTank = "auto";        // 28 stage 2: "maintank auto|me|<bot name>" (applied while the plan is on)
+    std::vector<std::string> healMelee;   // 28 stage 4: "healgroup melee <healerN|classN> ..": melee-side healers (melee spot,
+                                          //     heal only the melee group, hide at hidemelee, wait the pull timer with melee)
 };
 
 // 28 stage 2: fight switches of a leader's active plan (panel). Reset on Panic, wipe, kill, plan off.
@@ -504,6 +506,7 @@ public:
     static bool GetBossHomeSpots(ObjectGuid leaderGuid);   // 25
     static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
     static bool GetBossHide(ObjectGuid leaderGuid, uint32& aura, uint8& stacks, uint8& healerStacks); // 27
+    static std::vector<std::string> GetBossHealMelee(ObjectGuid leaderGuid); // 28 stage 4: active plan's healgroup melee
     static uint32 GetBossSwapSpell(ObjectGuid leaderGuid); // 27
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
@@ -574,6 +577,10 @@ public:
     uint32 GetClassNumber() const;
     std::string GetNumberName() const;            // "healer2"; tanks their slot ("mt", "ot1"); "" = none
     std::string GetClassNumberName() const;       // "mage1"
+    bool IsMeleeHealer() const;                   // 28 stage 4: healer named in the active plan's healgroup melee
+    bool IsHealTargetAllowed(Unit const* pTarget) const override; // 28 stage 4: melee-side healer -> melee group only
+    mutable uint32 m_meleeHealerCheckMs = 0;      // 28 stage 4: IsMeleeHealer cache (checked once a second)
+    mutable bool m_meleeHealer = false;
     // 28 stage 2 Prepare phase: "pre_<bot name>", "pre_<class>" (not tanks), "pre_<role spot>"; "" = none saved.
     std::string GetPrepareSpotName() const;
     std::string GoToPrepareSpot();                // holds its prepare spot (else its fight spot); returns which

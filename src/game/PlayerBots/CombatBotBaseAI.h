@@ -179,6 +179,8 @@ public:
     virtual bool CanMoveOnOwn() const { return true; }
     // Healing order among injured group members: higher first (e.g. main tank 2, off-tanks 1).
     virtual uint8 GetHealPriority(Unit const* /*pUnit*/) const { return 0; }
+    // 28 stage 4: false = this bot must not heal that unit (party bots: melee-side healers heal only the melee group).
+    virtual bool IsHealTargetAllowed(Unit const* /*pTarget*/) const { return true; }
     bool SummonShamanTotems();
     // 20b: totem per element (party bots pick by party); base: the element's totem chosen at spell setup.
     virtual SpellEntry const* ChooseTotem(TotemSlot slot) const

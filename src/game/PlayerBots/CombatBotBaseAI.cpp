@@ -2119,6 +2119,7 @@ bool CombatBotBaseAI::HealInjuredTargetDirect(Unit* pTarget)
 bool CombatBotBaseAI::IsValidHealTarget(Unit const* pTarget, float healthPercent) const
 {
     if (!((pTarget->GetHealthPercent() < healthPercent) &&
+            IsHealTargetAllowed(pTarget) &&
             !IsDoomedToDie(pTarget) &&
             me->IsValidHelpfulTarget(pTarget) &&
             me->IsWithinLOSInMap(pTarget) &&
