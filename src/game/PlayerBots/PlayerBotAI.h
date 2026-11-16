@@ -42,6 +42,8 @@ class PlayerBotAI: public PlayerAI
         void UpdateAI(uint32 const /*diff*/) override; // Handle delayed teleports
         virtual void OnPlayerLogin() {}
         virtual void OnDamageTaken(Unit* /*pAttacker*/, uint32 /*damage*/, SpellEntry const* /*pSpell*/) {} // 23: death-cause log
+        // 28 stage 4: a unit's spell landed on this bot (also when a shield absorbed all of its damage).
+        virtual void OnSpellHitBy(Unit* /*pCaster*/, SpellEntry const* /*pSpell*/) {}
         virtual void OnDamageDone(Unit* /*pVictim*/, uint32 /*damage*/, bool /*byPet*/) {} // 26: fight report
         // 26: fight report. 27: also HoT ticks and shield absorbs (absorb = true: amount == gain, damage prevented).
         virtual void OnHealDone(Unit* /*pVictim*/, SpellEntry const* /*pSpell*/, uint32 /*amount*/, int32 /*gain*/, bool /*absorb*/) {}

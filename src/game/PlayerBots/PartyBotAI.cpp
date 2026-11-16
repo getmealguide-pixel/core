@@ -5541,14 +5541,19 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
         m_diagLastHits.pop_front();
     if (m_fight.fightId) // 26: fight report, damage taken by source
         m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
-    // 27 taunt swap: the boss's swap spell (Firemaw Wing Buffet) hit this tank while he was hitting it.
-    if (pSpell && m_role == ROLE_TANK && pAttacker->GetVictim() == me && pSpell->Id == GetBossSwapSpell(m_leaderGuid))
-    {
-        m_swapHitMs = WorldTimer::getMSTime();
-        m_swapBossGuid = pAttacker->GetObjectGuid();
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: hit by %s of %s (swap spell): the next tank taunts", me->GetName(),
-            pSpell->SpellName[0].c_str(), GetLogName(pAttacker).c_str());
-    }
+}
+
+// 27 taunt swap: the boss's swap spell (Firemaw Wing Buffet) landed on this tank while he was hitting it. 28 stage 4
+// (Firemaw 13:12:56: three Power Word: Shields absorbed Wing Buffet on the holding tank = no damage, no swap, his
+// threat halved anyway, the boss went for a healer): read from the spell hit, not from the damage.
+void PartyBotAI::OnSpellHitBy(Unit* pCaster, SpellEntry const* pSpell)
+{
+    if (!me || !pCaster || !pSpell || m_role != ROLE_TANK || pCaster->GetVictim() != me || pSpell->Id != GetBossSwapSpell(m_leaderGuid))
+        return;
+    m_swapHitMs = WorldTimer::getMSTime();
+    m_swapBossGuid = pCaster->GetObjectGuid();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: hit by %s of %s (swap spell): the next tank taunts", me->GetName(),
+        pSpell->SpellName[0].c_str(), GetLogName(pCaster).c_str());
 }
 
 Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
@@ -9946,7 +9951,9 @@ void PartyBotAI::LeavePrepareHold(char const* why)
     if (!m_prepareHold)
         return;
     m_prepareHold = false;
-    if (HasSpotPull())
+    // 28 stage 4 (Firemaw 13:09:55: the pull ended in the same tick, phase 1 sent the main tank 33 yd to spot mt instead of
+    // hitting the boss first; low threat, OT1 took him again and again): a pulling or grabbing tank keeps its job.
+    if (HasSpotPull() || !m_grabBossGuid.IsEmpty())
         return;
     if (IsPullWaiting())
     {

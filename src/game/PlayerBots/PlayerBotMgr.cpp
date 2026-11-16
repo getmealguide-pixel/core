@@ -4736,6 +4736,49 @@ static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string con
     return lower == "add raid" ? "raid" : lower == "spots" ? "spots" : lower == "get in position" ? "prepare" : "unknown";
 }
 
+// 28 stage 4 (Firemaw 13:10: spot meleeheal saved on hidemelee = the melee healers never saw anyone to heal): fight spots
+// that bots hold in the fight (ranged, healer, meleeheal, their numbered spots and class spots; not tanks, melee, prepare,
+// pull or hide spots) must not lie on a hide spot. Returns "<label> is on <hide label>, .." ("" = none).
+static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots)
+{
+    std::map<std::string, std::string> labels;
+    for (PartyBotPlanSpot const& planSpot : plan.planSpots)
+        for (std::string const& name : PartyBotAI::SplitSpotGroup(planSpot.name))
+            labels[name] = planSpot.label;
+    auto const label = [&labels](std::string const& name) { auto const itr = labels.find(name); return itr != labels.end() ? itr->second : name; };
+    auto const isHide = [](std::string const& name) { return name == "hide" || name == "hidemelee" || name == "hideranged"; };
+    auto const isFree = [&isHide](std::string const& name)
+    {
+        if (isHide(name) || name.compare(0, 4, "pre_") == 0 || name == "pull" || name == "staging" || name == "mt" ||
+            name.compare(0, 5, "melee") == 0 && name != "meleeheal")
+            return true;
+        return name.size() > 2 && name.compare(0, 2, "ot") == 0 && std::isdigit(static_cast<unsigned char>(name[2]));
+    };
+    std::string text;
+    for (PartyBotSpot const& hide : spots)
+    {
+        if (!isHide(hide.name))
+            continue;
+        for (PartyBotSpot const& spot : spots)
+        {
+            if (isFree(spot.name))
+                continue;
+            bool atHide = false;
+            auto const close = [&](float x, float y, float z)
+            {
+                return std::fabs(z - hide.z) < 3.0f && (x - hide.x) * (x - hide.x) + (y - hide.y) * (y - hide.y) < 9.0f;
+            };
+            atHide = close(spot.x, spot.y, spot.z);
+            for (auto const& point : spot.points)
+                atHide = atHide || close(point.x, point.y, point.z);
+            std::string const line = label(spot.name) + " is on " + label(hide.name);
+            if (atHide && text.find(line) == std::string::npos)
+                text += (text.empty() ? "" : ", ") + line;
+        }
+    }
+    return text;
+}
+
 static void SendPlanSync(Player* pPlayer)
 {
     ObjectGuid const leaderGuid = pPlayer->GetObjectGuid();
@@ -5049,6 +5092,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Check " + title + ": style differs: " + styles + " (save again to fix).");
         if (!others.empty())
             PlanReply(pPlayer, "Check " + title + ": saved but not in the plan (still used by the bots): " + others + ".");
+        std::string const onHide = PlanSpotsOnHide(plan, spots);
+        if (!onHide.empty())
+            PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + " (bots there would hide all fight; save it again).");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");
@@ -5285,8 +5331,12 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             for (PartyBotPlanSpot const& planSpot : plan.planSpots)
                 if (!IsPlanSpotSaved(planSpot, spots, nullptr))
                     missing += (missing.empty() ? "" : ", ") + planSpot.label;
+            std::string const onHide = PlanSpotsOnHide(plan, spots);
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
+            else if (!onHide.empty())
+                answer(false, onHide + ": bots there would hide all fight (out of the boss's sight, no heals or damage). "
+                    "Save it again where they can see the fight.");
             else
                 answer(true, "All " + std::to_string(plan.planSpots.size()) + " spots are saved.");
             return true;

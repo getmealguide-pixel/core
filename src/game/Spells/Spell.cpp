@@ -48,6 +48,7 @@
 #include "Geometry.h"
 #include "Anticheat.h"
 #include "Utilities/Random.h"
+#include "PlayerBotAI.h"
 
 using namespace Spells;
 
@@ -1579,6 +1580,11 @@ void Spell::DoAllEffectOnTarget(TargetInfo *target)
     // Call scripted function for AI if this spell is casted by a creature
     if (m_caster->IsCreature() && ((Creature*)m_caster)->AI())
         ((Creature*)m_caster)->AI()->SpellHitTarget(unit, m_spellInfo);
+
+    // 28 stage 4: party bots learn which spell landed on them (Firemaw's Wing Buffet halves threat even when absorbed).
+    if (m_casterUnit && unit->IsPlayer())
+        if (PlayerBotAI* pBotAI = dynamic_cast<PlayerBotAI*>(static_cast<Player*>(unit)->AI()))
+            pBotAI->OnSpellHitBy(m_casterUnit, m_spellInfo);
 }
 
 void Spell::DoSpellHitOnUnit(Unit* unit, uint32 effectMask)

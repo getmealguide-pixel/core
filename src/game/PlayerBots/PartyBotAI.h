@@ -626,6 +626,7 @@ public:
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)
     bool UpdateOffTankThreatHold();               // 23: true while an off-tank stays under the holding tank's threat
     void OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const* pSpell) override;
+    void OnSpellHitBy(Unit* pCaster, SpellEntry const* pSpell) override; // 28 stage 4: taunt swap trigger
     void FaceBossOnSpot();                        // 23: on its spot, no target: face the active profile's boss
     void ReleaseOffTankHold(char const* why);
     // 20b: the top live tank on its role spot runs out for a boss on a non-tank, taunts, walks it back.
