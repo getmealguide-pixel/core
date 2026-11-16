@@ -206,6 +206,16 @@ enum PartyBotGearSwap : uint8
     PB_GEAR_SWAP_FR,                      // every slot: the owned piece with the most fire resistance
 };
 
+// 28 Boss Planner: one spot button of a boss plan ("planspot" line). name = the spot, or for spread the
+// group of spots that share the points ("ranged+healer").
+struct PartyBotPlanSpot
+{
+    std::string name;
+    PartyBotSpotStyle style = PB_SPOT_STACKED;
+    float yards = 0.0f;                   // spread only: distance between the points
+    std::string label;                    // button text
+};
+
 struct PartyBotBossProfile
 {
     std::string name;                     // file name part after "<map>_" (lower case)
@@ -237,6 +247,7 @@ struct PartyBotBossProfile
     uint32 swapSpell = 0;                 // 27: "tankswap <spell>": after the boss's spell lands on its tank the
                                           //     next tank taunts (MT, OT1, OT2, ...); tanks keep their own spots
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
+    std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -436,19 +447,21 @@ public:
     // 20a saved spots (.partybot spot save|clear|info) and devices (.partybot devices, .partybot sweep).
     // 22: with an active boss profile on that map the spots are the profile's (saved into its file),
     // else the map's (spots_map<id>.txt).
+    // 28: plan = save into that boss plan of the leader's map (the active copy too when it is the active one).
     static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z,
-        PartyBotSpotStyle style = PB_SPOT_STACKED); // false = file error
+        PartyBotSpotStyle style = PB_SPOT_STACKED, std::string const& plan = ""); // false = file error
     // 23a spread: the points for every spot in names (spots missing so far are created at the first point).
     static bool SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
-        std::vector<PartyBotSpotPoint> const& points);
+        std::vector<PartyBotSpotPoint> const& points, std::string const& plan = "");
     static std::vector<std::string> SplitSpotGroup(std::string const& group);
     static std::string JoinSpotGroup(std::vector<std::string> const& names);
     // 23a spread recording (.partybot spot run <names> <yards>): every world tick a point is dropped where
     // the leader stands once he is <yards> from every earlier point; done when there is one per bot.
     static void UpdateSpotRunRecordings();
     static void StartSpotRunRecording(Player* pLeader, std::vector<std::string> const& names, float yards, uint32 needed,
-        Creature const* pBoss);
+        Creature const* pBoss, std::string const& plan = "");
     static int32 StopSpotRunRecording(Player* pLeader, std::string& reply); // points saved, -1 = not recording
+    static bool GetSpotRunRecording(ObjectGuid leaderGuid, std::string& group, std::string& plan); // 28: false = none
     static bool ClearSpot(Player* pLeader, std::string const& name);    // "all" clears every spot
     static std::vector<PartyBotSpot> GetSpots(ObjectGuid leaderGuid, uint32 mapId);
     static std::string GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId); // "boss profile x" / "map 469"
@@ -457,6 +470,9 @@ public:
     static bool LoadBossProfile(uint32 mapId, std::string const& name, PartyBotBossProfile& profile, std::string& problems);
     static bool WriteBossProfile(PartyBotBossProfile const& profile);
     static std::vector<std::string> ListBossProfiles(uint32 mapId);
+    static std::vector<std::pair<uint32, std::string>> ListAllBossProfiles(); // 28: every map: (map, name)
+    // 28: the spots of a plan of this map: the active copy when it is the leader's active profile, else its file.
+    static std::vector<PartyBotSpot> GetPlanSpots(ObjectGuid leaderGuid, uint32 mapId, std::string const& plan);
     static bool GetActiveBossProfile(ObjectGuid leaderGuid, PartyBotBossProfile& profile);
     static void SetActiveBossProfile(ObjectGuid leaderGuid, PartyBotBossProfile const* pProfile); // nullptr = none
     static bool SetActiveBossThreat(ObjectGuid leaderGuid, PartyBotThreatMode mode, uint8 stop, uint8 start); // false: none / file error
@@ -497,6 +513,9 @@ public:
     void StartHostilePull(Unit* pBoss);
     // 22 boss profile off: waits for a boss that has not fought yet end (armed timer, hostile pull, off-tank hold).
     void CancelBossOpening(char const* why);
+    // 28 (Boss Planner Panic, wipe, kill): every boss order ends (pull jobs and waits, holds, spots, hiding,
+    // camps, kite, stealth order, grabs); the bot follows the leader and does its normal duty.
+    void ResetBossOrders(char const* why);
     static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: nearest to staging first
     static bool IsDisarmableDevice(GameObject const* pGo);
     static bool IsDeviceUp(GameObject const* pGo);

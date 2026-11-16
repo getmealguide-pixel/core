@@ -7342,6 +7342,32 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("spot needs a name and x y z");
         }
+        else if (key == "planspot")
+        {
+            // 28: planspot <name> stacked|close <label..> | planspot <name>[+<name>..] spread <yards> <label..>
+            PartyBotPlanSpot planSpot;
+            std::string style;
+            bool ok = bool(in >> planSpot.name >> style);
+            planSpot.name = ToLower(planSpot.name);
+            style = ToLower(style);
+            if (ok && style == "close")
+                planSpot.style = PB_SPOT_CLOSE;
+            else if (ok && style == "spread")
+            {
+                planSpot.style = PB_SPOT_SPREAD;
+                ok = bool(in >> planSpot.yards) && planSpot.yards >= 1.0f && planSpot.yards <= 30.0f;
+            }
+            else
+                ok = ok && style == "stacked";
+            std::getline(in, planSpot.label);
+            planSpot.label.erase(0, planSpot.label.find_first_not_of(' '));
+            if (planSpot.label.empty())
+                planSpot.label = planSpot.name;
+            if (ok && planSpot.label.find('~') == std::string::npos)
+                profile.planSpots.push_back(planSpot);
+            else
+                problem("planspot needs <name> stacked|close <label> or <name>[+<name>..] spread <yards 1-30> <label> (no ~ in the label)");
+        }
         else if (key == "note")
         {
             std::string text;
@@ -7394,7 +7420,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
             "# spot <name> x y z: staging, pull, mt, ot1.., melee, ranged, healer (.partybot spot save <name>).\n"
             "#   after x y z: close (.partybot spot save <name> close) or spread <group> <yards> <count> + points\n"
-            "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n";
+            "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n"
+            "# planspot <name> stacked|close <label> | planspot <name>[+<name>..] spread <yards> <label>: the spot\n"
+            "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -7447,9 +7475,51 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         WriteSpotStyle(file, spot);
         file << '\n';
     }
+    for (auto const& planSpot : profile.planSpots)
+    {
+        file << "planspot " << planSpot.name << ' ' <<
+            (planSpot.style == PB_SPOT_CLOSE ? "close" : planSpot.style == PB_SPOT_SPREAD ? "spread" : "stacked");
+        if (planSpot.style == PB_SPOT_SPREAD)
+            file << ' ' << planSpot.yards;
+        file << ' ' << planSpot.label << '\n';
+    }
     for (auto const& note : profile.notes)
         file << "note " << note << '\n';
     return bool(file);
+}
+
+// 28: every boss plan file of every map, as (map, name).
+std::vector<std::pair<uint32, std::string>> PartyBotAI::ListAllBossProfiles()
+{
+    std::vector<std::pair<uint32, std::string>> plans;
+    auto add = [&plans](std::string const& file)
+    {
+        size_t const sep = file.find('_');
+        if (sep == std::string::npos || sep == 0 || file.size() <= sep + 5 || file.compare(file.size() - 4, 4, ".txt") != 0 ||
+            file.find_first_not_of("0123456789") != sep)
+            return;
+        plans.emplace_back(uint32(std::stoul(file.substr(0, sep))), ToLower(file.substr(sep + 1, file.size() - sep - 5)));
+    };
+#ifdef _WIN32
+    _finddata_t data;
+    intptr_t const handle = _findfirst((std::string(PB_BOSS_FOLDER) + "/*_*.txt").c_str(), &data);
+    if (handle != -1)
+    {
+        do
+            add(data.name);
+        while (_findnext(handle, &data) == 0);
+        _findclose(handle);
+    }
+#else
+    if (DIR* pDir = opendir(PB_BOSS_FOLDER))
+    {
+        while (dirent* pEntry = readdir(pDir))
+            add(pEntry->d_name);
+        closedir(pDir);
+    }
+#endif
+    std::sort(plans.begin(), plans.end());
+    return plans;
 }
 
 std::vector<std::string> PartyBotAI::ListBossProfiles(uint32 mapId)
@@ -7744,9 +7814,30 @@ std::string PartyBotAI::GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId)
 // The spots a leader's spot commands change: the active boss profile's on this map (written to its
 // file), else the map's (spots_map<id>.txt). edit returns false = nothing changed (nothing written).
 // Result: 1 changed + written, 0 nothing changed, -1 file error. owner = "boss profile x" / "map 469".
-static int32 EditLeaderSpots(Player* pLeader, std::function<bool(std::vector<PartyBotSpot>&)> const& edit, std::string& owner)
+// 28: plan = that boss plan of the leader's map instead (the active copy too when it is the active profile).
+static int32 EditLeaderSpots(Player* pLeader, std::function<bool(std::vector<PartyBotSpot>&)> const& edit, std::string& owner,
+    std::string const& plan = "")
 {
     uint32 const mapId = pLeader->GetMapId();
+    if (!plan.empty())
+    {
+        owner = "plan " + plan;
+        std::lock_guard<std::mutex> lock(s_bossMutex);
+        auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
+        if (itr != s_activeBoss.end() && itr->second.mapId == mapId && itr->second.name == plan)
+        {
+            if (!edit(itr->second.spots))
+                return 0;
+            return PartyBotAI::WriteBossProfile(itr->second) ? 1 : -1;
+        }
+        PartyBotBossProfile profile;
+        std::string problems;
+        if (!PartyBotAI::LoadBossProfile(mapId, plan, profile, problems))
+            return -1;
+        if (!edit(profile.spots))
+            return 0;
+        return PartyBotAI::WriteBossProfile(profile) ? 1 : -1;
+    }
     {
         std::lock_guard<std::mutex> lock(s_bossMutex);
         auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
@@ -7805,7 +7896,8 @@ static char const* GetSpotStyleName(PartyBotSpotStyle style)
     return style == PB_SPOT_CLOSE ? "close" : style == PB_SPOT_SPREAD ? "spread" : "stacked";
 }
 
-bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z, PartyBotSpotStyle style)
+bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z, PartyBotSpotStyle style,
+    std::string const& plan)
 {
     PartyBotSpot spot = { name, x, y, z };
     spot.style = style;
@@ -7819,7 +7911,7 @@ bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, flo
         else
             spots.push_back(spot);
         return true;
-    }, owner);
+    }, owner, plan);
     if (result < 0)
         return false;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spot %s (%s) saved in %s (%.1f, %.1f, %.1f)", pLeader->GetName(),
@@ -7828,7 +7920,7 @@ bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, flo
 }
 
 bool PartyBotAI::SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
-    std::vector<PartyBotSpotPoint> const& points)
+    std::vector<PartyBotSpotPoint> const& points, std::string const& plan)
 {
     if (names.empty() || points.empty())
         return false;
@@ -7854,7 +7946,7 @@ bool PartyBotAI::SaveSpreadSpots(Player* pLeader, std::vector<std::string> const
             itr->points = points;
         }
         return true;
-    }, owner);
+    }, owner, plan);
     if (result < 0)
         return false;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: spread %s saved in %s: %u points, %.0f yd apart", pLeader->GetName(),
@@ -7877,6 +7969,19 @@ bool PartyBotAI::ClearSpot(Player* pLeader, std::string const& name)
         }
         return spots.size() != before;
     }, owner) != 0;
+}
+
+std::vector<PartyBotSpot> PartyBotAI::GetPlanSpots(ObjectGuid leaderGuid, uint32 mapId, std::string const& plan)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_bossMutex);
+        auto const itr = s_activeBoss.find(leaderGuid);
+        if (itr != s_activeBoss.end() && itr->second.mapId == mapId && itr->second.name == plan)
+            return itr->second.spots;
+    }
+    PartyBotBossProfile profile;
+    std::string problems;
+    return LoadBossProfile(mapId, plan, profile, problems) ? profile.spots : std::vector<PartyBotSpot>();
 }
 
 std::vector<PartyBotSpot> PartyBotAI::GetSpots(ObjectGuid leaderGuid, uint32 mapId)
@@ -9430,6 +9535,23 @@ void PartyBotAI::CancelBossOpening(char const* why)
     }
     if (!m_otDelayBossGuid.IsEmpty() && !m_otWalked)
         ReleaseOffTankHold(why);
+}
+
+void PartyBotAI::ResetBossOrders(char const* why)
+{
+    EndSpotPull(why, true);
+    ReleaseOffTankHold(why);
+    EndSpotGrab(why, false);
+    if (!IsKiteIdle())
+        EndKite(why);
+    if (m_hiding)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: hiding ends (%s)", me->GetName(), why);
+    m_hiding = false;
+    m_hideForPull = false;
+    m_stealthOrder = false;
+    m_otDelayBossGuid.Clear();
+    OrderFollow(); // pull waits, hostile pull, orb job, role spot, camp, hold, ordered target; follows now
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: boss orders reset (%s), follows", me->GetName(), why);
 }
 
 void PartyBotAI::OnBossReset(Unit const* pBoss)
@@ -11351,6 +11473,7 @@ struct PartyBotSpotRunRecording
     float floorZ = 0.0f;                  // the leader's height at the start
     std::vector<PartyBotSpotPoint> points;
     bool refused = false;                 // the last place was refused (said once until a point drops)
+    std::string plan;                     // 28: saved into this boss plan ("" = active profile / map spots)
 };
 static std::mutex s_spotRunMutex;
 static std::map<ObjectGuid, PartyBotSpotRunRecording> s_spotRuns;  // leader -> recording
@@ -11364,20 +11487,35 @@ static int32 FinishSpotRunLocked(Player* pLeader, PartyBotSpotRunRecording const
         reply = "Spread " + group + ": no point recorded, nothing saved.";
         return 0;
     }
-    if (!PartyBotAI::SaveSpreadSpots(pLeader, run.names, run.yards, run.points))
+    if (!PartyBotAI::SaveSpreadSpots(pLeader, run.names, run.yards, run.points, run.plan))
     {
         reply = "Spread " + group + ": could not write the file, nothing saved.";
         return -2;
     }
     char text[256];
     snprintf(text, sizeof(text), "Spread %s done: %u point(s) for %u bot(s), %.0f yd apart, saved in %s.", group.c_str(),
-        uint32(run.points.size()), run.needed, run.yards, PartyBotAI::GetSpotOwner(pLeader->GetObjectGuid(), run.mapId).c_str());
+        uint32(run.points.size()), run.needed, run.yards,
+        run.plan.empty() ? PartyBotAI::GetSpotOwner(pLeader->GetObjectGuid(), run.mapId).c_str() : ("plan " + run.plan).c_str());
     reply = text;
+    // 28: the Boss Planner panel marks the button as saved (hidden data line).
+    if (!run.plan.empty())
+        ChatHandler(pLeader).SendSysMessage(("BP~state~" + std::to_string(run.mapId) + "~" + run.plan + "~" + group + "~ok").c_str());
     return int32(run.points.size());
 }
 
+bool PartyBotAI::GetSpotRunRecording(ObjectGuid leaderGuid, std::string& group, std::string& plan)
+{
+    std::lock_guard<std::mutex> lock(s_spotRunMutex);
+    auto const itr = s_spotRuns.find(leaderGuid);
+    if (itr == s_spotRuns.end())
+        return false;
+    group = JoinSpotGroup(itr->second.names);
+    plan = itr->second.plan;
+    return true;
+}
+
 void PartyBotAI::StartSpotRunRecording(Player* pLeader, std::vector<std::string> const& names, float yards, uint32 needed,
-    Creature const* pBoss)
+    Creature const* pBoss, std::string const& plan)
 {
     std::lock_guard<std::mutex> lock(s_spotRunMutex);
     PartyBotSpotRunRecording& run = s_spotRuns[pLeader->GetObjectGuid()];
@@ -11387,10 +11525,12 @@ void PartyBotAI::StartSpotRunRecording(Player* pLeader, std::vector<std::string>
     run.yards = yards;
     run.needed = needed;
     run.floorZ = pLeader->GetPositionZ();
+    run.plan = plan;
     // 27 (user 2026-11-16: Firemaw patrols; points were refused while he walked out of sight, 2 of 26 saved): the
     // sight check looks from where he is fought, spot mt, else his spawn point, never from where he is now.
     std::string sightFrom = "none";
-    std::vector<PartyBotSpot> const spots = GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    std::vector<PartyBotSpot> const spots = plan.empty() ? GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId()) :
+        GetPlanSpots(pLeader->GetObjectGuid(), pLeader->GetMapId(), plan);
     if (PartyBotSpot const* pMt = FindSpot(spots, "mt"))
     {
         run.sightCheck = true;

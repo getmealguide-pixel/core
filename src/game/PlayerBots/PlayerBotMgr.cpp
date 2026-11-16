@@ -1721,6 +1721,38 @@ static std::string DescribeDevicesReaching(std::vector<PartyBotDevice> const& de
 // that reach each spot and each walk from staging. 23a: close = the spot's bots stand around it
 // PB_SPOT_CLOSE_SPACING apart; run = record one point per bot of those spots while running (spread);
 // go = every bot walks to its own place on its role spot now.
+// Saves spot name at x y z (the leader's map) after the floor check (a gap in the floor finds the ground of a
+// lower room): spots must be on the staging floor (or, for staging itself and without staging, on the
+// leader's floor). 28: plan = into that boss plan. False: reply = why not; true: reply = where saved.
+static bool SaveSpotHere(Player* pPlayer, std::string const& name, bool close, float x, float y, float z, std::string const& plan,
+    std::string& reply)
+{
+    std::vector<PartyBotSpot> const known = plan.empty() ? PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId()) :
+        PartyBotAI::GetPlanSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId(), plan);
+    auto const staging = std::find_if(known.begin(), known.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
+    bool const vsStaging = staging != known.end() && name != PB_STAGING_SPOT;
+    float const floorZ = vsStaging ? staging->z : pPlayer->GetPositionZ();
+    char line[256];
+    if (std::fabs(z - floorZ) > PB_SPOT_FLOOR_TOLERANCE)
+    {
+        snprintf(line, sizeof(line), "Spot %s not saved: ground at %.1f %.1f is %.1f, %.1f yd %s %s (%.1f). A gap in the floor?",
+            name.c_str(), x, y, z, std::fabs(z - floorZ), z < floorZ ? "below" : "above", vsStaging ? "staging" : "you", floorZ);
+        reply = line;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %s", pPlayer->GetName(), line);
+        return false;
+    }
+    if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z, close ? PB_SPOT_CLOSE : PB_SPOT_STACKED, plan))
+    {
+        reply = "Spot " + name + " not saved: could not write the file.";
+        return false;
+    }
+    std::string const owner = plan.empty() ? PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()) : "plan " + plan;
+    snprintf(line, sizeof(line), "Spot %s (%s) saved in %s at %.1f %.1f, ground height %.1f (you: %.1f).", name.c_str(),
+        close ? "close" : "stacked", owner.c_str(), x, y, z, pPlayer->GetPositionZ());
+    reply = line;
+    return true;
+}
+
 bool ChatHandler::HandlePartyBotSpotCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1774,32 +1806,15 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
                 return false;
             }
         }
-        // Floor check: a gap in the floor finds the ground of a lower room. Spots must be on the
-        // staging floor (or, for staging itself and without staging, on the leader's floor).
-        std::vector<PartyBotSpot> const known = PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
-        auto const staging = std::find_if(known.begin(), known.end(), [](PartyBotSpot const& s) { return s.name == PB_STAGING_SPOT; });
-        bool const vsStaging = staging != known.end() && name != PB_STAGING_SPOT;
-        float const floorZ = vsStaging ? staging->z : pPlayer->GetPositionZ();
-        if (std::fabs(z - floorZ) > PB_SPOT_FLOOR_TOLERANCE)
+        std::string reply;
+        if (!SaveSpotHere(pPlayer, name, close, x, y, z, "", reply))
         {
-            char line[256];
-            snprintf(line, sizeof(line), "Spot %s not saved: ground at %.1f %.1f is %.1f, %.1f yd %s %s (%.1f). A gap in the floor?",
-                name.c_str(), x, y, z, std::fabs(z - floorZ), z < floorZ ? "below" : "above", vsStaging ? "staging" : "you", floorZ);
-            SendSysMessage(line);
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %s", pPlayer->GetName(), line);
-            SetSentErrorMessage(true);
-            return false;
-        }
-        if (!PartyBotAI::SaveSpot(pPlayer, name, x, y, z, close ? PB_SPOT_CLOSE : PB_SPOT_STACKED))
-        {
-            SendSysMessage("Could not write the spots file.");
+            SendSysMessage(reply.c_str());
             SetSentErrorMessage(true);
             return false;
         }
         std::vector<PartyBotDevice> const devices = PartyBotAI::CollectDevices(pPlayer);
-        PSendSysMessage("Spot %s (%s) saved in %s at %.1f %.1f, ground height %.1f (you: %.1f). Devices reaching it: %s.", name.c_str(),
-            close ? "close" : "stacked", PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(), x, y, z,
-            pPlayer->GetPositionZ(), DescribeDevicesReaching(devices, name).c_str());
+        PSendSysMessage("%s Devices reaching it: %s.", reply.c_str(), DescribeDevicesReaching(devices, name).c_str());
         return true;
     }
     // 23a: every bot of the group walks to its role spot now (its own close/spread point) and holds it,
@@ -3742,8 +3757,109 @@ struct BossProfileState
     std::set<ObjectGuid> gearDone;          // bots that got the gear swap in this activation
     bool goSweep = false;                   // boss go: waiting for the sweep, then the pull
     uint32 goStart = 0;
+    bool fought = false;                    // 28: the boss fought in this activation (wipe detection)
+    uint32 quietStart = 0;                  // 28: since when he and the group are out of combat after a fight (0 = no)
 };
 static std::map<ObjectGuid, BossProfileState> s_bossStates;   // leader -> active profile
+#define PB_WIPE_QUIET_MS 5000               // 28: boss and group this long out of combat after a fight = wipe/reset
+
+// ---------------------------------------------------------------------------------------------
+// 28 Boss Planner spot markers (.partybot plan show): a temporary summoned creature on every saved spot of a
+// plan (one per spread point). Never written to the DB (temporary summons are not saved); gone on show
+// again, panel Panic does not touch them; gone when the leader logs out, leaves the map/instance, or after
+// PB_MARKER_LIFETIME; a server restart has none. Friendly, cannot attack or be attacked: bots never target
+// them (hostile checks); creatures block neither movement nor line of sight. Selecting one names its spot.
+#define PB_MARKER_ENTRY 13619               // "Gizlock's Dummy": faction 35 (friendly), no AI; only its model is used
+#define PB_MARKER_LIFETIME (60 * MINUTE * IN_MILLISECONDS)
+
+struct PlanMarkers
+{
+    uint32 mapId = 0;
+    uint32 instanceId = 0;
+    std::string plan;
+    std::vector<std::pair<ObjectGuid, std::string>> markers; // creature, spot text
+    ObjectGuid lastNamed;                                    // marker whose name was said last
+};
+static std::map<ObjectGuid, PlanMarkers> s_planMarkers;      // leader -> shown markers
+
+static void RemovePlanMarkers(ObjectGuid leaderGuid)
+{
+    auto const itr = s_planMarkers.find(leaderGuid);
+    if (itr == s_planMarkers.end())
+        return;
+    if (Map* pMap = sMapMgr.FindMap(itr->second.mapId, itr->second.instanceId))
+        for (auto const& marker : itr->second.markers)
+            if (Creature* pMarker = pMap->GetCreature(marker.first))
+                pMarker->DespawnOrUnsummon();
+    s_planMarkers.erase(itr);
+}
+
+// Number of markers placed for the plan's saved spots (the leader's map).
+static uint32 ShowPlanMarkers(Player* pLeader, std::string const& plan)
+{
+    RemovePlanMarkers(pLeader->GetObjectGuid());
+    PlanMarkers& shown = s_planMarkers[pLeader->GetObjectGuid()];
+    shown.mapId = pLeader->GetMapId();
+    shown.instanceId = pLeader->GetInstanceId();
+    shown.plan = plan;
+    auto place = [&](float x, float y, float z, std::string const& text)
+    {
+        Creature* pMarker = pLeader->GetMap()->SummonCreature(PB_MARKER_ENTRY, x, y, z, 0.0f, TEMPSUMMON_TIMED_DESPAWN, PB_MARKER_LIFETIME);
+        if (!pMarker)
+            return;
+        pMarker->SetFactionTemplateId(35);
+        pMarker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_IMMUNE_TO_NPC | UNIT_FLAG_PACIFIED);
+        shown.markers.emplace_back(pMarker->GetObjectGuid(), text);
+    };
+    std::set<std::string> groupsDone; // spots of one spread group share their points
+    for (PartyBotSpot const& spot : PartyBotAI::GetPlanSpots(pLeader->GetObjectGuid(), pLeader->GetMapId(), plan))
+    {
+        if (spot.style != PB_SPOT_SPREAD)
+        {
+            place(spot.x, spot.y, spot.z, "spot " + spot.name + (spot.style == PB_SPOT_CLOSE ? " (bots stand around it)" : ""));
+            continue;
+        }
+        if (!groupsDone.insert(spot.group).second)
+            continue;
+        for (size_t i = 0; i < spot.points.size(); ++i)
+            place(spot.points[i].x, spot.points[i].y, spot.points[i].z, "spread " + spot.group + " point " + std::to_string(i + 1) +
+                " of " + std::to_string(spot.points.size()));
+    }
+    uint32 const count = uint32(shown.markers.size());
+    if (!count)
+        s_planMarkers.erase(pLeader->GetObjectGuid());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %u spot marker(s) shown for plan %s", pLeader->GetName(), count, plan.c_str());
+    return count;
+}
+
+// World tick: markers end with the leader (logout, other map or instance); a selected marker names its spot.
+static void UpdatePlanMarkers()
+{
+    for (auto itr = s_planMarkers.begin(); itr != s_planMarkers.end();)
+    {
+        ObjectGuid const leaderGuid = itr->first;
+        PlanMarkers& shown = itr->second;
+        ++itr; // RemovePlanMarkers erases the entry
+        Player* pLeader = ObjectAccessor::FindPlayer(leaderGuid);
+        if (!pLeader || !pLeader->IsInWorld() || pLeader->GetMapId() != shown.mapId || pLeader->GetInstanceId() != shown.instanceId)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] spot markers of plan %s removed (leader logged out or left the map)",
+                shown.plan.c_str());
+            RemovePlanMarkers(leaderGuid);
+            continue;
+        }
+        ObjectGuid const selected = pLeader->GetSelectionGuid();
+        auto const marker = std::find_if(shown.markers.begin(), shown.markers.end(),
+            [&selected](std::pair<ObjectGuid, std::string> const& m) { return m.first == selected; });
+        if (marker == shown.markers.end())
+            shown.lastNamed.Clear();
+        else if (shown.lastNamed != selected)
+        {
+            shown.lastNamed = selected;
+            ChatHandler(pLeader).PSendSysMessage("Marker: %s (plan %s).", marker->second.c_str(), shown.plan.c_str());
+        }
+    }
+}
 static std::map<ObjectGuid, ObjectGuid> s_bossAutoOff;        // leader -> boss switched off by hand (no auto while near)
 static uint32 s_bossTimer = 0;
 
@@ -3876,10 +3992,7 @@ static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
     for (auto const& bot : GetLeaderBots(pLeader))
     {
         if (follow)
-        {
-            bot.second->SetStealthOrder(false); // the device camper kept its stealth order
-            bot.second->OrderFollow();
-        }
+            bot.second->ResetBossOrders(why); // 28: every boss order ends (also the device camper's stealth order)
         else
             bot.second->CancelBossOpening(why);
     }
@@ -3954,6 +4067,7 @@ static void UpdateBossProfiles(uint32 diff)
     if (s_bossTimer < PB_BOSS_TICK)
         return;
     s_bossTimer = 0;
+    UpdatePlanMarkers();
 
     // Leaders: players with party bots (each checked once).
     std::set<ObjectGuid> leaders = sPlayerBotMgr.GetPartyBotLeaders();
@@ -3999,6 +4113,39 @@ static void UpdateBossProfiles(uint32 diff)
                 else
                     DeactivateBossProfile(pLeader, "boss gone", false);
                 continue;
+            }
+            // 28 (Boss Planner): wipe or reset = after a fight the boss and the whole group are out of combat
+            // PB_WIPE_QUIET_MS: every boss order ends, the bots follow; the plan stays on for the next try.
+            if (pBoss)
+            {
+                bool groupFighting = false;
+                if (Group* pGroup = pLeader->GetGroup())
+                    for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr && !groupFighting; ref = ref->next())
+                        if (Player* pMember = ref->getSource())
+                            groupFighting = pMember->IsInCombat();
+                if (pBoss->IsInCombat())
+                {
+                    state.fought = true;
+                    state.quietStart = 0;
+                }
+                else if (!state.fought || groupFighting)
+                    state.quietStart = 0;
+                else if (!state.quietStart)
+                    state.quietStart = WorldTimer::getMSTime();
+                else if (WorldTimer::getMSTimeDiffToNow(state.quietStart) >= PB_WIPE_QUIET_MS)
+                {
+                    state.fought = false;
+                    state.quietStart = 0;
+                    state.goSweep = false;
+                    uint32 count = 0;
+                    for (auto const& bot : GetLeaderBots(pLeader))
+                    {
+                        bot.second->ResetBossOrders("wipe or boss reset");
+                        ++count;
+                    }
+                    BossMessage(pLeader, std::string(pBoss->GetName()) + " reset (wipe): boss orders cleared, " + std::to_string(count) +
+                        " bot(s) follow you. Plan " + state.name + " stays on for the next try.");
+                }
             }
             if (state.goSweep)
             {
@@ -4548,6 +4695,300 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
     }
     Creature* pBoss = pSelected && pSelected->GetEntry() == loaded.entry ? pSelected : FindProfileBoss(pPlayer, loaded.entry, std::max(loaded.radius, 60.0f));
     ActivateBossProfile(pPlayer, loaded, pBoss, pBoss ? "by command" : "by command; boss not near yet", problems);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 28 Boss Planner (client addon BossPlanner sends these; every command answers in chat). Plans = the boss
+// profile files with "planspot" lines (bosses\<map>_<name>.txt). Lines starting with "BP~" are data for the
+// panel (it hides them), fields split by ~: BP~reset, BP~plan~<map>~<name>~<title>, BP~spot~<map>~<name>~<spot>~<style>~ok/missing~<label>,
+// BP~state~<map>~<name>~<spot>~ok/missing, BP~done~<plan with markers shown or ->.
+//   .partybot plan sync                       all plans for the panel
+//   .partybot plan check <map> <name>         spots OK / MISSING, settings
+//   .partybot plan save <map> <name> <spot>   save the plan spot here (spread: start / stop the run)
+//   .partybot plan show <map> <name>          spot markers on / off
+//   .partybot plan panic                      all boss orders end, plan off, bots follow
+static std::string PlanTitle(std::string name)
+{
+    if (!name.empty())
+        name[0] = char(std::toupper(static_cast<unsigned char>(name[0])));
+    return name;
+}
+
+static std::string ToLowerText(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), ::tolower);
+    return text;
+}
+
+static void PlanReply(Player* pPlayer, std::string const& text)
+{
+    ChatHandler(pPlayer).SendSysMessage(text.c_str());
+    if (text.compare(0, 3, "BP~") != 0)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s", pPlayer->GetName(), text.c_str());
+}
+
+// A plan spot is saved: stacked/close = a spot of that name; spread = every spot of the group with points.
+static bool IsPlanSpotSaved(PartyBotPlanSpot const& planSpot, std::vector<PartyBotSpot> const& spots, std::string* styleNote)
+{
+    for (std::string const& name : PartyBotAI::SplitSpotGroup(planSpot.name))
+    {
+        auto const itr = std::find_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; });
+        if (itr == spots.end() || (planSpot.style == PB_SPOT_SPREAD && (itr->style != PB_SPOT_SPREAD || itr->points.empty())))
+            return false;
+        if (styleNote && planSpot.style != PB_SPOT_SPREAD && itr->style != planSpot.style)
+            *styleNote += (styleNote->empty() ? "" : ", ") + name + " is saved " + (itr->style == PB_SPOT_CLOSE ? "close" : itr->style ==
+                PB_SPOT_SPREAD ? "spread" : "stacked") + ", plan says " + (planSpot.style == PB_SPOT_CLOSE ? "close" : "stacked");
+    }
+    return true;
+}
+
+static char const* PlanStyleName(PartyBotSpotStyle style)
+{
+    return style == PB_SPOT_CLOSE ? "close" : style == PB_SPOT_SPREAD ? "spread" : "stacked";
+}
+
+static std::string PlanStateLine(uint32 mapId, std::string const& plan, std::string const& spot, bool saved)
+{
+    return "BP~state~" + std::to_string(mapId) + "~" + plan + "~" + spot + "~" + (saved ? "ok" : "missing");
+}
+
+bool ChatHandler::HandlePartyBotPlanCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    ObjectGuid const leaderGuid = pPlayer->GetObjectGuid();
+    std::istringstream in(args ? args : "");
+    std::string action, planName, spotName;
+    uint32 mapId = 0;
+    in >> action;
+    action = ToLowerText(action);
+
+    if (action == "sync")
+    {
+        PlanReply(pPlayer, "BP~reset");
+        std::string summary;
+        uint32 count = 0;
+        for (auto const& entry : PartyBotAI::ListAllBossProfiles())
+        {
+            PartyBotBossProfile plan;
+            std::string problems;
+            if (!PartyBotAI::LoadBossProfile(entry.first, entry.second, plan, problems) || plan.planSpots.empty())
+                continue;
+            std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(leaderGuid, entry.first, entry.second);
+            std::string const prefix = std::to_string(entry.first) + "~" + entry.second + "~";
+            PlanReply(pPlayer, "BP~plan~" + prefix + PlanTitle(entry.second));
+            uint32 missing = 0;
+            for (PartyBotPlanSpot const& planSpot : plan.planSpots)
+            {
+                bool const saved = IsPlanSpotSaved(planSpot, spots, nullptr);
+                missing += saved ? 0 : 1;
+                PlanReply(pPlayer, "BP~spot~" + prefix + planSpot.name + "~" + PlanStyleName(planSpot.style) + "~" +
+                    (saved ? "ok" : "missing") + "~" + planSpot.label);
+            }
+            summary += (summary.empty() ? "" : ", ") + PlanTitle(entry.second) + " (" + std::to_string(plan.planSpots.size()) + " spots, " +
+                std::to_string(missing) + " missing)";
+            ++count;
+        }
+        auto const shown = s_planMarkers.find(leaderGuid);
+        PlanReply(pPlayer, std::string("BP~done~") + (shown != s_planMarkers.end() ? shown->second.plan : "-"));
+        PlanReply(pPlayer, count ? "Boss Planner: " + std::to_string(count) + " plan(s) loaded: " + summary + "." :
+            "Boss Planner: no plan has planspot lines yet (files in the server's bosses folder).");
+        return true;
+    }
+
+    if (action == "panic")
+    {
+        uint32 count = 0;
+        auto const stateItr = s_bossStates.find(leaderGuid);
+        bool const wasActive = stateItr != s_bossStates.end();
+        if (wasActive)
+        {
+            // No automatic activation until you were away from him (as boss off).
+            ObjectGuid bossGuid = stateItr->second.bossGuid;
+            if (bossGuid.IsEmpty())
+                if (Creature* pBoss = pPlayer->FindNearestCreature(stateItr->second.entry, PB_BOSS_SPOT_SEARCH, true))
+                    bossGuid = pBoss->GetObjectGuid();
+            if (!bossGuid.IsEmpty())
+                s_bossAutoOff[leaderGuid] = bossGuid;
+            count = uint32(GetLeaderBots(pPlayer).size());
+            DeactivateBossProfile(pPlayer, "Panic", true); // every bot: ResetBossOrders
+        }
+        else
+            for (auto const& bot : GetLeaderBots(pPlayer))
+            {
+                bot.second->ResetBossOrders("Panic");
+                ++count;
+            }
+        PartyBotAI::StopSweep(pPlayer);
+        PlanReply(pPlayer, "PANIC: all boss orders cleared, " + std::to_string(count) + " bot(s) follow you and do their normal duty." +
+            (wasActive ? " The boss plan is off until you start it again or come back after leaving." : ""));
+        return true;
+    }
+
+    if (!(in >> mapId >> planName))
+    {
+        PlanReply(pPlayer, "Use .partybot plan sync | check <map> <name> | save <map> <name> <spot> | show <map> <name> | panic");
+        return true;
+    }
+    planName = ToLowerText(planName);
+    PartyBotBossProfile plan;
+    std::string problems;
+    if (!PartyBotAI::LoadBossProfile(mapId, planName, plan, problems))
+    {
+        PlanReply(pPlayer, "No plan " + planName + " (file " + PartyBotAI::GetBossProfileFile(mapId, planName) + " missing). Press Reload.");
+        return true;
+    }
+    std::string const title = PlanTitle(planName);
+    bool const inMap = pPlayer->GetMapId() == mapId;
+
+    if (action == "check")
+    {
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(leaderGuid, mapId, planName);
+        std::string ok, missing, styles, others;
+        for (PartyBotPlanSpot const& planSpot : plan.planSpots)
+        {
+            bool const saved = IsPlanSpotSaved(planSpot, spots, &styles);
+            std::string text = planSpot.name;
+            if (saved && planSpot.style == PB_SPOT_SPREAD)
+                for (PartyBotSpot const& spot : spots)
+                    if (spot.name == PartyBotAI::SplitSpotGroup(planSpot.name).front())
+                        text += " (" + std::to_string(spot.points.size()) + " points)";
+            std::string& list = saved ? ok : missing;
+            list += (list.empty() ? "" : ", ") + text;
+            PlanReply(pPlayer, PlanStateLine(mapId, planName, planSpot.name, saved));
+        }
+        for (PartyBotSpot const& spot : spots)
+        {
+            bool const inPlan = std::any_of(plan.planSpots.begin(), plan.planSpots.end(), [&spot](PartyBotPlanSpot const& p)
+            {
+                std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(p.name);
+                return std::find(names.begin(), names.end(), spot.name) != names.end();
+            });
+            if (!inPlan)
+                others += (others.empty() ? "" : ", ") + spot.name;
+        }
+        PlanReply(pPlayer, "Check " + title + ": spots OK: " + (ok.empty() ? "none" : ok) + ".");
+        PlanReply(pPlayer, "Check " + title + ": spots MISSING: " + (missing.empty() ? "none" : missing) + ".");
+        if (!styles.empty())
+            PlanReply(pPlayer, "Check " + title + ": style differs: " + styles + " (save again to fix).");
+        if (!others.empty())
+            PlanReply(pPlayer, "Check " + title + ": saved but not in the plan (still used by the bots): " + others + ".");
+        PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
+            GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") + ".");
+        PartyBotBossProfile active;
+        bool const isActive = PartyBotAI::GetActiveBossProfile(leaderGuid, active) && active.mapId == mapId && active.name == planName;
+        PlanReply(pPlayer, "Check " + title + ": plan is " + (isActive ? "ON (active now)." : plan.radius > 0.0f ?
+            "off (turns on near the boss)." : "off (radius 0: never turns on by itself).") +
+            (inMap ? "" : " You are not in this plan's map (" + std::to_string(mapId) + ")."));
+        if (!problems.empty())
+            PlanReply(pPlayer, "Check " + title + ": file lines ignored: " + problems);
+        return true;
+    }
+
+    if (action == "show")
+    {
+        auto const shown = s_planMarkers.find(leaderGuid);
+        if (shown != s_planMarkers.end() && shown->second.plan == planName)
+        {
+            uint32 const count = uint32(shown->second.markers.size());
+            RemovePlanMarkers(leaderGuid);
+            PlanReply(pPlayer, "Show spots OFF: " + std::to_string(count) + " marker(s) of " + title + " removed.");
+            PlanReply(pPlayer, "BP~done~-");
+            return true;
+        }
+        if (!inMap)
+        {
+            PlanReply(pPlayer, "Show spots: not shown, you are not in " + title + "'s map (" + std::to_string(mapId) + ").");
+            return true;
+        }
+        uint32 const count = ShowPlanMarkers(pPlayer, planName);
+        PlanReply(pPlayer, count ? "Show spots ON: " + std::to_string(count) + " marker(s) for " + title +
+            ". Click a marker to see its spot. Press Show spots again to remove them." :
+            "Show spots: " + title + " has no saved spots yet, nothing to show.");
+        PlanReply(pPlayer, "BP~done~" + std::string(count ? planName : "-"));
+        return true;
+    }
+
+    if (action == "save")
+    {
+        in >> spotName;
+        spotName = ToLowerText(spotName);
+        auto const planSpot = std::find_if(plan.planSpots.begin(), plan.planSpots.end(),
+            [&spotName](PartyBotPlanSpot const& p) { return p.name == spotName; });
+        if (planSpot == plan.planSpots.end())
+        {
+            PlanReply(pPlayer, "Not saved: " + title + "'s plan has no spot " + spotName + ". Press Reload.");
+            return true;
+        }
+        std::string const label = planSpot->label;
+        if (!inMap)
+        {
+            PlanReply(pPlayer, label + " not saved: you are not in " + title + "'s map (" + std::to_string(mapId) + ").");
+            return true;
+        }
+        if (pPlayer->IsTaxiFlying() || !pPlayer->IsAlive())
+        {
+            PlanReply(pPlayer, label + " not saved: you must be alive and on the ground.");
+            return true;
+        }
+        std::string runGroup, runPlan;
+        bool const recording = PartyBotAI::GetSpotRunRecording(leaderGuid, runGroup, runPlan);
+        if (planSpot->style == PB_SPOT_SPREAD)
+        {
+            if (recording)
+            {
+                if (runGroup != spotName || runPlan != planName)
+                {
+                    PlanReply(pPlayer, label + " not started: the spread " + runGroup + (runPlan.empty() ? "" : " of " + PlanTitle(runPlan)) +
+                        " is still recording. Press its button again to save it first.");
+                    return true;
+                }
+                std::string reply;
+                int32 const saved = PartyBotAI::StopSpotRunRecording(pPlayer, reply);
+                PlanReply(pPlayer, reply);
+                if (saved > 0)
+                    PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
+                return true;
+            }
+            std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(spotName);
+            uint32 needed = 0;
+            for (auto const& bot : GetLeaderBots(pPlayer))
+                if (std::find(names.begin(), names.end(), bot.second->GetRoleSpotName()) != names.end())
+                    ++needed;
+            if (!needed)
+            {
+                PlanReply(pPlayer, label + " not started: no bot in your raid stands on " + spotName + " (add the raid first).");
+                return true;
+            }
+            Creature const* pBoss = pPlayer->FindNearestCreature(plan.entry, PB_BOSS_SPOT_SEARCH, true);
+            PartyBotAI::StartSpotRunRecording(pPlayer, names, planSpot->yards, needed, pBoss, planName);
+            char text[320];
+            snprintf(text, sizeof(text), "%s: run now. A point drops every %.0f yd, %u points (one per bot); it stops by itself. "
+                "Press the button again to save early.", label.c_str(), planSpot->yards, needed);
+            PlanReply(pPlayer, text);
+            return true;
+        }
+        if (recording)
+        {
+            PlanReply(pPlayer, label + " not saved: the spread " + runGroup + " is recording. Press its button again to save it first.");
+            return true;
+        }
+        std::string reply;
+        bool const saved = SaveSpotHere(pPlayer, spotName, planSpot->style == PB_SPOT_CLOSE, pPlayer->GetPositionX(),
+            pPlayer->GetPositionY(), pPlayer->GetPositionZ(), planName, reply);
+        PlanReply(pPlayer, saved ? label + " saved. " + reply : label + ": " + reply);
+        if (saved)
+        {
+            PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
+            // Markers shown for this plan: shown again with the new place.
+            auto const shown = s_planMarkers.find(leaderGuid);
+            if (shown != s_planMarkers.end() && shown->second.plan == planName)
+                ShowPlanMarkers(pPlayer, planName);
+        }
+        return true;
+    }
+
+    PlanReply(pPlayer, "Use .partybot plan sync | check <map> <name> | save <map> <name> <spot> | show <map> <name> | panic");
     return true;
 }
 
