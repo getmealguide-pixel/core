@@ -5193,6 +5193,75 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         return true;
     }
 
+    // 28 stage 4 (user 2026-11-16: "you can save spots too"): .partybot plan findhide <map> <name> <spot> <near spot>
+    // saves <spot> at the ground point nearest to <near spot> (rings of 1.5 yd, up to 30 yd, same floor) that the boss
+    // cannot see from spot boss nor from 3 yd around it (his model height; he moves a little), and that is outside his
+    // front cone (spot boss -> spot mt, 120 deg + 15 deg each side, 45 yd). Measured, never guessed.
+    if (action == "findhide")
+    {
+        std::string target, nearName;
+        in >> target >> nearName;
+        target = ToLowerText(target);
+        nearName = ToLowerText(nearName);
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(leaderGuid, mapId, planName);
+        auto const find = [&spots](std::string const& name) -> PartyBotSpot const*
+        {
+            auto const itr = std::find_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; });
+            return itr == spots.end() ? nullptr : &*itr;
+        };
+        PartyBotSpot const* pBossSpot = find("boss");
+        PartyBotSpot const* pMt = find("mt");
+        PartyBotSpot const* pNear = find(nearName);
+        if (!inMap || !pBossSpot || !pNear || target.empty())
+        {
+            PlanReply(pPlayer, "Find hide: not done (needs you in the boss's map, spot boss and spot " + nearName + " saved).");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        Map* pMap = pPlayer->GetMap();
+        float const eye = PlanBossEyeHeight(pPlayer, plan, inMap);
+        float const frontAngle = pMt ? std::atan2(pMt->y - pBossSpot->y, pMt->x - pBossSpot->x) : 0.0f;
+        float const half = (60.0f + 15.0f) * M_PI_F / 180.0f;
+        auto const hidden = [&](float px, float py, float pz)
+        {
+            static float const offsets[5][2] = { { 0.0f, 0.0f }, { 3.0f, 0.0f }, { -3.0f, 0.0f }, { 0.0f, 3.0f }, { 0.0f, -3.0f } };
+            for (auto const& o : offsets)
+                if (pMap->isInLineOfSight(pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + eye, px, py, pz + 2.0f))
+                    return false;
+            if (pMt)
+            {
+                float const dx = px - pBossSpot->x, dy = py - pBossSpot->y;
+                float const angle = std::atan2(dy, dx);
+                if (dx * dx + dy * dy <= 45.0f * 45.0f && std::fabs(std::remainder(angle - frontAngle, 2.0f * M_PI_F)) <= half)
+                    return false;
+            }
+            return true;
+        };
+        for (float radius = 0.0f; radius <= 30.0f; radius += 1.5f)
+            for (float step = 0.0f; step < 360.0f; step += radius > 0.0f ? 10.0f : 360.0f)
+            {
+                float const a = step * M_PI_F / 180.0f;
+                float const px = pNear->x + radius * std::cos(a), py = pNear->y + radius * std::sin(a);
+                float const pz = pMap->GetHeight(px, py, pNear->z + 3.0f);
+                if (pz <= INVALID_HEIGHT || std::fabs(pz - pNear->z) > 3.0f || !hidden(px, py, pz))
+                    continue;
+                std::string reply;
+                bool const saved = SaveSpotHere(pPlayer, target, false, px, py, pz, planName, reply);
+                char text[200];
+                snprintf(text, sizeof(text), "Find hide: %s at %.1f %.1f %.1f, %.1f yd from %s, out of his sight (eye %.1f yd) and front cone. ",
+                    target.c_str(), px, py, pz, radius, nearName.c_str(), eye);
+                PlanReply(pPlayer, std::string(text) + (saved ? "Saved." : "NOT saved: " + reply));
+                if (saved)
+                    PlanReply(pPlayer, PlanStateLine(mapId, planName, target, true));
+                else
+                    SetSentErrorMessage(true);
+                return saved;
+            }
+        PlanReply(pPlayer, "Find hide: no hidden ground within 30 yd of " + nearName + ".");
+        SetSentErrorMessage(true);
+        return false;
+    }
+
     if (action == "save")
     {
         in >> spotName;
@@ -6253,6 +6322,7 @@ struct SelfTestState
     uint32 fightStart = 0, quietSince = 0;
     uint32 botsAtStart = 0, minAlive = 0;
     ObjectGuid bossGuid;            // found alive once, then followed (dead = kill)
+    std::vector<std::string> setup; // request lines 2..: commands run as the leader before the steps (e.g. findhide)
     std::vector<std::string> lines; // result lines
 };
 static SelfTestState s_selfTest;
@@ -6295,10 +6365,19 @@ static void UpdateSelfTest(uint32 diff)
         char line[256] = {};
         if (!fgets(line, sizeof(line), pFile))
             line[0] = 0;
+        std::vector<std::string> setup;
+        for (char more[256] = {}; fgets(more, sizeof(more), pFile);)
+        {
+            std::string command = more;
+            command.erase(command.find_last_not_of("\r\n ") + 1);
+            if (!command.empty() && command[0] == '.')
+                setup.push_back(command);
+        }
         fclose(pFile);
         remove(PB_SELFTEST_FILE);
         std::istringstream in(line);
         st = SelfTestState();
+        st.setup = setup;
         in >> st.leaderName >> st.mapId >> st.plan;
         st.plan = ToLowerText(st.plan);
         SelfTestLine("request: leader " + st.leaderName + ", plan " + std::to_string(st.mapId) + " " + st.plan);
@@ -6336,6 +6415,8 @@ static void UpdateSelfTest(uint32 diff)
             if (pLeader && !pLeader->IsBeingTeleported())
             {
                 SelfTestLine("leader " + st.leaderName + " is in the world (map " + std::to_string(pLeader->GetMapId()) + ")");
+                for (auto const& command : st.setup)
+                    SelfTestLine("setup " + command + ": " + (SelfTestCommand(pLeader, command) ? "ok" : "FAILED"));
                 st.phase = PB_ST_STEPS;
                 st.step = 1;
                 st.nextAction = now + 3000;
