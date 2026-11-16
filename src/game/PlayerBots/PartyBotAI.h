@@ -553,7 +553,7 @@ public:
     bool m_hideArrived = false;
     bool m_hideSpotMissingLogged = false;
     ObjectGuid m_swapBossGuid;                   // boss whose swap spell hit this tank last
-    uint32 m_swapHitMs = 0;                      // when (0 = none; others taunt within PB_SWAP_WINDOW_MS)
+    mutable uint32 m_swapHitMs = 0;              // when (0 = none or taunted already; others taunt within PB_SWAP_WINDOW_MS)
     // 20b: an off-tank on a tank pull waits until the boss has been on another tank for a few seconds.
     void StartOffTankDelay(Unit* pBoss, bool walkNow = false); // walkNow (23 hostile pull): to the slot spot at once
     bool UpdateOffTankDelay();                    // true while waiting (no role duty)

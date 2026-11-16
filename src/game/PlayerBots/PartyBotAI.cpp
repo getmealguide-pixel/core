@@ -10751,22 +10751,8 @@ bool PartyBotAI::UpdateStackHide()
     {
         if (!myStacks || targeted || !me->IsInCombat() || myStacks < (m_role == ROLE_HEALER ? healerStacks : stacks))
             return false;
-        if (m_role == ROLE_HEALER)
-        {
-            uint32 healers = 0, hidden = 0;
-            if (Group* pGroup = me->GetGroup())
-                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-                    if (Player* pMember = itr->getSource())
-                        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                            if (pAI->m_role == ROLE_HEALER && pMember->IsAlive())
-                            {
-                                ++healers;
-                                if (pAI->m_hiding)
-                                    ++hidden;
-                            }
-            if ((hidden + 1) * 2 > healers)
-                return false; // half the healers are away: waits its turn
-        }
+        // 27 (Firemaw test 01:20: healers held back by a "half the healers" cap took 12-15 stacks and died first):
+        // no cap; hidden healers keep healing from the hide spot (below).
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
         PartyBotSpot const* pSpot = FindSpot(spots, PB_HIDE_SPOT);
         if (!pSpot)
@@ -10803,6 +10789,9 @@ bool PartyBotAI::UpdateStackHide()
             WorldTimer::getMSTimeDiffToNow(m_hideStartMs) / 1000.0f,
             !pBoss ? "boss unknown" : me->IsWithinLOSInMap(pBoss) ? "BOSS STILL IN SIGHT: spot does not hide" : "out of his sight");
     }
+    // 27: a healer on the hide spot heals whoever it can see from there (no new stacks out of his sight).
+    if (m_hideArrived && m_role == ROLE_HEALER && !me->IsNonMeleeSpellCasted(false))
+        UpdateHealerHeals();
     return true;
 }
 
@@ -10875,6 +10864,8 @@ bool PartyBotAI::UpdateTauntSwap()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: taunt swap: %s takes %s from %s (%.1f s after the swap spell)",
                 me->GetName(), pSpell->SpellName[0].c_str(), GetLogName(pBoss).c_str(), pHit->GetName(),
                 WorldTimer::getMSTimeDiffToNow(pHitAI->m_swapHitMs) / 1000.0f);
+            // 27 (test 01:20: 3 tanks taunted one after another as each one's taunt went on cooldown): one taunt per hit.
+            pHitAI->m_swapHitMs = 0;
             if (me->GetVictim() != pBoss)
                 me->Attack(pBoss, true);
             return true;
