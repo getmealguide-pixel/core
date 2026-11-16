@@ -5179,9 +5179,16 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, label + " not saved: the spread " + runGroup + " is recording. Press its button again to save it first.");
             return true;
         }
+        // 28 stage 4: a stacked/close plan spot for several groups (ranged+healer) saves each group's spot here.
         std::string reply;
-        bool const saved = SaveSpotHere(pPlayer, spotName, planSpot->style == PB_SPOT_CLOSE, pPlayer->GetPositionX(),
-            pPlayer->GetPositionY(), pPlayer->GetPositionZ(), planName, reply);
+        bool saved = true;
+        for (std::string const& name : PartyBotAI::SplitSpotGroup(spotName))
+        {
+            std::string one;
+            saved = SaveSpotHere(pPlayer, name, planSpot->style == PB_SPOT_CLOSE, pPlayer->GetPositionX(),
+                pPlayer->GetPositionY(), pPlayer->GetPositionZ(), planName, one) && saved;
+            reply += (reply.empty() ? "" : " ") + one;
+        }
         PlanReply(pPlayer, saved ? label + " saved. " + reply : label + ": " + reply);
         if (saved)
         {
