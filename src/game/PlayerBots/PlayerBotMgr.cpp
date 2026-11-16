@@ -2192,7 +2192,9 @@ bool ChatHandler::HandlePartyBotRaidCommand(char* args)
     PSendSysMessage("Raid %s: %u bot(s) added, %u failed.", name.c_str(), added, failed);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: raid %s: %u added, %u failed", GetSession()->GetPlayer()->GetName(),
         name.c_str(), added, failed);
-    return true;
+    if (!added)
+        SetSentErrorMessage(true); // 28 stage 4: nobody added = not done (a guided step reads the result)
+    return added > 0;
 }
 
 // .partybot wait <seconds>: every damage dealer bot stops attacking and stands for that long (also in a
@@ -5295,6 +5297,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             return true;
         }
         WorldSession* const pSession = GetSession();
+        // Add Raid: bots join a moment after the command; "0 added" with bots already here (raid full) is done too.
+        bool const hadBots = kind == "raid" && !GetLeaderBots(pPlayer).empty();
         for (std::string const& command : commands)
         {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s step %u \"%s\" -> .%s", pPlayer->GetName(), title.c_str(), index,
@@ -5305,17 +5309,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             s_capturedMessage.clear();
             ExecuteCommand(text.data());
             s_captureSession = nullptr;
-            if (!LastCommandOk())
+            if (!LastCommandOk() && !hadBots)
             {
                 answer(false, s_capturedMessage.empty() ? "." + command + " did not work." : s_capturedMessage);
                 return true;
             }
-        }
-        // Add Raid answers "added 0, failed n" when the raid is full: done when you have bots now.
-        if (kind == "raid" && GetLeaderBots(pPlayer).empty())
-        {
-            answer(false, s_capturedMessage.empty() ? "No bot joined your group." : s_capturedMessage);
-            return true;
         }
         answer(true, step + " done.");
         return true;

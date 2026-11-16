@@ -7502,7 +7502,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# step <button>: guided steps of the panel, in this order: an action label, Add Raid, Spots (all plan spots\n"
             "#   saved) or Get in position. Each step's button shows when the one before succeeded.\n"
             "# maintank auto|me|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots).\n"
-            "# healgroup melee <healerN|shamanN|priestN|..> ..: melee-side healers: stand on spot melee, heal only melee (and\n"
+            "# healgroup melee <healerN|shamanN|priestN|..> ..: melee-side healers: stand on spot meleeheal (else melee), heal only melee (and\n"
             "#   each other), hide at spot hidemelee, wait the pull timer with the melee. The other healers heal the raid.\n"
             "# Spots named pre_<role|slot|class|bot> are Prepare spots (Get in position); spot close <yards> = spacing.\n";
     file.setf(std::ios::fixed);
@@ -9762,7 +9762,13 @@ std::string PartyBotAI::GetRoleSpotName() const
     {
         case ROLE_MELEE_DPS: name = "melee"; break;
         case ROLE_RANGE_DPS: name = "ranged"; break;
-        case ROLE_HEALER:    name = IsMeleeHealer() ? "melee" : "healer"; break; // 28 stage 4: melee-side healers
+        case ROLE_HEALER:
+            // 28 stage 4: melee-side healers: their own spot "meleeheal" when saved, else the melee spot.
+            if (IsMeleeHealer())
+                name = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "meleeheal") ? "meleeheal" : "melee";
+            else
+                name = "healer";
+            break;
         case ROLE_TANK:
         {
             name = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
@@ -9892,7 +9898,11 @@ std::string PartyBotAI::GetPrepareSpotName() const
     {
         case ROLE_MELEE_DPS: role = "melee"; break;
         case ROLE_RANGE_DPS: role = "ranged"; break;
-        case ROLE_HEALER:    role = IsMeleeHealer() ? "melee" : "healer"; break; // 28 stage 4
+        case ROLE_HEALER:
+            if (IsMeleeHealer())
+                candidates.push_back("pre_meleeheal"); // 28 stage 4: then pre_melee
+            role = IsMeleeHealer() ? "melee" : "healer";
+            break;
         case ROLE_TANK:
             role = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
             std::transform(role.begin(), role.end(), role.begin(), ::tolower);
