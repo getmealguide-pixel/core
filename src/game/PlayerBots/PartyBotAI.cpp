@@ -11399,6 +11399,21 @@ bool PartyBotAI::UpdateTauntSwap()
     Group* pGroup = me->GetGroup();
     if (!pGroup)
         return false;
+    // 28 stage 4 (self-test 14:49:29: the halving after Wing Buffet put Firemaw on a healer 22 yd away, the taunt came
+    // 1.2 s later, he walked 15 yd off spot boss): the tank he hits announces the swap when he STARTS casting the swap
+    // spell (1 s cast), so the next tank already has the top threat when the halving lands.
+    uint32 const swapSpell = GetBossSwapSpell(m_leaderGuid);
+    for (Unit* pAttacker : me->GetAttackers())
+        if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
+            if (Spell const* pCast = pAttacker->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+                if (pCast->m_spellInfo->Id == swapSpell &&
+                    (!m_swapHitMs || WorldTimer::getMSTimeDiffToNow(m_swapHitMs) > PB_SWAP_WINDOW_MS))
+                {
+                    m_swapHitMs = WorldTimer::getMSTime();
+                    m_swapBossGuid = pAttacker->GetObjectGuid();
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: %s starts casting %s on it: the next tank taunts now",
+                        me->GetName(), GetLogName(pAttacker).c_str(), pCast->m_spellInfo->SpellName[0].c_str());
+                }
     PartyBotAI const* pHitAI = nullptr;
     Player* pHit = nullptr;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
