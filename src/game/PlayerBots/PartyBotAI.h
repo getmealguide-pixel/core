@@ -613,7 +613,9 @@ public:
     bool UpdateStackHide();                      // true while walking to / standing on spot hide
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
-    bool IsSwapTauntReady(Unit* pBoss, Unit const* pHolder) const; // 27: another tank could taunt-swap him now
+    bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"
+    uint32 m_bossSpotCheckMs = 0;                 // 28 stage 4: last check
+    bool m_bossSpotDrag = false;                  // 28 stage 4: dragging him back to spot "boss" (hold point moved)
     bool m_hiding = false;
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;

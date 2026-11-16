@@ -4755,12 +4755,22 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
     auto const isHide = [](std::string const& name) { return name == "hide" || name == "hidemelee" || name == "hideranged"; };
     auto const isFree = [&isHide](std::string const& name)
     {
-        if (isHide(name) || name.compare(0, 4, "pre_") == 0 || name == "pull" || name == "staging" || name == "mt" ||
+        if (isHide(name) || name.compare(0, 4, "pre_") == 0 || name == "pull" || name == "staging" || name == "mt" || name == "boss" ||
             name.compare(0, 5, "melee") == 0 && name != "meleeheal")
             return true;
         return name.size() > 2 && name.compare(0, 2, "ot") == 0 && std::isdigit(static_cast<unsigned char>(name[2]));
     };
     std::string text;
+    // 28 stage 4: the tank on spot mt keeps the boss on spot boss: both must be next to each other.
+    auto const bossSpot = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == "boss"; });
+    auto const mtSpot = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == "mt"; });
+    if (bossSpot != spots.end() && mtSpot != spots.end())
+    {
+        float const dx = bossSpot->x - mtSpot->x, dy = bossSpot->y - mtSpot->y;
+        float const dist = std::sqrt(dx * dx + dy * dy);
+        if (dist > 6.0f || dist < 2.0f) // Firemaw: melee reach 6.7 yd
+            text = label("mt") + " is " + FormatYards(dist) + " from " + label("boss") + " (must be 2-6 yd, next to him)";
+    }
     for (PartyBotSpot const& hide : spots)
     {
         if (!isHide(hide.name))
@@ -4777,7 +4787,7 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
             atHide = close(spot.x, spot.y, spot.z);
             for (auto const& point : spot.points)
                 atHide = atHide || close(point.x, point.y, point.z);
-            std::string const line = label(spot.name) + " is on " + label(hide.name);
+            std::string const line = label(spot.name) + " is on " + label(hide.name) + " (bots there would hide all fight)";
             if (atHide && text.find(line) == std::string::npos)
                 text += (text.empty() ? "" : ", ") + line;
         }
@@ -5100,7 +5110,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Check " + title + ": saved but not in the plan (still used by the bots): " + others + ".");
         std::string const onHide = PlanSpotsOnHide(plan, spots);
         if (!onHide.empty())
-            PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + " (bots there would hide all fight; save it again).");
+            PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");
@@ -5342,8 +5352,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
             else if (!onHide.empty())
-                answer(false, onHide + ": bots there would hide all fight (out of the boss's sight, no heals or damage). "
-                    "Save it again where they can see the fight.");
+                answer(false, onHide + ". Save it again.");
             else
                 answer(true, "All " + std::to_string(plan.planSpots.size()) + " spots are saved.");
             return true;

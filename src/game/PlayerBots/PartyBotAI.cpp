@@ -1873,6 +1873,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 break;
             }
 
+    // 28 stage 4 (user 2026-11-16 Firemaw): the tank he hits keeps the boss on spot "boss", nose toward spot mt.
+    UpdateBossOnSpot();
+
     UpdateHomeSpot(false);
 
     // Holding position: getting back to the spot comes before role duty. 26: a fighting tank keeps its instant
@@ -7492,6 +7495,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# tankswap <spell>: when the boss's spell lands on the tank he hits, the next tank (MT, OT1, OT2, ..., in\n"
             "#   melee, taunt ready, not hiding) taunts him; tanks keep their own spots (no move to spot mt).\n"
             "# healwait <s>: on a tank pull healers wait only <s> seconds (no line: the whole pull timer).\n"
+            "# spot boss: where the boss stands in the fight. The tank he hits keeps him there and stands on spot mt, so his\n"
+            "#   nose (breath, cleave) points from spot boss toward spot mt; spot mt must be next to spot boss.\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
             "# heal tank <n> bomb <n>: n healers heal only the boss's target (priests first), n only bombed players\n"
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
@@ -10544,30 +10549,6 @@ bool PartyBotAI::UpdateBossCurse()
     return true;
 }
 
-// 27 (Firemaw kill 01:32: casters held back 90-200 s of 589 against the off-tanks' own threat): with a taunt
-// swap (profile tankswap) the next tank taunts and so takes the top threat. True while another tank bot could
-// take him now the way UpdateTauntSwap picks it (alive, not hiding, in his melee reach, taunt ready): then the
-// damage dealers only measure against the tank he hits.
-bool PartyBotAI::IsSwapTauntReady(Unit* pBoss, Unit const* pHolder) const
-{
-    Group* pGroup = me->GetGroup();
-    if (!pGroup || !GetBossSwapSpell(m_leaderGuid))
-        return false;
-    PartyBotTankSlotMap const& slots = GetTankSlots();
-    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-    {
-        Player* pMember = itr->getSource();
-        if (!pMember || pMember == pHolder || !pMember->IsAlive() || !pMember->IsInMap(me))
-            continue;
-        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
-        if (pAI && pAI->m_role == ROLE_TANK && GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE && !pAI->m_hiding &&
-            !pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) &&
-            pMember->CanReachWithMeleeAutoAttack(pBoss) && pAI->HasTauntReady(pBoss))
-            return true;
-    }
-    return false;
-}
-
 void PartyBotAI::EndThreatCap(char const* why)
 {
     if (!m_threatCapped)
@@ -10645,7 +10626,10 @@ bool PartyBotAI::UpdateThreatCap()
     std::string refName = backup > 0.0f ? backupName : anyName;
     float const holderThreat = GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE ?
         pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)) : 0.0f;
-    if (holderThreat > 0.0f && (holderThreat < reference || IsSwapTauntReady(pBoss, pHolder)))
+    // 28 stage 4 (Firemaw 13:57-14:00: after every Wing Buffet he turned to a damage dealer for a moment): no longer the
+    // holder as reference when a swap taunt is ready; never above the backup tank, which he goes to when the holder's
+    // threat is halved.
+    if (holderThreat > 0.0f && holderThreat < reference)
     {
         reference = holderThreat;
         refName = pHolder->GetName();
@@ -11472,6 +11456,65 @@ bool PartyBotAI::UpdateTauntSwap()
             return true;
         }
     return false;
+}
+
+// 28 stage 4 (user 2026-11-16 Firemaw: one Shadow Flame killed 8-11 ranged/healers; "look where he should point, mark
+// that, tell the tank to position him so he does not kill the raid, nose to him at his tank spot"): spot "boss" (saved
+// by the user) is where the boss stands. The tank he hits (any slot; the one that gets him takes spot mt) stands on spot
+// mt; he faces it, so his nose points from spot boss toward spot mt. Once a second: when he is more than
+// PB_BOSS_SPOT_SLACK from spot boss, the tank walks to the point just past spot boss (seen from him), so he follows it
+// onto the spot; then it goes back to spot mt and he only turns.
+#define PB_BOSS_SPOT_CHECK_MS 1000
+#define PB_BOSS_SPOT_SLACK 3.0f
+bool PartyBotAI::UpdateBossOnSpot()
+{
+    if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || m_roleSpotName != "mt")
+    {
+        m_bossSpotDrag = false;
+        return false;
+    }
+    if (m_bossSpotCheckMs && WorldTimer::getMSTimeDiffToNow(m_bossSpotCheckMs) < PB_BOSS_SPOT_CHECK_MS)
+        return false;
+    m_bossSpotCheckMs = WorldTimer::getMSTime();
+    Unit* pBoss = nullptr;
+    for (Unit* pAttacker : me->GetAttackers())
+        if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
+            pBoss = pAttacker;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, "boss");
+    PartyBotSpot const* pMt = FindSpot(spots, "mt");
+    if (!pBoss || !pSpot || !pMt)
+    {
+        m_bossSpotDrag = false;
+        return false;
+    }
+    float const off = pBoss->GetDistance2d(pSpot->x, pSpot->y);
+    if (off <= PB_BOSS_SPOT_SLACK)
+    {
+        if (m_bossSpotDrag)
+        {
+            m_bossSpotDrag = false;
+            m_holdMapId = me->GetMapId();
+            m_holdX = pMt->x; m_holdY = pMt->y; m_holdZ = pMt->z;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: %s is on spot boss (%.1f yd), back to spot mt", me->GetName(),
+                GetLogName(pBoss).c_str(), off);
+        }
+        return false;
+    }
+    // Walk to the point just past spot boss on the line from him: he follows and stops on the spot.
+    float const angle = pBoss->GetAngle(pSpot->x, pSpot->y);
+    float const reach = std::max(2.0f, (pBoss->GetCombatReach() + me->GetCombatReach()) * 0.8f);
+    float const x = pSpot->x + reach * std::cos(angle), y = pSpot->y + reach * std::sin(angle);
+    float z = me->GetMap()->GetHeight(x, y, pSpot->z + 3.0f);
+    if (z <= INVALID_HEIGHT || std::fabs(z - pSpot->z) > 3.0f)
+        z = pSpot->z;
+    if (!m_bossSpotDrag || me->GetDistance(x, y, z, SizeFactor::None) > 2.0f)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: %s is %.1f yd off spot boss, brings him back (walks %.1f yd)",
+            me->GetName(), GetLogName(pBoss).c_str(), off, me->GetDistance(x, y, z, SizeFactor::None));
+    m_bossSpotDrag = true;
+    m_holdMapId = me->GetMapId();
+    m_holdX = x; m_holdY = y; m_holdZ = z;   // spot name stays "mt": back there once he is on spot boss
+    return true;
 }
 
 // 28 stage 4 (user 2026-11-16): the pulling tank stays on the pull spot. It shoots its ranged weapon only when the boss is in
