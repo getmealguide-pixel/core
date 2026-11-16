@@ -8220,7 +8220,11 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         if (swap == PB_GEAR_SWAP_ONYXIA && slot != EQUIPMENT_SLOT_BACK)
             continue;
         Item const* pWorn = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-        if (swap == PB_GEAR_SWAP_ONYXIA && pWorn && pWorn->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK)
+        // 27 (Firemaw test 01:20: Shadow Flame 58k, killed 2 tanks): on "fr" too the back slot takes the owned Onyxia
+        // Scale Cloak (Shadow Flame protection beats a few points of fire resistance).
+        bool const onyxiaBack = slot == EQUIPMENT_SLOT_BACK && (swap == PB_GEAR_SWAP_ONYXIA ||
+            std::any_of(owned.begin(), owned.end(), [](Item* pItem) { return pItem->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK; }));
+        if (onyxiaBack && pWorn && pWorn->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK)
             continue;
         bool const shieldSlot = slot == EQUIPMENT_SLOT_OFFHAND;
         if (shieldSlot && (!pWorn || pWorn->GetProto()->InventoryType != INVTYPE_SHIELD))
@@ -8232,7 +8236,7 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
             if (used.count(pItem) || (shieldSlot && pItem->GetProto()->InventoryType != INVTYPE_SHIELD) ||
                 (pExcluded && pExcluded->count(pItem->GetEntry())))
                 continue;
-            if (swap == PB_GEAR_SWAP_ONYXIA ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemFireResistance(pItem) <= best)
+            if (onyxiaBack ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemFireResistance(pItem) <= best)
                 continue;
             uint16 dest = 0;
             if (me->CanEquipItem(slot, dest, pItem, true) != EQUIP_ERR_OK || dest != ((INVENTORY_SLOT_BAG_0 << 8) | slot))
