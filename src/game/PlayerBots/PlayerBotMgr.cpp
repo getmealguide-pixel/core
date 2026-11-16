@@ -4745,7 +4745,7 @@ static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string con
 // 28 stage 4 (Firemaw 13:10: spot meleeheal saved on hidemelee = the melee healers never saw anyone to heal): fight spots
 // that bots hold in the fight (ranged, healer, meleeheal, their numbered spots and class spots; not tanks, melee, prepare,
 // pull or hide spots) must not lie on a hide spot. Returns "<label> is on <hide label>, .." ("" = none).
-static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots)
+static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap)
 {
     std::map<std::string, std::string> labels;
     for (PartyBotPlanSpot const& planSpot : plan.planSpots)
@@ -4775,6 +4775,11 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
     {
         if (!isHide(hide.name))
             continue;
+        // 28 stage 4 (self-test 14:08: "BOSS STILL IN SIGHT" on the tanks' hide spot, the tank never lost his stacks and
+        // died): a hide spot must be out of sight of spot boss.
+        if (pMap && bossSpot != spots.end() &&
+            pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + 2.0f, hide.x, hide.y, hide.z + 2.0f))
+            text += (text.empty() ? "" : ", ") + label(hide.name) + " can see " + label("boss") + " (it does not hide)";
         for (PartyBotSpot const& spot : spots)
         {
             if (isFree(spot.name))
@@ -5108,7 +5113,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Check " + title + ": style differs: " + styles + " (save again to fix).");
         if (!others.empty())
             PlanReply(pPlayer, "Check " + title + ": saved but not in the plan (still used by the bots): " + others + ".");
-        std::string const onHide = PlanSpotsOnHide(plan, spots);
+        std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr);
         if (!onHide.empty())
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
@@ -5348,7 +5353,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             for (PartyBotPlanSpot const& planSpot : plan.planSpots)
                 if (!IsPlanSpotSaved(planSpot, spots, nullptr))
                     missing += (missing.empty() ? "" : ", ") + planSpot.label;
-            std::string const onHide = PlanSpotsOnHide(plan, spots);
+            std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr);
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
             else if (!onHide.empty())
@@ -6238,6 +6243,7 @@ struct SelfTestState
     uint32 goStart = 0;           // first Boss Go try
     uint32 fightStart = 0, quietSince = 0;
     uint32 botsAtStart = 0, minAlive = 0;
+    ObjectGuid bossGuid;            // found alive once, then followed (dead = kill)
     std::vector<std::string> lines; // result lines
 };
 static SelfTestState s_selfTest;
@@ -6382,7 +6388,11 @@ static void UpdateSelfTest(uint32 diff)
             PartyBotBossProfile profile;
             std::string problems;
             PartyBotAI::LoadBossProfile(st.mapId, st.plan, profile, problems);
-            Creature* pBoss = pLeader->FindNearestCreature(profile.entry, 250.0f, false);
+            // 14:06 self-test: FindNearestCreature(.., false) finds dead ones only: the fight start was never seen.
+            Creature* pBoss = !st.bossGuid.IsEmpty() ? pLeader->GetMap()->GetCreature(st.bossGuid) :
+                pLeader->FindNearestCreature(profile.entry, 250.0f, true);
+            if (pBoss && st.bossGuid.IsEmpty())
+                st.bossGuid = pBoss->GetObjectGuid();
             uint32 alive = 0;
             for (auto const& bot : GetLeaderBots(pLeader))
                 if (bot.first->IsAlive())
