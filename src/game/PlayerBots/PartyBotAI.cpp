@@ -11262,6 +11262,7 @@ static PartyBotSpot const* FindHideSpot(std::vector<PartyBotSpot> const& spots, 
     return pSpot ? pSpot : FindSpot(spots, PB_HIDE_SPOT);
 }
 #define PB_SWAP_WINDOW_MS 4000       // 27: the next tank taunts within this long after the swap spell hit
+#define PB_SWAP_CAST_ONCE_MS 3000    // 28 stage 4: one swap announcement per boss cast
 
 // 27 (Firemaw Flame Buffet: every 2-3 s to everyone in his sight, +150 fire damage taken per stack, 20 s):
 // profile "hide <aura> <stacks> healer <stacks>". A bot with that many stacks walks to spot "hide", stands
@@ -11402,13 +11403,17 @@ bool PartyBotAI::UpdateTauntSwap()
     // 28 stage 4 (self-test 14:49:29: the halving after Wing Buffet put Firemaw on a healer 22 yd away, the taunt came
     // 1.2 s later, he walked 15 yd off spot boss): the tank he hits announces the swap when he STARTS casting the swap
     // spell (1 s cast), so the next tank already has the top threat when the halving lands.
+    // Self-test 14:55: announced again every tick of the cast (the taunt clears the mark; the victim changes) = 2-3 taunts
+    // per Wing Buffet. One announcement per boss per PB_SWAP_CAST_ONCE_MS.
+    static std::map<ObjectGuid, uint32> s_swapCastAnnounced;
     uint32 const swapSpell = GetBossSwapSpell(m_leaderGuid);
     for (Unit* pAttacker : me->GetAttackers())
         if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             if (Spell const* pCast = pAttacker->GetCurrentSpell(CURRENT_GENERIC_SPELL))
                 if (pCast->m_spellInfo->Id == swapSpell &&
-                    (!m_swapHitMs || WorldTimer::getMSTimeDiffToNow(m_swapHitMs) > PB_SWAP_WINDOW_MS))
+                    WorldTimer::getMSTimeDiffToNow(s_swapCastAnnounced[pAttacker->GetObjectGuid()]) > PB_SWAP_CAST_ONCE_MS)
                 {
+                    s_swapCastAnnounced[pAttacker->GetObjectGuid()] = WorldTimer::getMSTime();
                     m_swapHitMs = WorldTimer::getMSTime();
                     m_swapBossGuid = pAttacker->GetObjectGuid();
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: %s starts casting %s on it: the next tank taunts now",
