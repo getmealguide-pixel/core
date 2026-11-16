@@ -517,6 +517,7 @@ public:
     // spot; the boss follows. A tank then holds its spot.
     char const* StartSpotPull(Unit* pBoss);       // nullptr = started, else why not
     bool HasSpotPull() const { return !m_spotPullBossGuid.IsEmpty(); }
+    uint32 m_spotPullWaitLogMs = 0;               // 27: last "waits for the patrol" log
     void EndSpotPull(char const* why, bool failed);
     bool UpdateSpotPull();                        // true while the job runs (encounter layer)
     void TrackSpotPull();                         // every tick: real run speed, walked distance, tank pickup

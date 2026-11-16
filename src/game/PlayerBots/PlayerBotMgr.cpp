@@ -2517,6 +2517,16 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
         return true;
     }
 
+    // 27 (test 00:58: Boss Go pressed 3 times restarted the main tank's pull each time): one pull at a time.
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                if (pAI->HasSpotPull())
+                {
+                    reply = std::string("A pull is running already: ") + pMember->GetName() + " is on it.";
+                    return false;
+                }
+
     // Candidates: hunter bots in group order, or tank bots by tank slot (MT, OT1, ...; unslotted last).
     std::vector<std::pair<uint8, Player*>> candidates;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())

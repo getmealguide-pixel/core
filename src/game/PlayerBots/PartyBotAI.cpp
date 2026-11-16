@@ -9253,7 +9253,8 @@ void PartyBotAI::LogSweepRogueThreats()
 // follows; the job ends when someone else took the boss and the hunter is back. The pet gets no
 // order (hunter pets are always passive). Logged: run speed changes, walked distance, pickup.
 #define PB_SPOTPULL_TIMEOUT 20000           // no pull within 20 s (walk + shot) = failed
-#define PB_SPOTPULL_TANK_TIMEOUT 60000      // 27: a tank fetching a patrolling boss (Firemaw) gets 60 s
+#define PB_SPOTPULL_TANK_TIMEOUT 180000     // 27: a tank waiting for a patrolling boss (Firemaw, ~150 s round) gets 180 s
+#define PB_SPOTPULL_PATROL_NEAR 70.0f       // 27: ... walks out to shoot him only once he is this close on its floor
 #define PB_SPOTPULL_AFTER_SHOT 20000        // after the shot: pickup + walk back within 20 s
 #define PB_SPOTPULL_SHOT_WAIT 3000          // shot cast, boss not fighting after 3 s: shoot again
 #define PB_SPOTPULL_STEP 3.0f               // yd closer when out of range or sight
@@ -10986,6 +10987,18 @@ bool PartyBotAI::UpdateSpotPull()
                 me->GetDistance(pBoss, SizeFactor::None) > 25.0f)
             {
                 float const dist = me->GetDistance(pBoss, SizeFactor::None);
+                // 27 (test 00:58: the main tank chased him 77 yd into his upper room and died to trash on the way):
+                // far away or on another floor = wait on the pull spot until his patrol brings him near.
+                if (dist > PB_SPOTPULL_PATROL_NEAR || std::fabs(pBoss->GetPositionZ() - me->GetPositionZ()) > 6.0f)
+                {
+                    if (!m_spotPullWaitLogMs || WorldTimer::getMSTimeDiffToNow(m_spotPullWaitLogMs) > 10000)
+                    {
+                        m_spotPullWaitLogMs = WorldTimer::getMSTime();
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: waits for %s's patrol to come near (%.1f yd, height %.1f)",
+                            me->GetName(), GetLogName(pBoss).c_str(), dist, pBoss->GetPositionZ() - me->GetPositionZ());
+                    }
+                    return true;
+                }
                 float const angle = me->GetAngle(pBoss);
                 float const walk = std::max(3.0f, dist - 25.0f); // gun range 30: shoots him from 25 yd
                 m_spotPullX = me->GetPositionX() + walk * std::cos(angle);
