@@ -549,6 +549,7 @@ public:
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
     bool m_hiding = false;
+    bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;
     bool m_hideArrived = false;
     bool m_hideSpotMissingLogged = false;

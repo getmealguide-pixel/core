@@ -10739,7 +10739,22 @@ bool PartyBotAI::UpdateStackHide()
         if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             targeted = true;
 
-    if (m_hiding)
+    // 27 (user 2026-11-16 Firemaw): melee wait out the pull timer on spot hide (no stacks before they start).
+    bool const pullHide = m_role == ROLE_MELEE_DPS && IsPullWaiting() && me->IsInCombat() && !targeted;
+    if (m_hiding && m_hideForPull)
+    {
+        if (pullHide || myStacks)
+            m_hideForPull = pullHide; // timer over with stacks left: normal hiding until they are gone
+        else
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: pull timer over, leaves spot hide (%.1f s away)", me->GetName(),
+                WorldTimer::getMSTimeDiffToNow(m_hideStartMs) / 1000.0f);
+            m_hiding = false;
+            m_hideForPull = false;
+            return false;
+        }
+    }
+    else if (m_hiding)
     {
         char const* end = !myStacks ? "debuff gone" : targeted ? "the boss attacks it" :
             WorldTimer::getMSTimeDiffToNow(m_hideStartMs) > PB_HIDE_MAX_MS ? "45 s, debuff still on" : nullptr;
@@ -10753,8 +10768,9 @@ bool PartyBotAI::UpdateStackHide()
     }
     else
     {
-        if (!myStacks || targeted || !me->IsInCombat() || myStacks < (m_role == ROLE_HEALER ? healerStacks : stacks))
+        if (!pullHide && (!myStacks || targeted || !me->IsInCombat() || myStacks < (m_role == ROLE_HEALER ? healerStacks : stacks)))
             return false;
+        m_hideForPull = pullHide;
         // 27 (Firemaw test 01:20: healers held back by a "half the healers" cap took 12-15 stacks and died first):
         // no cap; hidden healers keep healing from the hide spot (below).
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
@@ -10769,8 +10785,9 @@ bool PartyBotAI::UpdateStackHide()
         m_hiding = true;
         m_hideArrived = false;
         m_hideStartMs = WorldTimer::getMSTime();
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %u stacks of %s, walks to spot hide (%.1f yd)", me->GetName(), myStacks,
-            pHolder->GetSpellProto()->SpellName[0].c_str(), me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %s, walks to spot hide (%.1f yd)", me->GetName(),
+            pullHide ? "pull timer" : (std::to_string(myStacks) + " stacks of " + pHolder->GetSpellProto()->SpellName[0]).c_str(),
+            me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
         if (me->IsNonMeleeSpellCasted(false))
             me->InterruptNonMeleeSpells(false);
         if (me->GetVictim())
