@@ -4936,8 +4936,14 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         }
         for (auto& entry : byRole)
         {
-            std::sort(entry.second.begin(), entry.second.end(), [](std::string const& a, std::string const& b)
-                { return a.size() != b.size() ? a.size() < b.size() : a < b; });
+            // By number (healer2 before healer10); tank slots: mt, ot1, ot2, ..
+            auto const number = [](std::string const& text)
+            {
+                size_t const digit = text.find_first_of("0123456789");
+                return digit == std::string::npos || digit > text.find(' ') ? 0 : std::atoi(text.c_str() + digit);
+            };
+            std::sort(entry.second.begin(), entry.second.end(), [&number](std::string const& a, std::string const& b)
+                { return number(a) < number(b); });
             std::string line;
             for (auto const& text : entry.second)
                 line += (line.empty() ? "" : ", ") + text;
