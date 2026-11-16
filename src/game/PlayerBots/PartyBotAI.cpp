@@ -9509,6 +9509,7 @@ void PartyBotAI::LogSweepRogueThreats()
 #define PB_SPOTPULL_MAX_STEPS 2
 #define PB_SPOTPULL_REACHED 1.5f            // yd: on a spot
 #define PB_SPOTPULL_SEEN_WAIT 2000          // tank on the pull spot: 2 s for the boss to see it before shooting / stepping closer
+#define PB_SPOTPULL_TANK_SHOT_DIST 25.0f    // 28 stage 4: a tank shoots only with the boss's centre this close (gun 30 yd, 1 s cast)
 
 char const* PartyBotAI::StartSpotPull(Unit* pBoss)
 {
@@ -11542,8 +11543,11 @@ bool PartyBotAI::UpdateSpotPull()
             if ((m_spotPullShotTime && WorldTimer::getMSTimeDiffToNow(m_spotPullShotTime) < PB_SPOTPULL_SHOT_WAIT) ||
                 me->IsNonMeleeSpellCasted(false, false, true))
                 return true; // shot on its way, or another cast still running
-            // A tank first gives the boss 2 s to see it on the pull spot.
-            if (m_spotPullTank && WorldTimer::getMSTimeDiffToNow(m_spotPullArriveTime) < PB_SPOTPULL_SEEN_WAIT)
+            // A tank first gives the boss 2 s to see it on the pull spot. 28 stage 4 (Firemaw 13:02: the tank chased the
+            // walking-away patrol and lost 2 s at every stop): not while the boss is beyond the shot distance.
+            float const centreDist = me->GetDistance(pBoss, SizeFactor::None);
+            if (m_spotPullTank && centreDist <= PB_SPOTPULL_TANK_SHOT_DIST &&
+                WorldTimer::getMSTimeDiffToNow(m_spotPullArriveTime) < PB_SPOTPULL_SEEN_WAIT)
                 return true;
             me->SetFacingToObject(pBoss);
             // Hunter: Arcane Shot (instant), else Aimed Shot; tank: its ranged weapon shot, if any.
@@ -11552,8 +11556,11 @@ bool PartyBotAI::UpdateSpotPull()
                 m_spells.hunter.pAimedShot && me->IsSpellReady(m_spells.hunter.pAimedShot) ? m_spells.hunter.pAimedShot : nullptr;
             if (!pShot && !m_spotPullTank)
                 return true; // both on cooldown: wait (the timeout ends a stuck pull)
-            // No ranged weapon (tank): step closer as if out of range.
-            SpellCastResult const result = pShot ? DoCastSpell(pBoss, pShot) : SPELL_FAILED_OUT_OF_RANGE;
+            // No ranged weapon (tank): step closer as if out of range. 28 stage 4 (Firemaw 13:02:51: Shoot Gun started at 35.6 yd,
+            // allowed by his big body, and missed when his patrol carried him out of range during the 1 s cast): a tank
+            // shoots only from PB_SPOTPULL_TANK_SHOT_DIST to his centre, else it walks closer first.
+            SpellCastResult const result = !pShot || (m_spotPullTank && centreDist > PB_SPOTPULL_TANK_SHOT_DIST) ?
+                SPELL_FAILED_OUT_OF_RANGE : DoCastSpell(pBoss, pShot);
             m_spotPullLastResult = result;
             if (result == SPELL_CAST_OK)
             {
@@ -11569,7 +11576,7 @@ bool PartyBotAI::UpdateSpotPull()
             // boss (to 15 yd of where he is now, again each time it arrives) until he sees it and fights; then the
             // usual way back to the tank's spot. Only the timeout (60 s) ends it.
             if (m_spotPullTank && (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT) &&
-                me->GetDistance(pBoss, SizeFactor::None) > 25.0f)
+                centreDist > PB_SPOTPULL_TANK_SHOT_DIST)
             {
                 float const dist = me->GetDistance(pBoss, SizeFactor::None);
                 // 27 (test 00:58: the main tank chased him 77 yd into his upper room and died to trash on the way):
@@ -11585,7 +11592,7 @@ bool PartyBotAI::UpdateSpotPull()
                     return true;
                 }
                 float const angle = me->GetAngle(pBoss);
-                float const walk = std::max(3.0f, dist - 25.0f); // gun range 30: shoots him from 25 yd
+                float const walk = std::max(3.0f, dist - PB_SPOTPULL_TANK_SHOT_DIST + 5.0f); // gun range 30: shoots from 20-25 yd
                 m_spotPullX = me->GetPositionX() + walk * std::cos(angle);
                 m_spotPullY = me->GetPositionY() + walk * std::sin(angle);
                 m_spotPullZ = pBoss->GetPositionZ();
