@@ -36,7 +36,6 @@
 #include "Spell.h"
 #include "Chat.h"
 #include "CharacterDatabaseCache.h"
-#include "PlayerBotMgr.h"
 
 enum StableResultCode
 {
@@ -401,11 +400,6 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::Npc::GossipSelec
     }
     else if (packet.guid.IsGameObject())
     {
-        // Project 23/27: the party bot Spot Menu, by its book's guid (no interaction check: spots are saved
-        // wherever the player walks; the book stays where the menu opened).
-        if (PlayerBotMgr::OnSpotMenuSelect(_player, packet.guid, packet.gossipListId))
-            return;
-
         GameObject* pGo = GetPlayer()->GetGameObjectIfCanInteractWith(packet.guid);
 
         if (!pGo)

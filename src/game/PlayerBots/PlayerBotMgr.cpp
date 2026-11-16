@@ -1,8 +1,6 @@
 #include "Common.h"
 #include "Policies/SingletonImp.h"
 #include "PlayerBotMgr.h"
-#include "MasterPlayer.h"
-#include "GossipDef.h"
 #include "GameObject.h"
 #include "ObjectMgr.h"
 #include "World.h"
@@ -196,181 +194,6 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
         e->ai->SetPlayer(player);
         e->ai->OnPlayerLogin();
     }
-    else
-        GiveCommandItems(player);
-}
-
-// 23 (user 2026-11-14): command buttons that need no macro slot (the client allows 18 + 18 macros).
-// Items PB_CMD_ITEM_FIRST..LAST ("1 Teleport", ...) carry their chat commands in the item description
-// (";" between commands); using one runs them as if typed. A real player gets every command item his
-// action bars show, on entering the world, so a bar row of them works without dragging anything.
-#define PB_CMD_ITEM_FIRST 90001
-#define PB_CMD_ITEM_LAST 90099
-#define PB_SPOT_MENU_GO 900001       // gameobject_template "Spot Menu" (gossip source next to the player)
-
-// 23 (user 2026-11-15): the Spot Menu: every spot save on one click list. Entries run partybot
-// subcommands (";" between several); "#target" / "#cleartarget" use the selected bot's name.
-struct SpotMenuEntry { char const* label; char const* commands; };
-static SpotMenuEntry const s_spotMenu[] =
-{
-    { "Save MT spot",                               "spot save mt" },
-    { "Save OT1 spot",                              "spot save ot1" },
-    { "Save OT2 spot",                              "spot save ot2" },
-    { "Save OT3 spot",                              "spot save ot3" },
-    { "Save OT4 spot",                              "spot save ot4" },
-    { "Save ALL 4 OT spots here",                   "spot save ot1;spot save ot2;spot save ot3;spot save ot4" },
-    { "Save Melee spot (they stand around it)",     "spot save melee close" },
-    { "Save Ranged + Healer spots (run, 3 yd)",     "spot run ranged+healer 3" },
-    { "Save Ranged spot (around it)",               "spot save ranged close" },
-    { "Save Healer spot (around it)",               "spot save healer close" },
-    { "Save Bomb spot",                             "spot save bomb" },
-    { "Save HUNTER spot (around it)",               "spot save hunter close" },
-    { "Save MAGE spot (around it)",                 "spot save mage close" },
-    { "Save WARLOCK spot (around it)",              "spot save warlock close" },
-    { "Save PRIEST spot (around it)",               "spot save priest close" },
-    { "Save SHAMAN spot (around it)",               "spot save shaman close" },
-    { "Save DRUID spot (around it)",                "spot save druid close" },
-    { "Save ROGUE spot (around it)",                "spot save rogue close" },
-    { "Save WARRIOR (dps) spot (around it)",        "spot save warrior close" },
-    { "Save spot for your TARGETED bot",            "#target" },
-    { "Clear spot of your TARGETED bot",            "#cleartarget" },
-    { "Clear all CLASS spots (back to role spots)", "spot clear hunter;spot clear mage;spot clear warlock;spot clear priest;spot clear shaman;spot clear druid;spot clear rogue;spot clear warrior" },
-    { "Spot info (check all spots)",                "spot info" },
-    { "All bots to their spots NOW",                "spot go" },
-};
-static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_spotMenuPending; // player -> menu object, send time
-static std::map<ObjectGuid, ObjectGuid> s_spotMenuBook;                       // player -> his current menu book
-static std::mutex s_spotMenuBookMutex;                                        // choices arrive on map threads
-
-void PlayerBotMgr::ShowSpotMenu(Player* pPlayer)
-{
-    // The menu needs an object next to the player as its source: a small book that lasts 5 minutes.
-    float const angle = pPlayer->GetOrientation();
-    float const x = pPlayer->GetPositionX() + std::cos(angle), y = pPlayer->GetPositionY() + std::sin(angle);
-    GameObject* pBook = pPlayer->SummonGameObject(PB_SPOT_MENU_GO, x, y, pPlayer->GetPositionZ(), angle, 0.0f, 0.0f, 0.0f, 0.0f, 300000);
-    if (!pBook)
-    {
-        ChatHandler(pPlayer).SendSysMessage("Spot Menu could not open (menu object missing).");
-        return;
-    }
-    // Sent on the next world ticks, after the client knows the book.
-    s_spotMenuPending[pPlayer->GetObjectGuid()] = { pBook->GetObjectGuid(), WorldTimer::getMSTime() };
-    std::lock_guard<std::mutex> lock(s_spotMenuBookMutex);
-    s_spotMenuBook[pPlayer->GetObjectGuid()] = pBook->GetObjectGuid();
-}
-
-static void SendSpotMenu(Player* pPlayer, ObjectGuid bookGuid)
-{
-    pPlayer->PlayerTalkClass->ClearMenus();
-    for (uint32 i = 0; i < sizeof(s_spotMenu) / sizeof(s_spotMenu[0]); ++i)
-        pPlayer->PlayerTalkClass->GetGossipMenu().AddMenuItem(0, s_spotMenu[i].label, 1, i + 1);
-    pPlayer->PlayerTalkClass->SendGossipMenu(DEFAULT_GOSSIP_MESSAGE, bookGuid);
-}
-
-static void UpdateSpotMenus()
-{
-    for (auto itr = s_spotMenuPending.begin(); itr != s_spotMenuPending.end();)
-    {
-        if (WorldTimer::getMSTimeDiffToNow(itr->second.second) < 400)
-        {
-            ++itr;
-            continue;
-        }
-        if (Player* pPlayer = ObjectAccessor::FindPlayer(itr->first))
-            SendSpotMenu(pPlayer, itr->second.first);
-        itr = s_spotMenuPending.erase(itr);
-    }
-}
-
-// 27 (user 2026-11-16: Spot Menu choices never reached the server): a choice is taken by the book's guid and
-// the line number alone (the stock path drops it silently when the player is not in reach of the book or the
-// gossip menu was cleared); every choice is logged.
-bool PlayerBotMgr::OnSpotMenuSelect(Player* pPlayer, ObjectGuid bookGuid, uint32 listId)
-{
-    {
-        std::lock_guard<std::mutex> lock(s_spotMenuBookMutex);
-        auto const bookItr = s_spotMenuBook.find(pPlayer->GetObjectGuid());
-        if (bookItr == s_spotMenuBook.end() || bookItr->second != bookGuid)
-            return false;
-    }
-    if (listId >= sizeof(s_spotMenu) / sizeof(s_spotMenu[0]))
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: Spot Menu line %u unknown, nothing done", pPlayer->GetName(), listId);
-    else
-    {
-        SpotMenuEntry const& entry = s_spotMenu[listId];
-        std::vector<std::string> commands;
-        std::string const special = entry.commands;
-        if (special == "#target" || special == "#cleartarget")
-        {
-            Player* pTarget = ObjectAccessor::FindPlayer(pPlayer->GetSelectionGuid());
-            if (!pTarget || pTarget == pPlayer)
-                ChatHandler(pPlayer).SendSysMessage("Target a bot first, then choose this again.");
-            else
-            {
-                std::string botName = pTarget->GetName();
-                std::transform(botName.begin(), botName.end(), botName.begin(), ::tolower);
-                commands.push_back(special == "#target" ? "spot save " + botName + " close" : "spot clear " + botName);
-            }
-        }
-        else
-        {
-            std::stringstream list(special);
-            for (std::string command; std::getline(list, command, ';');)
-                commands.push_back(command);
-        }
-        ChatHandler handler(pPlayer->GetSession());
-        for (auto const& command : commands)
-        {
-            std::string const full = ".partybot " + command;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: Spot Menu \"%s\" -> %s", pPlayer->GetName(), entry.label, full.c_str());
-            handler.ParseCommands(full.c_str());
-        }
-    }
-    SendSpotMenu(pPlayer, bookGuid); // stays open for the next save
-    return true;
-}
-
-bool PlayerBotMgr::UseCommandItem(Player* pPlayer, Item* pItem)
-{
-    ItemPrototype const* pProto = pItem->GetProto();
-    if (pItem->GetEntry() < PB_CMD_ITEM_FIRST || pItem->GetEntry() > PB_CMD_ITEM_LAST || !pProto->Description)
-        return false;
-
-    ChatHandler handler(pPlayer->GetSession());
-    std::stringstream commands(pProto->Description);
-    std::string command;
-    while (std::getline(commands, command, ';'))
-    {
-        command.erase(0, command.find_first_not_of(' '));
-        command.erase(command.find_last_not_of(' ') + 1);
-        if (command.empty())
-            continue;
-        if (command[0] != '.')
-            command = "." + command;
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: %s -> %s", pPlayer->GetName(), pProto->Name1, command.c_str());
-        handler.ParseCommands(command.c_str());
-    }
-    return true;
-}
-
-void PlayerBotMgr::GiveCommandItems(Player* pPlayer)
-{
-    MasterPlayer* pMaster = pPlayer->GetSession()->GetMasterPlayer();
-    if (!pMaster)
-        return;
-    for (auto const& itr : pMaster->GetActionButtons())
-    {
-        uint32 const entry = itr.second.GetAction();
-        if (itr.second.GetType() != ACTION_BUTTON_ITEM || entry < PB_CMD_ITEM_FIRST || entry > PB_CMD_ITEM_LAST ||
-            pPlayer->HasItemCount(entry, 1, true) || !sObjectMgr.GetItemPrototype(entry))
-            continue;
-        ItemPosCountVec dest;
-        if (pPlayer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, 1) == EQUIP_ERR_OK && pPlayer->StoreNewItem(dest, entry, true))
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: gets command button %s (bar button %u)", pPlayer->GetName(),
-                sObjectMgr.GetItemPrototype(entry)->Name1, uint32(itr.first));
-        else
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: NO room in the bags for command button %u", pPlayer->GetName(), entry);
-    }
 }
 
 static void UpdateBossProfiles(uint32 diff);
@@ -386,7 +209,6 @@ std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
 
 void PlayerBotMgr::Update(uint32 diff)
 {
-    UpdateSpotMenus();
     // F3: kite path recordings follow their leader every world tick (bots not needed).
     PartyBotAI::UpdateKitePathRecordings();
     // 23a: spread recordings (.partybot spot run) follow their leader every world tick.
@@ -1760,13 +1582,6 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
     std::string action, name;
     in >> action >> name;
     std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-
-    // 23 (user 2026-11-15): .partybot spot menu = a click list of every spot save (one button, no slots).
-    if (action == "menu")
-    {
-        PlayerBotMgr::ShowSpotMenu(pPlayer);
-        return true;
-    }
 
     if (action == "save" && !name.empty() && name != "all")
     {
@@ -4707,7 +4522,12 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
 //   .partybot plan check <map> <name>         spots OK / MISSING, settings
 //   .partybot plan save <map> <name> <spot>   save the plan spot here (spread: start / stop the run)
 //   .partybot plan show <map> <name>          spot markers on / off
+//   .partybot plan action <map> <name> <n>    runs the plan's n-th "action" line (boss buttons)
+//   .partybot plan target|untarget <map> <name>   spot of the selected bot here (close) / deleted
+//   .partybot plan class <map> <name> <class> | unclass <map> <name>   class spot here (close) / all deleted
+//   .partybot plan spotgo <map> <name>        every bot to its spot now (plan must be on)
 //   .partybot plan panic                      all boss orders end, plan off, bots follow
+// Action lines (BP~action~<map>~<name>~<n>~<label>) come with the sync.
 static std::string PlanTitle(std::string name)
 {
     if (!name.empty())
@@ -4785,6 +4605,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 PlanReply(pPlayer, "BP~spot~" + prefix + planSpot.name + "~" + PlanStyleName(planSpot.style) + "~" +
                     (saved ? "ok" : "missing") + "~" + planSpot.label);
             }
+            for (size_t i = 0; i < plan.actions.size(); ++i)
+                PlanReply(pPlayer, "BP~action~" + prefix + std::to_string(i + 1) + "~" + plan.actions[i].first);
             summary += (summary.empty() ? "" : ", ") + PlanTitle(entry.second) + " (" + std::to_string(plan.planSpots.size()) + " spots, " +
                 std::to_string(missing) + " missing)";
             ++count;
@@ -4827,7 +4649,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
 
     if (!(in >> mapId >> planName))
     {
-        PlanReply(pPlayer, "Use .partybot plan sync | check <map> <name> | save <map> <name> <spot> | show <map> <name> | panic");
+        PlanReply(pPlayer, "Use .partybot plan sync | panic | check|save|show|action|target|untarget|class|unclass|spotgo <map> <name> ..");
         return true;
     }
     planName = ToLowerText(planName);
@@ -4988,7 +4810,110 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         return true;
     }
 
-    PlanReply(pPlayer, "Use .partybot plan sync | check <map> <name> | save <map> <name> <spot> | show <map> <name> | panic");
+    if (action == "action")
+    {
+        uint32 index = 0;
+        if (!(in >> index) || index < 1 || index > plan.actions.size())
+        {
+            PlanReply(pPlayer, title + ": that button is not in the plan any more. Press Reload.");
+            return true;
+        }
+        auto const& entry = plan.actions[index - 1];
+        PlanReply(pPlayer, title + ": " + entry.first + ".");
+        std::stringstream list(entry.second);
+        for (std::string command; std::getline(list, command, ';');)
+        {
+            command.erase(0, command.find_first_not_of(' '));
+            command.erase(command.find_last_not_of(' ') + 1);
+            if (command.empty())
+                continue;
+            if (command[0] != '.')
+                command = "." + command;
+            if (ToLowerText(command).compare(0, 14, ".partybot plan") == 0)
+            {
+                PlanReply(pPlayer, title + ": skipped " + command + " (a plan button cannot run plan commands).");
+                continue;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s \"%s\" -> %s", pPlayer->GetName(), title.c_str(), entry.first.c_str(),
+                command.c_str());
+            ParseCommands(command.c_str());
+        }
+        return true;
+    }
+
+    if (action == "spotgo")
+    {
+        PartyBotBossProfile active;
+        if (!PartyBotAI::GetActiveBossProfile(leaderGuid, active) || active.mapId != mapId || active.name != planName)
+        {
+            PlanReply(pPlayer, "All bots to their spots: not done, plan " + title + " is off. Press Plan on first.");
+            return true;
+        }
+        char go[] = "go";
+        return HandlePartyBotSpotCommand(go);
+    }
+
+    if (action == "target" || action == "untarget" || action == "class" || action == "unclass")
+    {
+        if (!inMap)
+        {
+            PlanReply(pPlayer, "Not done: you are not in " + title + "'s map (" + std::to_string(mapId) + ").");
+            return true;
+        }
+        static char const* const classes[] = { "warrior", "hunter", "mage", "warlock", "priest", "shaman", "druid", "rogue" };
+        if (action == "unclass")
+        {
+            std::string cleared;
+            for (char const* cls : classes)
+                if (PartyBotAI::ClearSpot(pPlayer, cls, planName))
+                    cleared += (cleared.empty() ? "" : ", ") + std::string(cls);
+            PlanReply(pPlayer, title + ": class spots deleted: " + (cleared.empty() ? "none were saved" : cleared) +
+                ". Those bots use their role spots again.");
+            return true;
+        }
+        std::string spot;
+        if (action == "class")
+        {
+            in >> spot;
+            spot = ToLowerText(spot);
+            if (std::find_if(std::begin(classes), std::end(classes), [&spot](char const* c) { return spot == c; }) == std::end(classes))
+            {
+                PlanReply(pPlayer, "Class spot not saved: unknown class " + spot + ".");
+                return true;
+            }
+        }
+        else
+        {
+            Player* pTarget = GetSelectedPlayer();
+            if (!pTarget || pTarget == pPlayer || !GetCommandedPartyBotAI(pTarget))
+            {
+                PlanReply(pPlayer, "Not done: target one of your bots first.");
+                return true;
+            }
+            if (action == "target" && GetCommandedPartyBotAI(pTarget)->GetRole() == ROLE_TANK)
+            {
+                PlanReply(pPlayer, "Not saved: " + std::string(pTarget->GetName()) + " is a tank; tanks use their slot spots (mt, ot1, ..).");
+                return true;
+            }
+            spot = ToLowerText(pTarget->GetName());
+        }
+        if (action == "untarget")
+        {
+            PlanReply(pPlayer, PartyBotAI::ClearSpot(pPlayer, spot, planName) ? title + ": " + spot + "'s own spot deleted; it uses its role spot again." :
+                title + ": " + spot + " has no own spot.");
+            return true;
+        }
+        std::string reply;
+        bool const saved = SaveSpotHere(pPlayer, spot, true, pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(),
+            planName, reply);
+        PlanReply(pPlayer, saved ? title + ": " + reply + " This bot stands here instead of its role spot." : title + ": " + reply);
+        auto const shown = s_planMarkers.find(leaderGuid);
+        if (saved && shown != s_planMarkers.end() && shown->second.plan == planName)
+            ShowPlanMarkers(pPlayer, planName);
+        return true;
+    }
+
+    PlanReply(pPlayer, "Use .partybot plan sync | panic | check|save|show|action|target|untarget|class|unclass|spotgo <map> <name> ..");
     return true;
 }
 

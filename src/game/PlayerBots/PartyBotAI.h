@@ -248,6 +248,7 @@ struct PartyBotBossProfile
                                           //     next tank taunts (MT, OT1, OT2, ...); tanks keep their own spots
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
+    std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -462,7 +463,7 @@ public:
         Creature const* pBoss, std::string const& plan = "");
     static int32 StopSpotRunRecording(Player* pLeader, std::string& reply); // points saved, -1 = not recording
     static bool GetSpotRunRecording(ObjectGuid leaderGuid, std::string& group, std::string& plan); // 28: false = none
-    static bool ClearSpot(Player* pLeader, std::string const& name);    // "all" clears every spot
+    static bool ClearSpot(Player* pLeader, std::string const& name, std::string const& plan = ""); // "all" clears every spot
     static std::vector<PartyBotSpot> GetSpots(ObjectGuid leaderGuid, uint32 mapId);
     static std::string GetSpotOwner(ObjectGuid leaderGuid, uint32 mapId); // "boss profile x" / "map 469"
     // 22 boss profiles (see PartyBotBossProfile). Load: false = no such file; problems = lines ignored.

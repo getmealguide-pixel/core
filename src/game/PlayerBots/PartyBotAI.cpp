@@ -7368,6 +7368,22 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("planspot needs <name> stacked|close <label> or <name>[+<name>..] spread <yards 1-30> <label> (no ~ in the label)");
         }
+        else if (key == "action")
+        {
+            // 28: action <label>~<command>[; <command>..]: a boss button of the panel (runs the commands as typed).
+            std::string text;
+            std::getline(in, text);
+            size_t const sep = text.find('~');
+            std::string label = sep == std::string::npos ? "" : text.substr(0, sep);
+            std::string commands = sep == std::string::npos ? "" : text.substr(sep + 1);
+            label.erase(0, label.find_first_not_of(' '));
+            label.erase(label.find_last_not_of(' ') + 1);
+            commands.erase(0, commands.find_first_not_of(' '));
+            if (label.empty() || commands.empty() || commands.find('~') != std::string::npos)
+                problem("action needs <label>~<command>[; <command>..] (one ~)");
+            else
+                profile.actions.emplace_back(label, commands);
+        }
         else if (key == "note")
         {
             std::string text;
@@ -7422,7 +7438,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   after x y z: close (.partybot spot save <name> close) or spread <group> <yards> <count> + points\n"
             "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n"
             "# planspot <name> stacked|close <label> | planspot <name>[+<name>..] spread <yards> <label>: the spot\n"
-            "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n";
+            "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n"
+            "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -7483,6 +7500,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             file << ' ' << planSpot.yards;
         file << ' ' << planSpot.label << '\n';
     }
+    for (auto const& action : profile.actions)
+        file << "action " << action.first << '~' << action.second << '\n';
     for (auto const& note : profile.notes)
         file << "note " << note << '\n';
     return bool(file);
@@ -7954,7 +7973,7 @@ bool PartyBotAI::SaveSpreadSpots(Player* pLeader, std::vector<std::string> const
     return true;
 }
 
-bool PartyBotAI::ClearSpot(Player* pLeader, std::string const& name)
+bool PartyBotAI::ClearSpot(Player* pLeader, std::string const& name, std::string const& plan)
 {
     std::string owner;
     return EditLeaderSpots(pLeader, [&name](std::vector<PartyBotSpot>& spots)
@@ -7968,7 +7987,7 @@ bool PartyBotAI::ClearSpot(Player* pLeader, std::string const& name)
             spots.erase(std::remove_if(spots.begin(), spots.end(), [&name](PartyBotSpot const& s) { return s.name == name; }), spots.end());
         }
         return spots.size() != before;
-    }, owner) != 0;
+    }, owner, plan) > 0;
 }
 
 std::vector<PartyBotSpot> PartyBotAI::GetPlanSpots(ObjectGuid leaderGuid, uint32 mapId, std::string const& plan)
