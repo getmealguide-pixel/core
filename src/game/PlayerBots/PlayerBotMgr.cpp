@@ -3637,6 +3637,8 @@ static uint32 ShowPlanMarkers(Player* pLeader, std::string const& plan)
     return count;
 }
 
+static void UpdatePlanQuickSaves(); // 28 stage 2 (Boss Planner section)
+
 // World tick: markers end with the leader (logout, other map or instance); a selected marker names its spot.
 static void UpdatePlanMarkers()
 {
@@ -3921,6 +3923,7 @@ static void UpdateBossProfiles(uint32 diff)
         return;
     s_bossTimer = 0;
     UpdatePlanMarkers();
+    UpdatePlanQuickSaves();
 
     // Leaders: players with party bots (each checked once).
     std::set<ObjectGuid> leaders = sPlayerBotMgr.GetPartyBotLeaders();
@@ -4752,6 +4755,23 @@ struct PlanQuickSave
 static std::map<ObjectGuid, PlanQuickSave> s_planQuickSaves;
 #define PB_QUICK_SAVE_MS 60000
 
+// World tick: a quick save nobody clicked for PB_QUICK_SAVE_MS ends with a chat line (no silent end).
+static void UpdatePlanQuickSaves()
+{
+    for (auto itr = s_planQuickSaves.begin(); itr != s_planQuickSaves.end();)
+    {
+        if (WorldTimer::getMSTimeDiffToNow(itr->second.time) <= PB_QUICK_SAVE_MS)
+        {
+            ++itr;
+            continue;
+        }
+        if (Player* pLeader = ObjectAccessor::FindPlayer(itr->first))
+            PlanReply(pLeader, "Quick save " + PartyBotAI::JoinSpotGroup(itr->second.names) +
+                ": no ground click within 60 s, nothing saved. Press Place marker again.");
+        itr = s_planQuickSaves.erase(itr);
+    }
+}
+
 // true = the click was a quick save (no move-here order).
 static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
 {
@@ -4760,8 +4780,6 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
         return false;
     PlanQuickSave const quick = itr->second;
     s_planQuickSaves.erase(itr);
-    if (WorldTimer::getMSTimeDiffToNow(quick.time) > PB_QUICK_SAVE_MS)
-        return false;
     std::string const group = PartyBotAI::JoinSpotGroup(quick.names);
     std::string const title = PlanTitle(quick.plan);
     if (pLeader->GetMapId() != quick.mapId)
@@ -5319,6 +5337,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             for (auto& name : quick.names)
                 name = "pre_" + name;
         quick.time = WorldTimer::getMSTime();
+        auto const old = s_planQuickSaves.find(leaderGuid);
+        if (old != s_planQuickSaves.end())
+            PlanReply(pPlayer, "Quick save " + PartyBotAI::JoinSpotGroup(old->second.names) + " cancelled (not clicked), replaced by the new one.");
         s_planQuickSaves[leaderGuid] = quick;
         PlanReply(pPlayer, "Quick save " + PartyBotAI::JoinSpotGroup(quick.names) + " (" + shape +
             (shape == "stack" ? "" : " " + FormatYards(yards)) + (quick.prepare ? ", Prepare" : ", fight") +
