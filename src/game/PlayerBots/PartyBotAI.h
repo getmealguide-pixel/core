@@ -619,6 +619,8 @@ public:
     bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals
     uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
     bool m_burstPotionDone = false, m_burstCooldownDone = false; // 28 stage 4: tank, this cast
+    uint32 m_burstDodgeUntilMs = 0;               // 28 stage 4: stepping out of the burst cone until then
+    float m_burstDodgeX = 0.0f, m_burstDodgeY = 0.0f, m_burstDodgeZ = 0.0f;
     ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
     uint32 m_burstHealUntilMs = 0;
     bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"

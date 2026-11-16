@@ -151,6 +151,8 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_ITEM_BOTTOMLESS_BAG 14156          // 18 slots (no 32-slot bag in 1.12)
 #define PB_ITEM_HEALTHSTONE 19013            // 23: Major Healthstone (Improved Healthstone 2/2, the bot warlocks' talents)
 #define PB_ITEM_FIRE_PROTECTION 13457        // 23: Greater Fire Protection Potion
+#define PB_ITEM_SHADOW_PROTECTION 13459      // 28 stage 4: Greater Shadow Protection Potion (Firemaw Shadow Flame is shadow in 1.12)
+#define PB_SPELL_SHADOW_PROTECTION 17548     // ... its shield aura
 #define PB_SPELL_FIRE_PROTECTION 17543       // ... its shield aura
 #define PB_NPC_RAZORGORE 12435               // 25: Razorgore the Untamed
 #define PB_GO_ORB_OF_DOMINATION 177808       // 25: his control orb
@@ -3904,7 +3906,8 @@ void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
     for (uint32 itemId : { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_ELIXIR_FORTITUDE, PB_ITEM_ELIXIR_DEFENSE,
-                           PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS, PB_ITEM_ELIXIR_ARCANE, PB_ITEM_FIRE_PROTECTION })
+                           PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS, PB_ITEM_ELIXIR_ARCANE, PB_ITEM_FIRE_PROTECTION,
+                           PB_ITEM_SHADOW_PROTECTION })
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
             me->RemoveAurasDueToSpell(pProto->Spells[0].SpellId);
 }
@@ -7514,7 +7517,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   melee, taunt ready, not hiding) taunts him; tanks keep their own spots (no move to spot mt).\n"
             "# healwait <s>: on a tank pull healers wait only <s> seconds (no line: the whole pull timer).\n"
             "# burst <spell> ..: the boss's big hits on his tank. When he starts casting one: that tank drinks a fire protection\n"
-            "#   potion (fire spell) and uses Shield Wall/Last Stand when low, a priest shields it, 3 healers pre-heal it.\n"
+            "#   or shadow protection potion (by the spell's school) and Shield Wall/Last Stand when low, a priest shields it,\n"
+            "#   2 healers pre-heal it.\n"
             "# spot boss: where the boss stands in the fight. The tank he hits keeps him there and stands on spot mt, so his\n"
             "#   nose (breath, cleave) points from spot boss toward spot mt; spot mt must be next to spot boss.\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
@@ -11480,8 +11484,16 @@ bool PartyBotAI::HasTauntReady(Unit* pEnemy) const
 #define PB_BURST_HEALERS 2   // self-test 15:10: 3 pre-heals put a healer's threat above a fresh tank's
 bool PartyBotAI::UpdateBurstPrep()
 {
-    if (!me->IsAlive() || !me->IsInCombat() || (m_role != ROLE_TANK && m_role != ROLE_HEALER) || !HasBossBurst(m_leaderGuid))
+    if (!me->IsAlive() || !me->IsInCombat() || !HasBossBurst(m_leaderGuid))
         return false;
+    // 28 stage 4 (self-test 15:27:41: Firemaw turned to a non-tank for a moment and the breath hit the whole stack):
+    // stepping out of the cone (below) goes on until the cast is over.
+    if (m_burstDodgeUntilMs && int32(m_burstDodgeUntilMs - WorldTimer::getMSTime()) > 0)
+    {
+        WalkToPoint(me, m_burstDodgeX, m_burstDodgeY, m_burstDodgeZ);
+        return true;
+    }
+    m_burstDodgeUntilMs = 0;
     // Healers act once per cast; the tank retries during the cast (its global cooldown blocks potions, self-test 15:10).
     bool const sameCast = m_burstPrepMs && WorldTimer::getMSTimeDiffToNow(m_burstPrepMs) < PB_BURST_PREP_MS;
     if (sameCast && (m_role != ROLE_TANK || (m_burstPotionDone && m_burstCooldownDone)))
@@ -11495,13 +11507,51 @@ bool PartyBotAI::UpdateBurstPrep()
     Unit* pTank = pBoss->GetVictim();
     if (!pTank || !pTank->IsAlive())
         return false;
+    // Everyone but his target: in the cone (spell_cone angle + 20 deg, spell radius + 3 yd) at the cast start = run
+    // sideways to just outside it (same distance from him, the nearer side), held until the cast is over.
+    if (pTank != me && !sameCast)
+    {
+        SpellEntry const* pSpell = pCast->m_spellInfo;
+        float const arc = sSpellMgr.GetSpellCone(pSpell->Id) + 20.0f * M_PI_F / 180.0f;
+        float const radius = Spells::GetSpellRadius(sSpellRadiusStore.LookupEntry(pSpell->EffectRadiusIndex[0])) + 3.0f;
+        float const dist = pBoss->GetDistance(me, SizeFactor::None);
+        if (arc > 0.0f && dist <= radius && pBoss->HasInArc(me, arc))
+        {
+            float const facing = pBoss->GetOrientation();
+            float const rel = std::remainder(pBoss->GetAngle(me) - facing, 2.0f * M_PI_F);
+            for (float side : { rel >= 0.0f ? 1.0f : -1.0f, rel >= 0.0f ? -1.0f : 1.0f })
+            {
+                float const a = facing + side * (arc * 0.5f + 25.0f * M_PI_F / 180.0f);
+                float const d = std::max(8.0f, dist);
+                float const x = pBoss->GetPositionX() + d * std::cos(a), y = pBoss->GetPositionY() + d * std::sin(a);
+                float const z = me->GetMap()->GetHeight(x, y, me->GetPositionZ() + 3.0f);
+                if (z <= INVALID_HEIGHT || std::fabs(z - me->GetPositionZ()) > 4.0f)
+                    continue;
+                m_burstPrepMs = WorldTimer::getMSTime();
+                m_burstDodgeUntilMs = WorldTimer::getMSTime() + 2500;
+                m_burstDodgeX = x; m_burstDodgeY = y; m_burstDodgeZ = z;
+                if (me->IsNonMeleeSpellCasted(false))
+                    me->InterruptNonMeleeSpells(false);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: in %s's %s cone (%.1f yd), steps out (%.1f yd)", me->GetName(),
+                    GetLogName(pBoss).c_str(), pSpell->SpellName[0].c_str(), dist, me->GetDistance(x, y, z, SizeFactor::None));
+                WalkToPoint(me, x, y, z);
+                return true;
+            }
+        }
+    }
+    if (m_role != ROLE_TANK && m_role != ROLE_HEALER)
+        return false;
     if (!sameCast)
     {
         m_burstPrepMs = WorldTimer::getMSTime();
         m_burstPotionDone = m_burstCooldownDone = false;
     }
     SpellEntry const* pBurst = pCast->m_spellInfo;
-    bool const fire = pBurst->School == SPELL_SCHOOL_FIRE;
+    // Self-test 15:26: Shadow Flame is SHADOW in the 1.12 spell data (fire only in older builds): the potion follows the school.
+    uint32 const schoolMask = pBurst->GetSpellSchoolMask();
+    uint32 const potion = (schoolMask & SPELL_SCHOOL_MASK_FIRE) ? PB_ITEM_FIRE_PROTECTION :
+        (schoolMask & SPELL_SCHOOL_MASK_SHADOW) ? PB_ITEM_SHADOW_PROTECTION : 0;
+    uint32 const potionAura = potion == PB_ITEM_FIRE_PROTECTION ? PB_SPELL_FIRE_PROTECTION : PB_SPELL_SHADOW_PROTECTION;
 
     if (m_role == ROLE_TANK)
     {
@@ -11512,21 +11562,22 @@ bool PartyBotAI::UpdateBurstPrep()
         }
         if (!m_burstPotionDone)
         {
-            if (!fire || me->HasAura(PB_SPELL_FIRE_PROTECTION))
+            if (!potion || me->HasAura(potionAura))
             {
-                m_burstPotionDone = true; // nothing to drink (not fire, shield up)
+                m_burstPotionDone = true; // nothing to drink (no fire/shadow, shield up)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: no potion before %s (%s)", me->GetName(), pBurst->SpellName[0].c_str(),
-                    !fire ? "not a fire spell" : "fire shield already up");
+                    !potion ? "neither fire nor shadow" : "its protection already up");
             }
-            else if (UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "before the boss's fire burst"))
+            else if (UseSupplyItem(potion, "before the boss's burst"))
             {
                 m_burstPotionDone = true;
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: Greater Fire Protection Potion before %s (health %.0f%%)",
-                    me->GetName(), pBurst->SpellName[0].c_str(), me->GetHealthPercent());
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: %s before %s (health %.0f%%)", me->GetName(),
+                    potion == PB_ITEM_FIRE_PROTECTION ? "Greater Fire Protection Potion" : "Greater Shadow Protection Potion",
+                    pBurst->SpellName[0].c_str(), me->GetHealthPercent());
                 return true;
             }
             else if (!sameCast)
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: Greater Fire Protection Potion failed before %s (cooldown or cast blocked; retrying)",
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: protection potion failed before %s (cooldown or cast blocked; retrying)",
                     me->GetName(), pBurst->SpellName[0].c_str());
         }
         if (!m_burstCooldownDone)
