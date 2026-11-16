@@ -567,6 +567,13 @@ public:
     // 20b: after a tank pull timer each bot holds its saved role spot (melee, ranged, healer, mt/ot1..).
     void GoToRoleSpot();
     std::string GetRoleSpotName() const;          // melee, ranged, healer; tanks their slot (mt, ot1, ..); "" = none
+    // 28 (user 2026-11-16): bots are numbered per role (healer1, ranged3, melee2; tanks keep mt/ot1..) and per class
+    // (hunter1, mage2) by join order (guid) among the leader's bots: the same roster file gives the same numbers.
+    // Per-bot spots are saved under the role number, never under the (random) bot name.
+    uint32 GetRoleNumber() const;                 // 0 = no numbered role (tank, none)
+    uint32 GetClassNumber() const;
+    std::string GetNumberName() const;            // "healer2"; tanks their slot ("mt", "ot1"); "" = none
+    std::string GetClassNumberName() const;       // "mage1"
     // 28 stage 2 Prepare phase: "pre_<bot name>", "pre_<class>" (not tanks), "pre_<role spot>"; "" = none saved.
     std::string GetPrepareSpotName() const;
     std::string GoToPrepareSpot();                // holds its prepare spot (else its fight spot); returns which

@@ -4636,14 +4636,6 @@ static std::string FormatYards(float yards)
     return text;
 }
 
-static uint8 GetSlotOfBot(Player* pBot)
-{
-    PartyBotTankSlotMap slots;
-    PartyBotAI::ResolveTankSlots(pBot->GetGroup(), slots);
-    auto const itr = slots.find(pBot->GetObjectGuid());
-    return itr == slots.end() ? PB_TANK_SLOT_NONE : itr->second;
-}
-
 // 28 stage 2: settings, switches and phase of one plan for the panel (BP~set / BP~switch / BP~phase lines).
 // BP~set~<map>~<name>~<key>~num~<value>~<min>~<max>~<label> | ~bool~on/off~~~<label> | ~choice~<value>~<a,b,..>~~<label>
 static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, bool active)
@@ -4923,6 +4915,34 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         PartyBotAI::StopSweep(pPlayer);
         PlanReply(pPlayer, "PANIC: all boss orders cleared, " + std::to_string(count) + " bot(s) follow you and do their normal duty." +
             (wasActive ? " The boss plan is off until you start it again or come back after leaving." : ""));
+        return true;
+    }
+
+    // 28: who is who: role numbers (spots) and class numbers (class jobs) of your bots.
+    if (action == "numbers")
+    {
+        std::map<std::string, std::vector<std::string>> byRole, byClass;
+        for (auto const& bot : GetLeaderBots(pPlayer))
+        {
+            std::string const number = bot.second->GetNumberName();
+            std::string const cls = bot.second->GetClassNumberName();
+            byRole[number.empty() ? "none" : number.substr(0, number.find_first_of("0123456789"))].push_back(
+                (number.empty() ? "-" : number) + " " + bot.first->GetName() + " (" + cls + ")");
+        }
+        if (byRole.empty())
+        {
+            PlanReply(pPlayer, "Numbers: no bots in your group.");
+            return true;
+        }
+        for (auto& entry : byRole)
+        {
+            std::sort(entry.second.begin(), entry.second.end(), [](std::string const& a, std::string const& b)
+                { return a.size() != b.size() ? a.size() < b.size() : a < b; });
+            std::string line;
+            for (auto const& text : entry.second)
+                line += (line.empty() ? "" : ", ") + text;
+            PlanReply(pPlayer, "Numbers " + entry.first + ": " + line);
+        }
         return true;
     }
 
@@ -5318,11 +5338,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 return true;
             }
             // A tank's own spot is its slot spot (mt, ot1, ..); others get a spot under their name.
-            quick.names = { pAI->GetRole() == ROLE_TANK ? ToLowerText(PartyBotAI::GetTankSlotName(GetSlotOfBot(pTarget))) :
-                ToLowerText(pTarget->GetName()) };
-            if (quick.names.front() == "none")
+            // A tank's own spot is its slot spot (mt, ot1, ..); others their role number (healer2, ..).
+            quick.names = { pAI->GetNumberName() };
+            if (quick.names.front().empty())
             {
-                PlanReply(pPlayer, "Quick save: " + std::string(pTarget->GetName()) + " is a tank without a slot.");
+                PlanReply(pPlayer, "Quick save: " + std::string(pTarget->GetName()) + " has no role number (no role or a tank without slot).");
                 return true;
             }
             quick.single = true;
@@ -5398,12 +5418,20 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 PlanReply(pPlayer, "Not done: target one of your bots first.");
                 return true;
             }
-            if (action == "target" && GetCommandedPartyBotAI(pTarget)->GetRole() == ROLE_TANK)
+            // 28 (user 2026-11-16): the bot's spot is saved under its role number (healer2) or tank slot, never its name.
+            PartyBotAI const* pTargetAI = GetCommandedPartyBotAI(pTarget);
+            spot = pTargetAI->GetNumberName();
+            if (spot.empty())
             {
-                PlanReply(pPlayer, "Not saved: " + std::string(pTarget->GetName()) + " is a tank; tanks use their slot spots (mt, ot1, ..).");
+                PlanReply(pPlayer, "Not done: " + std::string(pTarget->GetName()) + " has no role number (no role or a tank without slot).");
                 return true;
             }
-            spot = ToLowerText(pTarget->GetName());
+            if (action == "untarget" && pTargetAI->GetRole() == ROLE_TANK)
+            {
+                PlanReply(pPlayer, "Not deleted: " + std::string(pTarget->GetName()) + " is tank " + spot +
+                    "; slot spots are saved with their spot buttons.");
+                return true;
+            }
         }
         if (action == "untarget")
         {

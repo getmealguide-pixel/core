@@ -9687,14 +9687,14 @@ std::string PartyBotAI::GetRoleSpotName() const
     // 25: the bot that took Razorgore's orb tanks him on spot mt, whatever its slot.
     if (m_orbMt && m_role == ROLE_TANK)
         return "mt";
-    // 23 (user 2026-11-15): a spot saved under this bot's name, then under its class (hunter, mage, ..),
-    // beats its role spot. Tanks keep their slot spots (mt, ot1..).
+    // 23 (user 2026-11-15): a spot of this bot, then of its class (hunter, mage, ..), beats its role spot. 28 (user
+    // 2026-11-16): the bot's own spot is saved under its role number (healer2), not its name. Tanks keep their slot
+    // spots (mt, ot1..).
     if (m_role != ROLE_TANK)
     {
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-        std::string own = me->GetName();
-        std::transform(own.begin(), own.end(), own.begin(), ::tolower);
-        if (FindSpot(spots, own.c_str()))
+        std::string const own = GetNumberName();
+        if (!own.empty() && FindSpot(spots, own.c_str()))
             return own;
         static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
         if (me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) && *classNames[me->GetClass()] &&
@@ -9735,13 +9735,67 @@ std::string PartyBotAI::GetRoleSpotName() const
 #define PB_SPREAD_MAX_SLOTS 331                           // 28: quick-save spread: 10 hex rings searched
 static void GetHexSlotOffset(uint32 slot, float spacing, float& dx, float& dy);
 
+// 28: the n-th bot of its role / class among the leader's bots, by guid (join order). Same roster, same numbers;
+// a bot removed during the raid moves the later ones of its role up by one.
+static uint32 GetBotRank(Player* me, ObjectGuid leaderGuid, std::function<bool(PartyBotAI const*, Player const*)> const& same)
+{
+    uint32 rank = 1;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->GetGUIDLow() < me->GetGUIDLow())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->GetLeaderGuid() == leaderGuid && same(pAI, pMember))
+                            ++rank;
+    return rank;
+}
+
+uint32 PartyBotAI::GetRoleNumber() const
+{
+    if (m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS && m_role != ROLE_HEALER)
+        return 0;
+    CombatBotRoles const role = m_role;
+    return GetBotRank(me, m_leaderGuid, [role](PartyBotAI const* pAI, Player const*) { return pAI->GetRole() == role; });
+}
+
+uint32 PartyBotAI::GetClassNumber() const
+{
+    uint8 const cls = me->GetClass();
+    return GetBotRank(me, m_leaderGuid, [cls](PartyBotAI const*, Player const* pMember) { return pMember->GetClass() == cls; });
+}
+
+std::string PartyBotAI::GetNumberName() const
+{
+    switch (m_role)
+    {
+        case ROLE_MELEE_DPS: return "melee" + std::to_string(GetRoleNumber());
+        case ROLE_RANGE_DPS: return "ranged" + std::to_string(GetRoleNumber());
+        case ROLE_HEALER:    return "healer" + std::to_string(GetRoleNumber());
+        case ROLE_TANK:
+        {
+            std::string slot = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
+            std::transform(slot.begin(), slot.end(), slot.begin(), ::tolower);
+            return slot == "none" ? "" : slot;
+        }
+        default: return "";
+    }
+}
+
+std::string PartyBotAI::GetClassNumberName() const
+{
+    static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+    if (me->GetClass() >= sizeof(classNames) / sizeof(classNames[0]) || !*classNames[me->GetClass()])
+        return "";
+    return classNames[me->GetClass()] + std::to_string(GetClassNumber());
+}
+
 // 28 stage 2 Prepare phase: the bot's pre-pull spot.
 std::string PartyBotAI::GetPrepareSpotName() const
 {
     std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-    std::string own = me->GetName();
-    std::transform(own.begin(), own.end(), own.begin(), ::tolower);
-    std::vector<std::string> candidates = { "pre_" + own };
+    std::vector<std::string> candidates;
+    if (m_role != ROLE_TANK && !GetNumberName().empty())
+        candidates.push_back("pre_" + GetNumberName()); // 28: own prepare spot by role number
     static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
     if (m_role != ROLE_TANK && me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) && *classNames[me->GetClass()])
         candidates.push_back(std::string("pre_") + classNames[me->GetClass()]);
