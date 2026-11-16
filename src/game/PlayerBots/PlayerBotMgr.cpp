@@ -4361,14 +4361,21 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             SetSentErrorMessage(true);
             return false;
         }
-        // 23: a hostile-pull boss (Vael) is started by talking to him, which needs GM mode: boss go is allowed then.
-        if (pPlayer->IsGameMaster() && profile.pull != PB_BOSS_PULL_HOSTILE)
-        {
-            SendSysMessage("Turn GM mode off first (.gm off): enemies ignore a GM, so the opening would not match a real run.");
-            SetSentErrorMessage(true);
-            return false;
-        }
+        // 28 stage 4 (user 2026-11-16: "I watch in GM"): boss go keeps your GM mode (GM = you watch, enemies ignore you).
+        if (pPlayer->IsGameMaster())
+            SendSysMessage("Boss go in GM mode: you watch, enemies ignore you (.gm off to play).");
         Creature* pBoss = GetStateBoss(pPlayer, *pState);
+        // 28 stage 4 (user 15:40: "Firemaw has not come within 60 yd" - he patrols): the boss of this instance, wherever he is.
+        if (!pBoss)
+        {
+            ObjectGuid const guid = sObjectMgr.GetOneCreatureByEntry(profile.entry);
+            Creature* pFound = guid.IsEmpty() ? nullptr : pPlayer->GetMap()->GetCreature(guid);
+            if (pFound && pFound->IsAlive())
+            {
+                pState->bossGuid = pFound->GetObjectGuid();
+                pBoss = pFound;
+            }
+        }
         if (!pBoss || !pBoss->IsAlive())
         {
             // 28 stage 4: one plain sentence why (the panel's Boss Go step shows it).
@@ -4377,8 +4384,7 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             if (pBoss)
                 PSendSysMessage("%s is dead: reset him first (Reset boss).", bossName.c_str());
             else
-                PSendSysMessage("%s has not come within %.0f yd of you yet (he may patrol): wait until he is close, then press again.",
-                    bossName.c_str(), std::max(profile.radius, 60.0f));
+                PSendSysMessage("%s is not in this instance (dead or not loaded): press Reset boss.", bossName.c_str());
             SetSentErrorMessage(true);
             return false;
         }
@@ -5225,10 +5231,14 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         auto const hidden = [&](float px, float py, float pz)
         {
             static float const offsets[5][2] = { { 0.0f, 0.0f }, { 3.0f, 0.0f }, { -3.0f, 0.0f }, { 0.0f, 3.0f }, { 0.0f, -3.0f } };
-            // The fight's check: from the hider (its height) to his position + 1 yd (GetLosCheckPosition).
+            // The fight's check: from the hider (its height) to his position + 1 yd (GetLosCheckPosition); the hider
+            // may stand 1.2 yd off the point (self-test 15:21), so the point and 4 points around it.
+            static float const around[5][2] = { { 0.0f, 0.0f }, { 1.2f, 0.0f }, { -1.2f, 0.0f }, { 0.0f, 1.2f }, { 0.0f, -1.2f } };
             for (auto const& o : offsets)
-                if (pPlayer->IsWithinLOSAtPosition(px, py, pz, pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + 1.0f, true, 0.0f))
-                    return false;
+                for (auto const& h : around)
+                    if (pPlayer->IsWithinLOSAtPosition(px + h[0], py + h[1], pz, pBossSpot->x + o[0], pBossSpot->y + o[1],
+                        pBossSpot->z + 1.0f, true, 0.0f))
+                        return false;
             if (pMt)
             {
                 float const dx = px - pBossSpot->x, dy = py - pBossSpot->y;
