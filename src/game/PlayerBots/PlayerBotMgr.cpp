@@ -4745,7 +4745,15 @@ static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string con
 // 28 stage 4 (Firemaw 13:10: spot meleeheal saved on hidemelee = the melee healers never saw anyone to heal): fight spots
 // that bots hold in the fight (ranged, healer, meleeheal, their numbered spots and class spots; not tanks, melee, prepare,
 // pull or hide spots) must not lie on a hide spot. Returns "<label> is on <hide label>, .." ("" = none).
-static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap)
+// 28 stage 4: the boss's line-of-sight height (his model height when he is loaded on this map, else 2 yd).
+static float PlanBossEyeHeight(Player* pPlayer, PartyBotBossProfile const& plan, bool inMap)
+{
+    Creature const* pBoss = inMap ? pPlayer->FindNearestCreature(plan.entry, 500.0f, true) : nullptr;
+    return pBoss ? std::max(2.0f, pBoss->GetCollisionHeight()) : 2.0f;
+}
+
+static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap,
+    float eyeHeight)
 {
     std::map<std::string, std::string> labels;
     for (PartyBotPlanSpot const& planSpot : plan.planSpots)
@@ -4777,8 +4785,9 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
             continue;
         // 28 stage 4 (self-test 14:08: "BOSS STILL IN SIGHT" on the tanks' hide spot, the tank never lost his stacks and
         // died): a hide spot must be out of sight of spot boss.
+        // Self-test 14:32: the check from 2 yd height passed, but Firemaw sees from his model height: all hide spots in sight.
         if (pMap && bossSpot != spots.end() &&
-            pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + 2.0f, hide.x, hide.y, hide.z + 2.0f))
+            pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + eyeHeight, hide.x, hide.y, hide.z + 2.0f))
             text += (text.empty() ? "" : ", ") + label(hide.name) + " can see " + label("boss") + " (it does not hide)";
         for (PartyBotSpot const& spot : spots)
         {
@@ -5113,7 +5122,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Check " + title + ": style differs: " + styles + " (save again to fix).");
         if (!others.empty())
             PlanReply(pPlayer, "Check " + title + ": saved but not in the plan (still used by the bots): " + others + ".");
-        std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr);
+        std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
         if (!onHide.empty())
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
@@ -5353,7 +5362,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             for (PartyBotPlanSpot const& planSpot : plan.planSpots)
                 if (!IsPlanSpotSaved(planSpot, spots, nullptr))
                     missing += (missing.empty() ? "" : ", ") + planSpot.label;
-            std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr);
+            std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
             else if (!onHide.empty())
