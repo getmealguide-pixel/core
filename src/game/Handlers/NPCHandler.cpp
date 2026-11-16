@@ -401,6 +401,11 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::Npc::GossipSelec
     }
     else if (packet.guid.IsGameObject())
     {
+        // Project 23/27: the party bot Spot Menu, by its book's guid (no interaction check: spots are saved
+        // wherever the player walks; the book stays where the menu opened).
+        if (PlayerBotMgr::OnSpotMenuSelect(_player, packet.guid, packet.gossipListId))
+            return;
+
         GameObject* pGo = GetPlayer()->GetGameObjectIfCanInteractWith(packet.guid);
 
         if (!pGo)
@@ -408,10 +413,6 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::Npc::GossipSelec
             sLog.Out(LOG_BASIC, LOG_LVL_DEBUG, "WORLD: HandleGossipSelectOptionOpcode - %s not found or you can't interact with it.", packet.guid.GetString().c_str());
             return;
         }
-
-        // Project 23: the party bot Spot Menu.
-        if (PlayerBotMgr::OnSpotMenuSelect(_player, pGo, action))
-            return;
 
         if (!sScriptMgr.OnGossipSelect(_player, pGo, sender, action, code))
             _player->OnGossipSelect(pGo, packet.gossipListId);

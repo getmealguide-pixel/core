@@ -239,6 +239,8 @@ static SpotMenuEntry const s_spotMenu[] =
     { "All bots to their spots NOW",                "spot go" },
 };
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_spotMenuPending; // player -> menu object, send time
+static std::map<ObjectGuid, ObjectGuid> s_spotMenuBook;                       // player -> his current menu book
+static std::mutex s_spotMenuBookMutex;                                        // choices arrive on map threads
 
 void PlayerBotMgr::ShowSpotMenu(Player* pPlayer)
 {
@@ -253,6 +255,8 @@ void PlayerBotMgr::ShowSpotMenu(Player* pPlayer)
     }
     // Sent on the next world ticks, after the client knows the book.
     s_spotMenuPending[pPlayer->GetObjectGuid()] = { pBook->GetObjectGuid(), WorldTimer::getMSTime() };
+    std::lock_guard<std::mutex> lock(s_spotMenuBookMutex);
+    s_spotMenuBook[pPlayer->GetObjectGuid()] = pBook->GetObjectGuid();
 }
 
 static void SendSpotMenu(Player* pPlayer, ObjectGuid bookGuid)
@@ -278,13 +282,22 @@ static void UpdateSpotMenus()
     }
 }
 
-bool PlayerBotMgr::OnSpotMenuSelect(Player* pPlayer, GameObject* pBook, uint32 action)
+// 27 (user 2026-11-16: Spot Menu choices never reached the server): a choice is taken by the book's guid and
+// the line number alone (the stock path drops it silently when the player is not in reach of the book or the
+// gossip menu was cleared); every choice is logged.
+bool PlayerBotMgr::OnSpotMenuSelect(Player* pPlayer, ObjectGuid bookGuid, uint32 listId)
 {
-    if (pBook->GetEntry() != PB_SPOT_MENU_GO)
-        return false;
-    if (action >= 1 && action <= sizeof(s_spotMenu) / sizeof(s_spotMenu[0]))
     {
-        SpotMenuEntry const& entry = s_spotMenu[action - 1];
+        std::lock_guard<std::mutex> lock(s_spotMenuBookMutex);
+        auto const bookItr = s_spotMenuBook.find(pPlayer->GetObjectGuid());
+        if (bookItr == s_spotMenuBook.end() || bookItr->second != bookGuid)
+            return false;
+    }
+    if (listId >= sizeof(s_spotMenu) / sizeof(s_spotMenu[0]))
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Button] %s: Spot Menu line %u unknown, nothing done", pPlayer->GetName(), listId);
+    else
+    {
+        SpotMenuEntry const& entry = s_spotMenu[listId];
         std::vector<std::string> commands;
         std::string const special = entry.commands;
         if (special == "#target" || special == "#cleartarget")
@@ -313,7 +326,7 @@ bool PlayerBotMgr::OnSpotMenuSelect(Player* pPlayer, GameObject* pBook, uint32 a
             handler.ParseCommands(full.c_str());
         }
     }
-    SendSpotMenu(pPlayer, pBook->GetObjectGuid()); // stays open for the next save
+    SendSpotMenu(pPlayer, bookGuid); // stays open for the next save
     return true;
 }
 
@@ -1864,14 +1877,18 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
         }
         PartyBotBossProfile profile;
         bool const inProfile = PartyBotAI::GetActiveBossProfile(pPlayer->GetObjectGuid(), profile) && profile.mapId == pPlayer->GetMapId();
-        Creature const* pBoss = inProfile ? pPlayer->FindNearestCreature(profile.entry, 100.0f, true) : nullptr;
+        // 27: only his spawn point is used (sight fallback when spot mt is not saved); he may patrol far away.
+        Creature const* pBoss = inProfile ? pPlayer->FindNearestCreature(profile.entry, 300.0f, true) : nullptr;
         PartyBotAI::StartSpotRunRecording(pPlayer, names, yards, needed, pBoss);
         PSendSysMessage("Recording spread %s: %u points (one per bot), %.0f yd apart, saving in %s%s. Run now: each point is announced, "
             "it stops by itself at %u. Stop early: .partybot spot run stop", group.c_str(), needed, yards,
             PartyBotAI::GetSpotOwner(pPlayer->GetObjectGuid(), pPlayer->GetMapId()).c_str(),
             inProfile ? "" : " (no boss profile on)", needed);
-        if (inProfile && !pBoss)
-            SendSysMessage("Boss not alive within 100 yd: points are not checked for his line of sight.");
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
+        bool const hasMt = std::any_of(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == "mt"; });
+        SendSysMessage(hasMt ? "Points must see spot mt (where the boss is tanked)." :
+            pBoss ? "No spot mt saved: points must see the boss's spawn point." :
+            "No spot mt saved and no boss found: points are not checked for his line of sight.");
         return true;
     }
     if (action == "clear" && !name.empty())
@@ -3712,6 +3729,7 @@ bool ChatHandler::HandlePartyBotThreatCapCommand(char* args)
 // every end puts the bots' own gear back. World thread only (commands and PlayerBotMgr::Update).
 #define PB_BOSS_TICK 1000                   // ms between activation / death / opening checks
 #define PB_BOSS_FLOOR_HEIGHT 10.0f          // boss this much above/below the leader = other floor
+#define PB_BOSS_SPOT_SEARCH 300.0f          // 27: leader near a profile spot: the boss is looked for this far
 #define PB_BOSS_GO_SWEEP_TIMEOUT 180000     // boss go: the sweep must be done within 3 min
 
 struct BossProfileState
@@ -4030,10 +4048,24 @@ static void UpdateBossProfiles(uint32 diff)
             if (!PartyBotAI::LoadBossProfile(pLeader->GetMapId(), name, profile, problems))
                 continue;
             Creature* pBoss = FindProfileBoss(pLeader, profile.entry, profile.radius);
+            // 27 (user 2026-11-16: after a server restart the Firemaw profile stayed off until the profile button;
+            // he patrols far from the raid): the leader within the radius of one of the profile's own spots (same
+            // floor) also turns it on, while the boss lives in this map (PB_BOSS_SPOT_SEARCH).
+            PartyBotSpot const* pNearSpot = nullptr;
+            if (!pBoss && profile.radius > 0.0f)
+                for (PartyBotSpot const& spot : profile.spots)
+                    if (std::fabs(spot.z - pLeader->GetPositionZ()) <= PB_BOSS_FLOOR_HEIGHT &&
+                        pLeader->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None) <= profile.radius)
+                    {
+                        pNearSpot = &spot;
+                        break;
+                    }
+            if (pNearSpot)
+                pBoss = pLeader->FindNearestCreature(profile.entry, PB_BOSS_SPOT_SEARCH, true);
             if (!pBoss)
             {
                 // Switched off by hand: auto again once the leader was away from that boss (or he is gone).
-                if (!offGuid.IsEmpty())
+                if (!offGuid.IsEmpty() && !pNearSpot)
                 {
                     Creature* pOff = pLeader->GetMap()->GetCreature(offGuid);
                     if (!pOff || (pOff->GetEntry() == profile.entry && !pLeader->IsWithinDist(pOff, profile.radius + 10.0f)))
@@ -4044,7 +4076,11 @@ static void UpdateBossProfiles(uint32 diff)
             if (pBoss->GetObjectGuid() == offGuid)
                 continue;
             char how[128];
-            snprintf(how, sizeof(how), "automatic, %s %.0f yd away", pBoss->GetName(), pLeader->GetDistance(pBoss, SizeFactor::None));
+            if (pNearSpot)
+                snprintf(how, sizeof(how), "automatic, you are near spot %s, %s %.0f yd away", pNearSpot->name.c_str(), pBoss->GetName(),
+                    pLeader->GetDistance(pBoss, SizeFactor::None));
+            else
+                snprintf(how, sizeof(how), "automatic, %s %.0f yd away", pBoss->GetName(), pLeader->GetDistance(pBoss, SizeFactor::None));
             ActivateBossProfile(pLeader, profile, pBoss, how, problems);
             break;
         }

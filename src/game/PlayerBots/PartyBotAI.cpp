@@ -1760,20 +1760,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     }
 
-    // 22: an armed wait (user main tank, event boss) starts its timer once the boss fights.
-    if (IsPullWaiting() && !m_pullWaitArmedGuid.IsEmpty())
-    {
-        Unit* pBoss = me->GetMap()->GetUnit(m_pullWaitArmedGuid);
-        if (!pBoss || !pBoss->IsAlive())
-            EndPullWait("boss gone before the pull");
-        else if (pBoss->IsInCombat())
-        {
-            m_pullWaitArmedGuid.Clear();
-            m_pullWaitStart = WorldTimer::getMSTime();
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s fights (on %s), pull timer %.0f s starts", me->GetName(),
-                GetLogName(pBoss).c_str(), pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody", m_pullWaitDuration / 1000.0f);
-        }
-    }
+    UpdateArmedPullWait();
     if (IsPullWaiting())
     {
         // 25: waiting on a home spot: stand there.
@@ -2309,6 +2296,23 @@ void PartyBotAI::EndPullWait(char const* why)
     m_pullWaitToRoleSpot = false;
     m_pullWaitArmedGuid.Clear();
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: stops waiting (%s)", me->GetName(), why);
+}
+
+// 22: an armed wait (user main tank, event boss) starts its timer once the boss fights.
+void PartyBotAI::UpdateArmedPullWait()
+{
+    if (!IsPullWaiting() || m_pullWaitArmedGuid.IsEmpty())
+        return;
+    Unit* pBoss = me->GetMap()->GetUnit(m_pullWaitArmedGuid);
+    if (!pBoss || !pBoss->IsAlive())
+        EndPullWait("boss gone before the pull");
+    else if (pBoss->IsInCombat())
+    {
+        m_pullWaitArmedGuid.Clear();
+        m_pullWaitStart = WorldTimer::getMSTime();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: %s fights (on %s), pull timer %.0f s starts", me->GetName(),
+            GetLogName(pBoss).c_str(), pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody", m_pullWaitDuration / 1000.0f);
+    }
 }
 
 // While the pull timer runs: crowd-control this bot's CC marks (walking there first), otherwise
@@ -10018,6 +10022,30 @@ bool PartyBotAI::UpdateBossCurse()
     return true;
 }
 
+// 27 (Firemaw kill 01:32: casters held back 90-200 s of 589 against the off-tanks' own threat): with a taunt
+// swap (profile tankswap) the next tank taunts and so takes the top threat. True while another tank bot could
+// take him now the way UpdateTauntSwap picks it (alive, not hiding, in his melee reach, taunt ready): then the
+// damage dealers only measure against the tank he hits.
+bool PartyBotAI::IsSwapTauntReady(Unit* pBoss, Unit const* pHolder) const
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup || !GetBossSwapSpell(m_leaderGuid))
+        return false;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == pHolder || !pMember->IsAlive() || !pMember->IsInMap(me))
+            continue;
+        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+        if (pAI && pAI->m_role == ROLE_TANK && GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE && !pAI->m_hiding &&
+            !pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) &&
+            pMember->CanReachWithMeleeAutoAttack(pBoss) && pAI->HasTauntReady(pBoss))
+            return true;
+    }
+    return false;
+}
+
 void PartyBotAI::EndThreatCap(char const* why)
 {
     if (!m_threatCapped)
@@ -10092,11 +10120,13 @@ bool PartyBotAI::UpdateThreatCap()
     // off-tank and the damage dealers must stay under that off-tank too): never above the threat of the tank
     // the boss hits now.
     float reference = backup > 0.0f ? backup : anyTank;
-    if (GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    std::string refName = backup > 0.0f ? backupName : anyName;
+    float const holderThreat = GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE ?
+        pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)) : 0.0f;
+    if (holderThreat > 0.0f && (holderThreat < reference || IsSwapTauntReady(pBoss, pHolder)))
     {
-        float const holderThreat = pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder));
-        if (holderThreat > 0.0f && holderThreat < reference)
-            reference = holderThreat;
+        reference = holderThreat;
+        refName = pHolder->GetName();
     }
     bool const capOn = mode == PB_THREAT_CAP;
     if (capOn && reference <= 0.0f)
@@ -10121,7 +10151,6 @@ bool PartyBotAI::UpdateThreatCap()
     // 26 (kill 22:36: warlocks went from under 90% to 126% of the off-tank with one Shadow Bolt; Razorgore turned on
     // warlocks 4 times while Conflagration held the main tank): one more big hit (PB_THREAT_CAP_HIT) counts in advance.
     float const pct = reference > 0.0f ? (myThreat + PB_THREAT_CAP_HIT) * 100.0f / reference : 0.0f;
-    char const* refName = backup > 0.0f ? backupName.c_str() : anyName.c_str();
     // 20b (user 2026-11-14 10:58): while the boss is not on a tank, or a tank is still bringing him back
     // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
     // hitting while the boss killed the ranged and the tanks ran him back).
@@ -10164,13 +10193,13 @@ bool PartyBotAI::UpdateThreatCap()
                 pHolder->GetName(), GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE ? "not a tank" : "tank not in melee yet");
         else
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: threat %.0f = %.0f%% of %s (%.0f; boss on %s)",
-                me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName, reference, pHolder->GetName());
+                me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName.c_str(), reference, pHolder->GetName());
     }
     else if (m_threatCapped && (!capOn || pct <= startPct) && !bossLoose)
     {
         char why[128];
         if (capOn)
-            snprintf(why, sizeof(why), "threat %.0f = %.0f%% of %s", myThreat, pct, refName);
+            snprintf(why, sizeof(why), "threat %.0f = %.0f%% of %s", myThreat, pct, refName.c_str());
         else
             snprintf(why, sizeof(why), "%s has the boss in melee", pHolder->GetName());
         EndThreatCap(why);
@@ -10751,6 +10780,20 @@ bool PartyBotAI::UpdateStackHide()
         if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             targeted = true;
 
+    // 27 (Firemaw kill 01:32: melee stood 541 s on spot hide): hiding returns before UpdateAI checks the pull
+    // timer, so a bot hiding for the pull runs that timer here (armed start too) and ends its wait itself.
+    if (m_hiding && m_hideForPull && IsPullWaiting())
+    {
+        UpdateArmedPullWait();
+        if (IsPullWaiting() && m_pullWaitArmedGuid.IsEmpty() && WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration)
+        {
+            bool const toRoleSpot = m_pullWaitToRoleSpot && !m_pullWaitWalked;
+            EndPullWait("pull timer over");
+            if (toRoleSpot)
+                GoToRoleSpot();
+        }
+    }
+
     // 27 (user 2026-11-16 Firemaw): melee wait out the pull timer on spot hide (no stacks before they start).
     bool const pullHide = m_role == ROLE_MELEE_DPS && IsPullWaiting() && me->IsInCombat() && !targeted;
     if (m_hiding && m_hideForPull)
@@ -11303,7 +11346,8 @@ struct PartyBotSpotRunRecording
     std::vector<std::string> names;
     float yards = 0.0f;
     uint32 needed = 0;
-    ObjectGuid bossGuid;                  // line of sight check (empty = none)
+    bool sightCheck = false;              // points must see sightX/Y/Z (where the boss is fought)
+    float sightX = 0.0f, sightY = 0.0f, sightZ = 0.0f;
     float floorZ = 0.0f;                  // the leader's height at the start
     std::vector<PartyBotSpotPoint> points;
     bool refused = false;                 // the last place was refused (said once until a point drops)
@@ -11342,10 +11386,27 @@ void PartyBotAI::StartSpotRunRecording(Player* pLeader, std::vector<std::string>
     run.names = names;
     run.yards = yards;
     run.needed = needed;
-    run.bossGuid = pBoss ? pBoss->GetObjectGuid() : ObjectGuid();
     run.floorZ = pLeader->GetPositionZ();
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: records spread %s: %u points, %.0f yd apart, sight check %s", pLeader->GetName(),
-        JoinSpotGroup(names).c_str(), needed, yards, pBoss ? pBoss->GetName() : "none");
+    // 27 (user 2026-11-16: Firemaw patrols; points were refused while he walked out of sight, 2 of 26 saved): the
+    // sight check looks from where he is fought, spot mt, else his spawn point, never from where he is now.
+    std::string sightFrom = "none";
+    std::vector<PartyBotSpot> const spots = GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    if (PartyBotSpot const* pMt = FindSpot(spots, "mt"))
+    {
+        run.sightCheck = true;
+        run.sightX = pMt->x;
+        run.sightY = pMt->y;
+        run.sightZ = pMt->z;
+        sightFrom = "spot mt";
+    }
+    else if (pBoss)
+    {
+        run.sightCheck = true;
+        pBoss->GetRespawnCoord(run.sightX, run.sightY, run.sightZ);
+        sightFrom = std::string(pBoss->GetName()) + "'s spawn point";
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: records spread %s: %u points, %.0f yd apart, sight check from %s", pLeader->GetName(),
+        JoinSpotGroup(names).c_str(), needed, yards, sightFrom.c_str());
 }
 
 int32 PartyBotAI::StopSpotRunRecording(Player* pLeader, std::string& reply)
@@ -11382,11 +11443,10 @@ void PartyBotAI::UpdateSpotRunRecordings()
         if (!tooClose)
         {
             char const* why = nullptr;
-            Creature const* pBoss = run.bossGuid.IsEmpty() ? nullptr : pLeader->GetMap()->GetCreature(run.bossGuid);
             if (std::fabs(z - run.floorZ) > PB_SPOT_FLOOR_TOLERANCE)
                 why = "another floor";
-            else if (pBoss && !pBoss->IsWithinLOS(x, y, z))
-                why = "the boss cannot see this place";
+            else if (run.sightCheck && !pLeader->GetMap()->isInLineOfSight(run.sightX, run.sightY, run.sightZ + 2.0f, x, y, z + 2.0f))
+                why = "the boss cannot see this place from where he is fought";
             char text[256];
             if (why)
             {

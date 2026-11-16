@@ -336,6 +336,7 @@ public:
     void StartPullWait(uint32 duration, bool toRoleSpot = false, ObjectGuid armedBossGuid = ObjectGuid());
     void EndPullWait(char const* why);
     bool IsPullWaiting() const { return m_pullWaitDuration != 0; }
+    void UpdateArmedPullWait();                   // 22: armed wait: timer starts once the boss fights
     void UpdatePullWait();
     // Task 19d: healers with a CC mark crowd-control it at once on pull/rpull (no wait) and while
     // the group fights, also out of combat; an urgent heal (anyone below PB_URGENT_HEAL_PCT) first.
@@ -548,6 +549,7 @@ public:
     bool UpdateStackHide();                      // true while walking to / standing on spot hide
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
+    bool IsSwapTauntReady(Unit* pBoss, Unit const* pHolder) const; // 27: another tank could taunt-swap him now
     bool m_hiding = false;
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;

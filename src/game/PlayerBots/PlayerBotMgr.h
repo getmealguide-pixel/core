@@ -105,7 +105,7 @@ class PlayerBotMgr
         static bool UseCommandItem(Player* pPlayer, Item* pItem);
         static void GiveCommandItems(Player* pPlayer);
         static void ShowSpotMenu(Player* pPlayer);
-        static bool OnSpotMenuSelect(Player* pPlayer, GameObject* pBook, uint32 action);
+        static bool OnSpotMenuSelect(Player* pPlayer, ObjectGuid bookGuid, uint32 listId);
         void AddTempBot(uint32 account, uint32 time);
         void RefreshTempBot(uint32 account);
 
