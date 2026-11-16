@@ -5369,10 +5369,12 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         static char const* const classes[] = { "warrior", "hunter", "mage", "warlock", "priest", "shaman", "druid", "rogue" };
         if (action == "unclass")
         {
+            // 28 stage 3: fight and prepare class spots (pre_<class>).
             std::string cleared;
             for (char const* cls : classes)
-                if (PartyBotAI::ClearSpot(pPlayer, cls, planName))
-                    cleared += (cleared.empty() ? "" : ", ") + std::string(cls);
+                for (std::string const& name : { std::string(cls), "pre_" + std::string(cls) })
+                    if (PartyBotAI::ClearSpot(pPlayer, name, planName))
+                        cleared += (cleared.empty() ? "" : ", ") + name;
             PlanReply(pPlayer, title + ": class spots deleted: " + (cleared.empty() ? "none were saved" : cleared) +
                 ". Those bots use their role spots again.");
             return true;
@@ -5405,8 +5407,13 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         }
         if (action == "untarget")
         {
-            PlanReply(pPlayer, PartyBotAI::ClearSpot(pPlayer, spot, planName) ? title + ": " + spot + "'s own spot deleted; it uses its role spot again." :
-                title + ": " + spot + " has no own spot.");
+            // 28 stage 3: its own fight spot and its own prepare spot (pre_<name>).
+            std::string cleared;
+            for (std::string const& name : { spot, "pre_" + spot })
+                if (PartyBotAI::ClearSpot(pPlayer, name, planName))
+                    cleared += (cleared.empty() ? "" : " and ") + name;
+            PlanReply(pPlayer, cleared.empty() ? title + ": " + spot + " has no own spot (fight or prepare)." :
+                title + ": " + cleared + " deleted; " + spot + " uses its role spots again.");
             return true;
         }
         std::string reply;
