@@ -1803,6 +1803,19 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
                 if (!pAI || !pMember->IsAlive())
                     continue;
                 pAI->GoToRoleSpot();
+                // 27 (user 2026-11-16 Firemaw): before the pull the main tank waits on the pull spot (fast range
+                // pull); Boss Go then brings the boss back to spot mt.
+                if (pAI->m_roleSpotName == "mt")
+                {
+                    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId());
+                    auto const pull = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& s) { return s.name == PB_PULL_SPOT; });
+                    if (pull != spots.end())
+                    {
+                        pAI->m_holdX = pull->x; pAI->m_holdY = pull->y; pAI->m_holdZ = pull->z;
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: main tank waits on spot pull (%.1f yd)", pMember->GetName(),
+                            pMember->GetDistance(pull->x, pull->y, pull->z, SizeFactor::None));
+                    }
+                }
                 std::string& list = pAI->m_roleSpotName.empty() ? without : sent;
                 list += (list.empty() ? "" : ", ") + std::string(pMember->GetName());
             }
