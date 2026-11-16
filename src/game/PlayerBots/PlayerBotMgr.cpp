@@ -4114,8 +4114,8 @@ static void UpdateBossProfiles(uint32 diff)
 }
 
 // 23 (user 2026-11-15): .partybot consumes on | noflask | off | auto: raid consumables of your bots (auto =
-// with flasks in Blackwing Lair only). on/noflask: flask (not noflask) + elixirs now and at every boss go,
-// Greater Fire Protection Potion in boss fights; off: buffs removed, nothing used.
+// with flasks in Blackwing Lair only). on: flask now and at every boss go; on/noflask: protection potions in
+// boss fights; off: buffs removed, nothing used. No elixirs (user rules 2026-11-16).
 bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -4149,8 +4149,8 @@ bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
             bot.second->QueueConsumes("your order");
         ++count;
     }
-    char const* text = effective == PB_CONSUMES_FULL ? "ON (flask, elixirs, fire protection potion)" :
-        effective == PB_CONSUMES_NOFLASK ? "ON without flasks (elixirs, fire protection potion)" : "OFF (buffs removed)";
+    char const* text = effective == PB_CONSUMES_FULL ? "ON (flask, protection potions)" :
+        effective == PB_CONSUMES_NOFLASK ? "ON without flasks (protection potions)" : "OFF (buffs removed)";
     PSendSysMessage("Consumables %s for %u bot(s).", text, count);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s order), %u bots", pPlayer->GetName(), text, word.c_str(), count);
     return true;
@@ -4395,7 +4395,7 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             return false;
         }
         pState->goSweep = false;
-        // 23: raid consumables (flask + elixirs; auto = Blackwing Lair only). 28 stage 4: normally already taken at Get in
+        // 23: raid consumables (flask; auto = Blackwing Lair only). 28 stage 4: normally already taken at Get in
         // position (buffs present = skipped); the pulling bot drops its queue when its pull starts (no potions before it).
         for (auto const& bot : GetLeaderBots(pPlayer))
             bot.second->QueueConsumes("boss go");
@@ -5610,7 +5610,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 ++onFight;
         }
         stateItr->second.prepare = true;
-        // 28 stage 4 (user: no potions or preparing at the pull): gear swap and flasks/elixirs happen here, before Boss Go.
+        // 28 stage 4 (user: no potions or preparing at the pull): gear swap and flasks happen here, before Boss Go.
         std::string const gear = ApplyProfileGear(pPlayer, stateItr->second);
         if (!gear.empty())
             PlanReply(pPlayer, gear);

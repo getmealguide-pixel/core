@@ -165,11 +165,6 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_ORB_EGG_TIMEOUT 30000             // 25: ms to reach and break one egg (else skipped for now)
 #define PB_ITEM_FLASK_TITANS 13510
 #define PB_ITEM_FLASK_WISDOM 13511
-#define PB_ITEM_ELIXIR_FORTITUDE 3825
-#define PB_ITEM_ELIXIR_DEFENSE 13445
-#define PB_ITEM_ELIXIR_MONGOOSE 13452
-#define PB_ITEM_ELIXIR_GIANTS 9206
-#define PB_ITEM_ELIXIR_ARCANE 13454
 #define PB_POTION_HEALTH_PCT 35.0f            // warrior/rogue/tank: healing potion when attacked below this
 #define PB_MANA_POTION_PCT 50.0f              // mana users: mana potion at or below this
 #define PB_BANDAGE_HEALTH_PCT 50.0f          // tank, melee, ranged: bandage below this
@@ -1627,7 +1622,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_block = PB_BLOCK_SURVIVAL;
         return;
     }
-    // 23: queued raid consumables (flask, elixirs).
+    // 23: queued raid consumables (flask).
     if (UpdateConsumes())
     {
         m_block = PB_BLOCK_CONSUMES;
@@ -3877,8 +3872,8 @@ uint8 PartyBotAI::GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId)
     return mapId == 469 ? PB_CONSUMES_FULL : PB_CONSUMES_OFF;
 }
 
-// Flask (Titans: tanks + melee; Distilled Wisdom: hunters, casters, healers) and role elixirs, used one by
-// one (elixirs share a 3 s cooldown) by UpdateConsumes. A buff already on is skipped.
+// Flask (Titans: tanks + melee; Distilled Wisdom: hunters, casters, healers), used by UpdateConsumes; a buff
+// already on is skipped. User rules 2026-11-16: no elixirs (stat buffs); flasks and patch 1.6 potions only.
 void PartyBotAI::QueueConsumes(char const* why)
 {
     uint8 const mode = GetConsumeMode(m_leaderGuid, me->GetMapId());
@@ -3888,26 +3883,15 @@ void PartyBotAI::QueueConsumes(char const* why)
     bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS;
     if (mode == PB_CONSUMES_FULL)
         m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : PB_ITEM_FLASK_WISDOM);
-    switch (m_role)
-    {
-        case ROLE_TANK:      m_consumeQueue.insert(m_consumeQueue.end(), { PB_ITEM_ELIXIR_FORTITUDE, PB_ITEM_ELIXIR_DEFENSE }); break;
-        case ROLE_MELEE_DPS: m_consumeQueue.insert(m_consumeQueue.end(), { PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS }); break;
-        case ROLE_HEALER:    m_consumeQueue.push_back(PB_ITEM_ELIXIR_FORTITUDE); break;
-        default:
-            m_consumeQueue.push_back(me->GetClass() == CLASS_HUNTER ? PB_ITEM_ELIXIR_MONGOOSE : PB_ITEM_ELIXIR_ARCANE);
-            break;
-    }
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
 
-// Consumables off: flask, elixir and fire shield buffs removed.
+// Consumables off: flask and protection potion buffs removed.
 void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
-    for (uint32 itemId : { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_ELIXIR_FORTITUDE, PB_ITEM_ELIXIR_DEFENSE,
-                           PB_ITEM_ELIXIR_MONGOOSE, PB_ITEM_ELIXIR_GIANTS, PB_ITEM_ELIXIR_ARCANE, PB_ITEM_FIRE_PROTECTION,
-                           PB_ITEM_SHADOW_PROTECTION })
+    for (uint32 itemId : { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FIRE_PROTECTION, PB_ITEM_SHADOW_PROTECTION })
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
             me->RemoveAurasDueToSpell(pProto->Spells[0].SpellId);
 }
@@ -12585,6 +12569,16 @@ void PartyBotAI::UpdateKiteMovement()
 
     if (m_kitePhase == PB_KITE_FEIGN)
     {
+        // User rules 2026-11-16 (no bot cheats): Feign Death can be resisted like a player's. Resisted = the boss
+        // still fights the hunter: get up at once and run back to the raid (the tanks take the boss there).
+        if (me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && !me->IsFeigningDeathSuccessfully())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Kite] %s: Feign Death resisted, gets up and runs back", me->GetName());
+            me->RemoveSpellsCausingAura(SPELL_AURA_FEIGN_DEATH);
+            SetKitePhase(PB_KITE_BACK);
+            WakeUp();
+            return;
+        }
         if (WorldTimer::getMSTimeDiffToNow(m_kitePhaseTime) >= PB_KITE_FEIGN_MIN_TIME &&
            (!me->HasAuraType(SPELL_AURA_FEIGN_DEATH) || !bossThere ||
            (pBoss->GetVictim() != me && !me->IsWithinDist(pBoss, PB_KITE_BACK_CLEARANCE))))

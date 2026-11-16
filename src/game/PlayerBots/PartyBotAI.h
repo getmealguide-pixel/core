@@ -30,7 +30,7 @@ enum PartyBotBlock : uint8
     PB_BLOCK_ORB,          // Razorgore orb job
     PB_BLOCK_LEADER_AWAY,  // leader in a battleground or on a taxi
     PB_BLOCK_SURVIVAL,     // potion, healthstone, mana gem, bandage
-    PB_BLOCK_CONSUMES,     // flask, elixirs
+    PB_BLOCK_CONSUMES,     // flask
     PB_BLOCK_FIRE,         // walks out of ground fire
     PB_BLOCK_KITE,
     PB_BLOCK_SPOT_PULL,
@@ -747,7 +747,7 @@ public:
     bool UseSupplyItem(uint32 itemId, char const* why);
     bool UseManaPotion();
     // 23 (user 2026-11-15): raid consumables. Mode per leader: auto (= full in Blackwing Lair only), full,
-    // noflask, off. Flasks + elixirs go on at boss go or the order; Greater Fire Protection Potion in boss fights.
+    // noflask, off. Flasks go on at boss go or the order; protection potions in boss fights (no elixirs: user rules).
     static void SetConsumeMode(ObjectGuid leaderGuid, uint8 mode);
     static uint8 GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId);
     void QueueConsumes(char const* why);
@@ -761,7 +761,7 @@ public:
     ObjectGuid m_healJobBossGuid;
     uint32 m_tankDistNoPlaceTime = 0;
     bool m_aggroRunToMt = false;                  // 23: melee with the boss's aggro runs to spot mt
-    std::vector<uint32> m_consumeQueue;           // items still to use (flask, elixirs)
+    std::vector<uint32> m_consumeQueue;           // items still to use (flask)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);
     void EndBandage();
