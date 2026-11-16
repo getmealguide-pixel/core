@@ -11365,7 +11365,8 @@ bool PartyBotAI::UpdateStackHide()
     else if (m_hiding)
     {
         char const* end = !myStacks ? "debuff gone" : targeted ? "the boss attacks it" :
-            WorldTimer::getMSTimeDiffToNow(m_hideStartMs) > PB_HIDE_MAX_MS ? "45 s, debuff still on" : nullptr;
+            WorldTimer::getMSTimeDiffToNow(m_hideStartMs) > PB_HIDE_MAX_MS ? "45 s, debuff still on" :
+            m_role == ROLE_TANK && !OtherTankReady(me) ? "no other tank ready to taunt" : nullptr;
         if (end)
         {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: back to the fight (%s, %.1f s away, %u stacks)", me->GetName(), end,
@@ -11378,6 +11379,16 @@ bool PartyBotAI::UpdateStackHide()
     {
         if (!pullHide && (!myStacks || targeted || !me->IsInCombat() || myStacks < (m_role == ROLE_HEALER ? healerStacks : stacks)))
             return false;
+        // 28 stage 4 (self-test 15:10:55: every off-tank was hiding at the first Wing Buffet, nobody taunted): a tank hides
+        // only while another tank (not the one he hits) stays ready to taunt.
+        if (m_role == ROLE_TANK && !pullHide && !OtherTankReady(me))
+        {
+            if (!m_hideTankStayLogged)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %u stacks, but no other tank is ready to taunt: stays", me->GetName(), myStacks);
+            m_hideTankStayLogged = true;
+            return false;
+        }
+        m_hideTankStayLogged = false;
         m_hideForPull = pullHide;
         // 27 (Firemaw test 01:20: healers held back by a "half the healers" cap took 12-15 stacks and died first):
         // no cap; hidden healers keep healing from the hide spot (below).
@@ -11457,6 +11468,29 @@ bool PartyBotAI::UpdateStackHide()
     return true;
 }
 
+// 28 stage 4: another live tank bot (not pExcept, not the boss's target) is in melee reach of the boss, not hiding,
+// with a taunt ready. No boss fighting = true (nothing to keep ready for).
+bool PartyBotAI::OtherTankReady(Player const* pExcept) const
+{
+    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    if (!pBoss || !pBoss->IsInCombat())
+        return true;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return true;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || pMember == pExcept || pMember == pBoss->GetVictim() || !pMember->IsAlive() || !pMember->IsInMap(me))
+            continue;
+        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+        if (pAI && pAI->m_role == ROLE_TANK && !pAI->m_hiding && pMember->CanReachWithMeleeAutoAttack(pBoss) &&
+            pAI->HasTauntReady(pBoss))
+            return true;
+    }
+    return false;
+}
+
 bool PartyBotAI::HasTauntReady(Unit* pEnemy) const
 {
     for (auto const& pSpell : m_spellListTaunt)
@@ -11476,12 +11510,14 @@ bool PartyBotAI::HasTauntReady(Unit* pEnemy) const
 // that tank; the first 3 raid-side healers (role number) start a main heal on it, sized for the hit, which lands just
 // after it and is not cancelled as wasted. Once per cast per bot.
 #define PB_BURST_PREP_MS 3000
-#define PB_BURST_HEALERS 3
+#define PB_BURST_HEALERS 2   // self-test 15:10: 3 pre-heals put a healer's threat above a fresh tank's
 bool PartyBotAI::UpdateBurstPrep()
 {
     if (!me->IsAlive() || !me->IsInCombat() || (m_role != ROLE_TANK && m_role != ROLE_HEALER) || !HasBossBurst(m_leaderGuid))
         return false;
-    if (m_burstPrepMs && WorldTimer::getMSTimeDiffToNow(m_burstPrepMs) < PB_BURST_PREP_MS)
+    // Healers act once per cast; the tank retries during the cast (its global cooldown blocks potions, self-test 15:10).
+    bool const sameCast = m_burstPrepMs && WorldTimer::getMSTimeDiffToNow(m_burstPrepMs) < PB_BURST_PREP_MS;
+    if (sameCast && (m_role != ROLE_TANK || (m_burstPotionDone && m_burstCooldownDone)))
         return false;
     Creature* pBoss = FindWorldBossNear(me, 60.0f);
     if (!pBoss || !pBoss->IsInCombat())
@@ -11492,26 +11528,50 @@ bool PartyBotAI::UpdateBurstPrep()
     Unit* pTank = pBoss->GetVictim();
     if (!pTank || !pTank->IsAlive())
         return false;
-    m_burstPrepMs = WorldTimer::getMSTime();
+    if (!sameCast)
+    {
+        m_burstPrepMs = WorldTimer::getMSTime();
+        m_burstPotionDone = m_burstCooldownDone = false;
+    }
     SpellEntry const* pBurst = pCast->m_spellInfo;
     bool const fire = pBurst->School == SPELL_SCHOOL_FIRE;
 
     if (m_role == ROLE_TANK)
     {
         if (pTank != me)
+        {
+            m_burstPotionDone = m_burstCooldownDone = true;
             return false;
-        std::string done;
-        if (fire && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "before the boss's fire burst"))
-            done += "Greater Fire Protection Potion";
-        SpellEntry const* pCooldown = me->GetHealthPercent() < 70.0f && m_spells.warrior.pShieldWall &&
-            CanTryToCastSpell(me, m_spells.warrior.pShieldWall) ? m_spells.warrior.pShieldWall :
-            me->GetHealthPercent() < 50.0f && m_spells.warrior.pLastStand && CanTryToCastSpell(me, m_spells.warrior.pLastStand) ?
-            m_spells.warrior.pLastStand : nullptr;
-        if (pCooldown && DoCastSpell(me, pCooldown) == SPELL_CAST_OK)
-            done += (done.empty() ? "" : ", ") + pCooldown->SpellName[0];
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: %s casts %s on it (health %.0f%%): %s", me->GetName(),
-            GetLogName(pBoss).c_str(), pBurst->SpellName[0].c_str(), me->GetHealthPercent(), done.empty() ? "nothing ready" : done.c_str());
-        return !done.empty();
+        }
+        if (!m_burstPotionDone)
+        {
+            if (!fire || me->HasAura(PB_SPELL_FIRE_PROTECTION))
+                m_burstPotionDone = true; // nothing to drink (not fire, shield up); a cooldown just fails below
+            else if (UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "before the boss's fire burst"))
+            {
+                m_burstPotionDone = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: Greater Fire Protection Potion before %s (health %.0f%%)",
+                    me->GetName(), pBurst->SpellName[0].c_str(), me->GetHealthPercent());
+                return true;
+            }
+        }
+        if (!m_burstCooldownDone)
+        {
+            SpellEntry const* pCooldown = me->GetHealthPercent() < 70.0f && m_spells.warrior.pShieldWall &&
+                me->IsSpellReady(m_spells.warrior.pShieldWall) ? m_spells.warrior.pShieldWall :
+                me->GetHealthPercent() < 50.0f && m_spells.warrior.pLastStand && me->IsSpellReady(m_spells.warrior.pLastStand) ?
+                m_spells.warrior.pLastStand : nullptr;
+            if (!pCooldown)
+                m_burstCooldownDone = true;
+            else if (CanTryToCastSpell(me, pCooldown) && DoCastSpell(me, pCooldown) == SPELL_CAST_OK)
+            {
+                m_burstCooldownDone = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: %s before %s (health %.0f%%)", me->GetName(),
+                    pCooldown->SpellName[0].c_str(), pBurst->SpellName[0].c_str(), me->GetHealthPercent());
+                return true;
+            }
+        }
+        return false;
     }
 
     // Healers (not the melee side): the first priest shields, the first PB_BURST_HEALERS pre-heal.

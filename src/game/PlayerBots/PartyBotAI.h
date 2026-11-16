@@ -618,6 +618,7 @@ public:
     bool HasTauntReady(Unit* pEnemy) const;
     bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals
     uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
+    bool m_burstPotionDone = false, m_burstCooldownDone = false; // 28 stage 4: tank, this cast
     ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
     uint32 m_burstHealUntilMs = 0;
     bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"
@@ -627,6 +628,8 @@ public:
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;
     bool m_hideArrived = false;
+    bool m_hideTankStayLogged = false;            // 28 stage 4: "stays, no other tank ready" logged
+    bool OtherTankReady(Player const* pExcept) const; // 28 stage 4: a tank (not pExcept, not the one he hits) can taunt now
     bool m_hidePointSet = false;                  // 28 stage 4: hiding at a point near the hide spot the boss cannot see now
     float m_hidePointX = 0.0f, m_hidePointY = 0.0f, m_hidePointZ = 0.0f;
     uint32 m_hideSightCheckMs = 0;                // 28 stage 4: last "does he see me" check while hiding
