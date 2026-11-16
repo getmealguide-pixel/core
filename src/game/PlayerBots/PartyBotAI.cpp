@@ -1643,6 +1643,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
     UpdateBombWalk();
 
+    // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
+    if (UpdateBurstPrep())
+        return;
     // 27: taunt swap (before the off-tank waits/holds below) and hiding from a stacking debuff.
     if (UpdateTauntSwap())
         return;
@@ -3790,8 +3793,10 @@ bool PartyBotAI::UpdateSurvival()
     }
 
     // 23: Greater Fire Protection Potion in a boss fight when the consumables are on (its shield gone).
+    // 28 stage 4: with a burst line, tanks keep it for the burst (UpdateBurstPrep; Flame Buffet ate it in seconds).
     if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) &&
-        HasActiveBossProfile(m_leaderGuid) && UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
+        HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
+        UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
         return true;
     }
@@ -5522,6 +5527,9 @@ bool PartyBotAI::IsHealCastWasted(Spell const* pSpell) const
         return false;
     Unit* pTarget = me->GetMap()->GetUnit(pSpell->m_targets.getUnitTargetGuid());
     if (!pTarget)
+        return false;
+    // 28 stage 4: a pre-heal for a burst lands after the hit: never cancelled.
+    if (pTarget->GetObjectGuid() == m_burstHealGuid && int32(m_burstHealUntilMs - WorldTimer::getMSTime()) > 0)
         return false;
     if (pTarget->GetHealth() == pTarget->GetMaxHealth())
         return true;
@@ -7279,6 +7287,16 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("hide needs <aura spell> <stacks 1-100> [healer <stacks>], e.g. hide 23341 8 healer 10");
         }
+        else if (key == "burst")
+        {
+            // 28 stage 4: burst <spell> ..: the boss's big hits on his tank (Firemaw Shadow Flame 22539).
+            uint32 spell = 0;
+            while (in >> spell)
+                if (spell)
+                    profile.burstSpells.push_back(spell);
+            if (profile.burstSpells.empty())
+                problem("burst needs the boss spell, e.g. burst 22539");
+        }
         else if (key == "tankswap")
         {
             uint32 spell = 0;
@@ -7495,6 +7513,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# tankswap <spell>: when the boss's spell lands on the tank he hits, the next tank (MT, OT1, OT2, ..., in\n"
             "#   melee, taunt ready, not hiding) taunts him; tanks keep their own spots (no move to spot mt).\n"
             "# healwait <s>: on a tank pull healers wait only <s> seconds (no line: the whole pull timer).\n"
+            "# burst <spell> ..: the boss's big hits on his tank. When he starts casting one: that tank drinks a fire protection\n"
+            "#   potion (fire spell) and uses Shield Wall/Last Stand when low, a priest shields it, 3 healers pre-heal it.\n"
             "# spot boss: where the boss stands in the fight. The tank he hits keeps him there and stands on spot mt, so his\n"
             "#   nose (breath, cleave) points from spot boss toward spot mt; spot mt must be next to spot boss.\n"
             "# resetdata <type> <value>: instance data .partybot boss reset sets before the boss respawns (one per line).\n"
@@ -7541,6 +7561,13 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "hide " << profile.hideAura << ' ' << uint32(profile.hideStacks) << " healer " << uint32(profile.hideHealerStacks) << '\n';
     if (profile.swapSpell)
         file << "tankswap " << profile.swapSpell << '\n';
+    if (!profile.burstSpells.empty())
+    {
+        file << "burst";
+        for (uint32 spell : profile.burstSpells)
+            file << ' ' << spell;
+        file << '\n';
+    }
     if (profile.healWaitSeconds > 0)
         file << "healwait " << profile.healWaitSeconds << '\n';
     if (!profile.killOrder.empty())
@@ -7866,6 +7893,21 @@ std::vector<std::string> PartyBotAI::GetBossHealMelee(ObjectGuid leaderGuid)
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
     return itr == s_activeBoss.end() ? std::vector<std::string>() : itr->second.healMelee;
+}
+
+bool PartyBotAI::IsBossBurstSpell(ObjectGuid leaderGuid, uint32 spellId)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() &&
+        std::find(itr->second.burstSpells.begin(), itr->second.burstSpells.end(), spellId) != itr->second.burstSpells.end();
+}
+
+bool PartyBotAI::HasBossBurst(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() && !itr->second.burstSpells.empty();
 }
 
 uint32 PartyBotAI::GetBossSwapSpell(ObjectGuid leaderGuid)
@@ -11263,6 +11305,7 @@ static PartyBotSpot const* FindHideSpot(std::vector<PartyBotSpot> const& spots, 
 }
 #define PB_SWAP_WINDOW_MS 4000       // 27: the next tank taunts within this long after the swap spell hit
 #define PB_SWAP_CAST_ONCE_MS 3000    // 28 stage 4: one swap announcement per boss cast
+#define PB_TAUNT_OFF_PCT 30.0f       // 28 stage 4: the tank he hits below this calls the next tank (taunt off)
 
 // 27 (Firemaw Flame Buffet: every 2-3 s to everyone in his sight, +150 fire damage taken per stack, 20 s):
 // profile "hide <aura> <stacks> healer <stacks>". A bot with that many stacks walks to spot "hide", stands
@@ -11426,6 +11469,90 @@ bool PartyBotAI::HasTauntReady(Unit* pEnemy) const
 // When the spell hits the tank the boss is hitting, the next tank in slot order after it (MT, OT1, OT2, ...;
 // alive, not hiding, in melee reach of the boss, taunt ready) taunts within PB_SWAP_WINDOW_MS. Every tank
 // bot computes the same order; only the first one taunts. Done once another tank has him.
+// 28 stage 4 (user 2026-11-16 Firemaw: tanks died to Shadow Flame + melee; "no fire protection potion, no priest shield,
+// no Last Stand, no Shield Wall, no taunt off?"): plan line "burst <spell>". When the boss STARTS casting it (Shadow
+// Flame: 2 s cast, fire): the tank he hits drinks a Greater Fire Protection Potion (fire spell, its shield not up) and
+// uses Shield Wall below 70% health or Last Stand below 50%; the first priest (class number, not melee side) shields
+// that tank; the first 3 raid-side healers (role number) start a main heal on it, sized for the hit, which lands just
+// after it and is not cancelled as wasted. Once per cast per bot.
+#define PB_BURST_PREP_MS 3000
+#define PB_BURST_HEALERS 3
+bool PartyBotAI::UpdateBurstPrep()
+{
+    if (!me->IsAlive() || !me->IsInCombat() || (m_role != ROLE_TANK && m_role != ROLE_HEALER) || !HasBossBurst(m_leaderGuid))
+        return false;
+    if (m_burstPrepMs && WorldTimer::getMSTimeDiffToNow(m_burstPrepMs) < PB_BURST_PREP_MS)
+        return false;
+    Creature* pBoss = FindWorldBossNear(me, 60.0f);
+    if (!pBoss || !pBoss->IsInCombat())
+        return false;
+    Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!pCast || !IsBossBurstSpell(m_leaderGuid, pCast->m_spellInfo->Id))
+        return false;
+    Unit* pTank = pBoss->GetVictim();
+    if (!pTank || !pTank->IsAlive())
+        return false;
+    m_burstPrepMs = WorldTimer::getMSTime();
+    SpellEntry const* pBurst = pCast->m_spellInfo;
+    bool const fire = pBurst->School == SPELL_SCHOOL_FIRE;
+
+    if (m_role == ROLE_TANK)
+    {
+        if (pTank != me)
+            return false;
+        std::string done;
+        if (fire && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "before the boss's fire burst"))
+            done += "Greater Fire Protection Potion";
+        SpellEntry const* pCooldown = me->GetHealthPercent() < 70.0f && m_spells.warrior.pShieldWall &&
+            CanTryToCastSpell(me, m_spells.warrior.pShieldWall) ? m_spells.warrior.pShieldWall :
+            me->GetHealthPercent() < 50.0f && m_spells.warrior.pLastStand && CanTryToCastSpell(me, m_spells.warrior.pLastStand) ?
+            m_spells.warrior.pLastStand : nullptr;
+        if (pCooldown && DoCastSpell(me, pCooldown) == SPELL_CAST_OK)
+            done += (done.empty() ? "" : ", ") + pCooldown->SpellName[0];
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: %s casts %s on it (health %.0f%%): %s", me->GetName(),
+            GetLogName(pBoss).c_str(), pBurst->SpellName[0].c_str(), me->GetHealthPercent(), done.empty() ? "nothing ready" : done.c_str());
+        return !done.empty();
+    }
+
+    // Healers (not the melee side): the first priest shields, the first PB_BURST_HEALERS pre-heal.
+    if (IsMeleeHealer() || !me->IsWithinDist(pTank, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pTank) || m_hiding)
+        return false;
+    uint32 healersBefore = 0, priestsBefore = 0;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->IsAlive() && pMember->GetGUIDLow() < me->GetGUIDLow())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_role == ROLE_HEALER && !pAI->IsMeleeHealer() && !pAI->m_hiding &&
+                            pMember->IsWithinDist(pTank, HEAL_TARGET_RANGE) && pMember->IsWithinLOSInMap(pTank))
+                        {
+                            ++healersBefore;
+                            if (pMember->GetClass() == CLASS_PRIEST)
+                                ++priestsBefore;
+                        }
+    if (me->GetClass() == CLASS_PRIEST && !priestsBefore && m_spells.priest.pPowerWordShield &&
+        !pTank->HasAura(6788) && CanTryToCastSpell(pTank, m_spells.priest.pPowerWordShield) &&
+        DoCastSpell(pTank, m_spells.priest.pPowerWordShield) == SPELL_CAST_OK)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: Power Word: Shield on %s before %s", me->GetName(), pTank->GetName(),
+            pBurst->SpellName[0].c_str());
+        return true;
+    }
+    if (healersBefore >= PB_BURST_HEALERS || me->IsNonMeleeSpellCasted(false))
+        return false;
+    int32 const expected = std::max(GetHealNeed(pTank), int32(pBurst->EffectBasePoints[0] + 1));
+    m_burstHealGuid = pTank->GetObjectGuid();
+    m_burstHealUntilMs = WorldTimer::getMSTime() + 5000;
+    if (CastMainHeal(pTank, expected))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: pre-heal on %s before %s (%d expected)", me->GetName(), pTank->GetName(),
+            pBurst->SpellName[0].c_str(), expected);
+        return true;
+    }
+    m_burstHealGuid.Clear();
+    return false;
+}
+
 bool PartyBotAI::UpdateTauntSwap()
 {
     if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !GetBossSwapSpell(m_leaderGuid))
@@ -11440,6 +11567,17 @@ bool PartyBotAI::UpdateTauntSwap()
     // per Wing Buffet. One announcement per boss per PB_SWAP_CAST_ONCE_MS.
     static std::map<ObjectGuid, uint32> s_swapCastAnnounced;
     uint32 const swapSpell = GetBossSwapSpell(m_leaderGuid);
+    // 28 stage 4 (user: "taunt off"): the tank he hits below PB_TAUNT_OFF_PCT health calls the next tank (once per 6 s).
+    if (me->GetHealthPercent() < PB_TAUNT_OFF_PCT && (!m_swapHitMs || WorldTimer::getMSTimeDiffToNow(m_swapHitMs) > 6000))
+        for (Unit* pAttacker : me->GetAttackers())
+            if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
+            {
+                m_swapHitMs = WorldTimer::getMSTime();
+                m_swapBossGuid = pAttacker->GetObjectGuid();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: low health (%.0f%%) under %s: the next tank taunts it off",
+                    me->GetName(), me->GetHealthPercent(), GetLogName(pAttacker).c_str());
+                break;
+            }
     for (Unit* pAttacker : me->GetAttackers())
         if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             if (Spell const* pCast = pAttacker->GetCurrentSpell(CURRENT_GENERIC_SPELL))

@@ -244,6 +244,7 @@ struct PartyBotBossProfile
     uint32 hideAura = 0;                  // 27: "hide <aura> <stacks> healer <stacks>": at that many stacks a bot
     uint8 hideStacks = 0;                 //     walks to spot "hide" (out of the boss's sight) until the aura is gone
     uint8 hideHealerStacks = 0;
+    std::vector<uint32> burstSpells;      // 28 stage 4: "burst <spell> ..": the boss's big hit on the tank (cast start = prepare)
     uint32 swapSpell = 0;                 // 27: "tankswap <spell>": after the boss's spell lands on its tank the
                                           //     next tank taunts (MT, OT1, OT2, ...); tanks keep their own spots
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
@@ -509,6 +510,8 @@ public:
     static uint32 GetBossEggWait(ObjectGuid leaderGuid);   // 25
     static bool GetBossHide(ObjectGuid leaderGuid, uint32& aura, uint8& stacks, uint8& healerStacks); // 27
     static std::vector<std::string> GetBossHealMelee(ObjectGuid leaderGuid); // 28 stage 4: active plan's healgroup melee
+    static bool IsBossBurstSpell(ObjectGuid leaderGuid, uint32 spellId);     // 28 stage 4: plan line burst
+    static bool HasBossBurst(ObjectGuid leaderGuid);
     static uint32 GetBossSwapSpell(ObjectGuid leaderGuid); // 27
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
@@ -613,6 +616,10 @@ public:
     bool UpdateStackHide();                      // true while walking to / standing on spot hide
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
+    bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals
+    uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
+    ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
+    uint32 m_burstHealUntilMs = 0;
     bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"
     uint32 m_bossSpotCheckMs = 0;                 // 28 stage 4: last check
     bool m_bossSpotDrag = false;                  // 28 stage 4: dragging him back to spot "boss" (hold point moved)
