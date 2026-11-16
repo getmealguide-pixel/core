@@ -630,9 +630,6 @@ public:
     bool m_hideArrived = false;
     bool m_hideTankStayLogged = false;            // 28 stage 4: "stays, no other tank ready" logged
     bool OtherTankReady(Player const* pExcept) const; // 28 stage 4: a tank (not pExcept, not the one he hits) can taunt now
-    bool m_hidePointSet = false;                  // 28 stage 4: hiding at a point near the hide spot the boss cannot see now
-    float m_hidePointX = 0.0f, m_hidePointY = 0.0f, m_hidePointZ = 0.0f;
-    uint32 m_hideSightCheckMs = 0;                // 28 stage 4: last "does he see me" check while hiding
     bool m_hideSpotMissingLogged = false;
     ObjectGuid m_swapBossGuid;                   // boss whose swap spell hit this tank last
     mutable uint32 m_swapHitMs = 0;              // when (0 = none or taunted already; others taunt within PB_SWAP_WINDOW_MS)
