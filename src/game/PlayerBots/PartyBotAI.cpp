@@ -11349,6 +11349,7 @@ bool PartyBotAI::UpdateStackHide()
         }
         m_hiding = true;
         m_hideArrived = false;
+        m_hidePointSet = false;
         m_hideStartMs = WorldTimer::getMSTime();
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %s, walks to spot hide (%.1f yd)", me->GetName(),
             pullHide ? "pull timer" : (std::to_string(myStacks) + " stacks of " + pHolder->GetSpellProto()->SpellName[0]).c_str(),
@@ -11366,7 +11367,39 @@ bool PartyBotAI::UpdateStackHide()
         m_hiding = false;
         return false;
     }
-    if (WalkToPoint(me, pSpot->x, pSpot->y, pSpot->z) && !m_hideArrived)
+    // 28 stage 4 (self-test 15:00-15:01: the hide spot hid at arrival, but Firemaw drifted during taunt swaps and saw it;
+    // a bot sat 45 s there going from 5 to 16 stacks): once a second, a hiding bot the boss can see from where he stands
+    // NOW moves to the nearest ground near the hide spot (rings of 1.5 yd, up to 15 yd, same floor) he cannot see.
+    if (pHolder && (!m_hideSightCheckMs || WorldTimer::getMSTimeDiffToNow(m_hideSightCheckMs) >= 1000))
+    {
+        m_hideSightCheckMs = WorldTimer::getMSTime();
+        Unit* pCaster = me->GetMap()->GetUnit(pHolder->GetCasterGuid());
+        if (pCaster && pCaster->IsAlive() && me->IsWithinLOSInMap(pCaster))
+        {
+            float ex, ey, ez;
+            pCaster->GetLosCheckPosition(ex, ey, ez);
+            bool found = false;
+            for (float radius = 1.5f; radius <= 15.0f && !found; radius += 1.5f)
+                for (float step = 0.0f; step < 360.0f && !found; step += 20.0f)
+                {
+                    float const a = step * M_PI_F / 180.0f;
+                    float const px = pSpot->x + radius * std::cos(a), py = pSpot->y + radius * std::sin(a);
+                    float const pz = me->GetMap()->GetHeight(px, py, pSpot->z + 3.0f);
+                    if (pz <= INVALID_HEIGHT || std::fabs(pz - pSpot->z) > 3.0f ||
+                        me->GetMap()->isInLineOfSight(ex, ey, ez, px, py, pz + 2.0f))
+                        continue;
+                    found = true;
+                    m_hidePointSet = true;
+                    m_hidePointX = px; m_hidePointY = py; m_hidePointZ = pz;
+                    m_hideArrived = false;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: %s sees it, moves to a point %.1f yd from spot hide he cannot see",
+                        me->GetName(), GetLogName(pCaster).c_str(), radius);
+                }
+        }
+    }
+    float const hx = m_hidePointSet ? m_hidePointX : pSpot->x, hy = m_hidePointSet ? m_hidePointY : pSpot->y,
+        hz = m_hidePointSet ? m_hidePointZ : pSpot->z;
+    if (WalkToPoint(me, hx, hy, hz) && !m_hideArrived)
     {
         m_hideArrived = true;
         if (pHolder)

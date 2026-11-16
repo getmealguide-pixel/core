@@ -620,6 +620,9 @@ public:
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;
     bool m_hideArrived = false;
+    bool m_hidePointSet = false;                  // 28 stage 4: hiding at a point near the hide spot the boss cannot see now
+    float m_hidePointX = 0.0f, m_hidePointY = 0.0f, m_hidePointZ = 0.0f;
+    uint32 m_hideSightCheckMs = 0;                // 28 stage 4: last "does he see me" check while hiding
     bool m_hideSpotMissingLogged = false;
     ObjectGuid m_swapBossGuid;                   // boss whose swap spell hit this tank last
     mutable uint32 m_swapHitMs = 0;              // when (0 = none or taunted already; others taunt within PB_SWAP_WINDOW_MS)
