@@ -1625,6 +1625,16 @@ bool ChatHandler::hasStringAbbr(char const* name, char const* part)
 thread_local WorldSession* ChatHandler::s_captureSession = nullptr;
 thread_local std::string ChatHandler::s_capturedMessage;
 
+bool ChatHandler::ExecuteCommandNow(char const* text)
+{
+    std::vector<char> buffer(text, text + strlen(text) + 1);
+    char* command = buffer.data();
+    if (*command == '.')
+        ++command;
+    ExecuteCommand(command);
+    return m_lastCommandOk;
+}
+
 void ChatHandler::SendSysMessage(char const* str)
 {
     if (s_captureSession && s_captureSession == m_session)

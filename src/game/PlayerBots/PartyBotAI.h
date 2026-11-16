@@ -965,6 +965,10 @@ public:
     bool m_spotPullTank = false;                 // a tank pulls (pulled by being seen; takes the boss on its spot)
     uint32 m_spotPullArriveTime = 0;             // reached the pull spot (ms)
     bool m_spotPullReached = false;              // tank: the boss reached it in melee (logged)
+    uint32 m_spotPullDistMs = 0;                 // 28 stage 4: last distance sample (ms; 0 = none)
+    float m_spotPullDist = 0.0f;                 // 28 stage 4: boss distance at that sample
+    bool m_spotPullApproaching = false;          // 28 stage 4: he came closer since the sample before
+    bool UpdateTankPullShot(Unit* pBoss, float sinceStart); // 28 stage 4: wait on the pull spot, shoot when he comes
     ObjectGuid m_stepBackFailGuid;               // B7: "no safe spot" logged once for this target
     ObjectGuid m_ccIdleLoggedGuid;               // CC mark not fighting yet, no pull order (logged once)
     ObjectGuid m_ccFailGuid;                     // last failed CC cast: target and result (logged once)

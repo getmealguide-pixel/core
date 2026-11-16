@@ -197,6 +197,7 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
 }
 
 static void UpdateBossProfiles(uint32 diff);
+static void UpdateSelfTest(uint32 diff); // 28 stage 4: boss plan self-test (selftest_request.txt)
 
 std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
 {
@@ -215,6 +216,7 @@ void PlayerBotMgr::Update(uint32 diff)
     PartyBotAI::UpdateSpotRunRecordings();
     // 22: boss profiles (activation near a boss, boss death, boss go after the sweep).
     UpdateBossProfiles(diff);
+    UpdateSelfTest(diff);
 
     // Temporary bots.
     std::map<uint32, uint32>::iterator it;
@@ -4387,7 +4389,8 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             return false;
         }
         pState->goSweep = false;
-        // 23: raid consumables (flask + elixirs; auto = Blackwing Lair only).
+        // 23: raid consumables (flask + elixirs; auto = Blackwing Lair only). 28 stage 4: normally already taken at Get in
+        // position (buffs present = skipped); the pulling bot drops its queue when its pull starts (no potions before it).
         for (auto const& bot : GetLeaderBots(pPlayer))
             bot.second->QueueConsumes("boss go");
         // 23: healer jobs from the profile's heal line (tank: priests first; bomb: druids first; rest raid).
@@ -4720,6 +4723,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     }
     PlanReply(pLeader, "BP~setdone~" + std::to_string(plan.mapId) + "~" + plan.name);
 }
+
+// 28 stage 4: the last guided step result per leader (ok, sentence), for the self-test.
+static std::map<ObjectGuid, std::pair<bool, std::string>> s_lastStepResult;
 
 // 28 stage 4 guided steps: what a plan step runs: "action" (an action line of the plan, same label), "raid" (Add Raid),
 // "spots" (every plan spot saved), "prepare" (Get in position); "unknown" otherwise.
@@ -5293,6 +5299,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             std::replace(text.begin(), text.end(), '\n', ' ');
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s step %u: %s%s", pPlayer->GetName(), title.c_str(), index,
                 ok ? "done" : "NOT DONE: ", ok ? "" : text.c_str());
+            s_lastStepResult[leaderGuid] = { ok, text }; // 28 stage 4: read by the self-test
             PlanReply(pPlayer, prefix + (ok ? "ok~" : "fail~") + text);
         };
         if (index < 1 || index > plan.steps.size())
@@ -5355,10 +5362,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 step.c_str(), command.c_str());
             std::vector<char> text(command.begin(), command.end());
             text.push_back(0);
+            WorldSession* const outerCapture = s_captureSession;
             s_captureSession = pSession;
             s_capturedMessage.clear();
             ExecuteCommand(text.data());
-            s_captureSession = nullptr;
+            s_captureSession = outerCapture;
             if (!LastCommandOk() && !hadBots)
             {
                 answer(false, s_capturedMessage.empty() ? "." + command + " did not work." : s_capturedMessage);
@@ -5499,6 +5507,13 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 ++onFight;
         }
         stateItr->second.prepare = true;
+        // 28 stage 4 (user: no potions or preparing at the pull): gear swap and flasks/elixirs happen here, before Boss Go.
+        std::string const gear = ApplyProfileGear(pPlayer, stateItr->second);
+        if (!gear.empty())
+            PlanReply(pPlayer, gear);
+        for (auto const& bot : GetLeaderBots(pPlayer))
+            if (bot.first->IsAlive())
+                bot.second->QueueConsumes("get in position");
         SendPlanPhase(pPlayer, mapId, planName, "prepare");
         PlanReply(pPlayer, "Get in position: " + std::to_string(onPrepare) + " bot(s) to prepare spots, " + std::to_string(onFight) +
             " to fight spots (no prepare spot)" + (without.empty() ? "." : "; no spot at all (follow): " + without + "."));
@@ -6186,4 +6201,240 @@ bool ChatHandler::HandleBattleBotShowAllPathsCommand(char* args)
 
     PSendSysMessage("Showing %u paths for battleground.", id);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 28 stage 4 (CLAUDE.md rule 4, user 2026-11-16): self-test of a boss plan with no player online. Trigger: a file
+// selftest_request.txt in the server folder with "<leader name> <map> <plan>" (e.g. "Raidtester 469 firemaw"). The leader's
+// account must be offline. The server logs the leader in as a bot (no client), runs the plan's guided steps exactly like
+// the panel buttons (Boss Go repeated while the boss is not near yet), puts the leader in GM mode after Boss Go (a passive
+// leader is no target), waits for the fight to end (kill, wipe or timeout), writes [SelfTest] lines + selftest_result.txt,
+// removes the bots and logs the leader out. The [Fight] report of the fight is in PlayerBots.log as usual.
+#define PB_SELFTEST_FILE "selftest_request.txt"
+#define PB_SELFTEST_RESULT "selftest_result.txt"
+#define PB_SELFTEST_GO_MS (6 * MINUTE * IN_MILLISECONDS)     // Boss Go retried this long (patrol)
+#define PB_SELFTEST_PULL_MS (7 * MINUTE * IN_MILLISECONDS)   // after Boss Go: the boss must fight within this
+#define PB_SELFTEST_FIGHT_MS (15 * MINUTE * IN_MILLISECONDS) // fight longer than this = timeout
+
+enum SelfTestPhase : uint8 { PB_ST_IDLE, PB_ST_LOGIN, PB_ST_STEPS, PB_ST_PULL, PB_ST_FIGHT, PB_ST_REPORT, PB_ST_LOGOUT };
+
+struct SelfTestState
+{
+    SelfTestPhase phase = PB_ST_IDLE;
+    std::string leaderName, plan;
+    uint32 mapId = 0;
+    uint32 leaderLow = 0;
+    uint32 phaseStart = 0, nextAction = 0, pollTimer = 0;
+    uint32 step = 0;              // next step (1-based)
+    uint32 goStart = 0;           // first Boss Go try
+    uint32 fightStart = 0, quietSince = 0;
+    uint32 botsAtStart = 0, minAlive = 0;
+    std::vector<std::string> lines; // result lines
+};
+static SelfTestState s_selfTest;
+
+static void SelfTestLine(std::string const& text)
+{
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfTest] %s", text.c_str());
+    s_selfTest.lines.push_back(text);
+}
+
+static void SelfTestEnd(char const* result)
+{
+    SelfTestLine(std::string("RESULT: ") + result);
+    s_selfTest.phase = PB_ST_REPORT;
+    s_selfTest.phaseStart = WorldTimer::getMSTime();
+}
+
+static bool SelfTestCommand(Player* pLeader, std::string const& command)
+{
+    ChatHandler handler(pLeader->GetSession());
+    bool const ok = handler.ExecuteCommandNow(command.c_str());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfTest] %s -> %s", command.c_str(), ok ? "ok" : "failed");
+    return ok;
+}
+
+static void UpdateSelfTest(uint32 diff)
+{
+    SelfTestState& st = s_selfTest;
+    st.pollTimer += diff;
+    if (st.pollTimer < 500)
+        return;
+    st.pollTimer = 0;
+    uint32 const now = WorldTimer::getMSTime();
+
+    if (st.phase == PB_ST_IDLE)
+    {
+        FILE* pFile = fopen(PB_SELFTEST_FILE, "r");
+        if (!pFile)
+            return;
+        char line[256] = {};
+        if (!fgets(line, sizeof(line), pFile))
+            line[0] = 0;
+        fclose(pFile);
+        remove(PB_SELFTEST_FILE);
+        std::istringstream in(line);
+        st = SelfTestState();
+        in >> st.leaderName >> st.mapId >> st.plan;
+        st.plan = ToLowerText(st.plan);
+        SelfTestLine("request: leader " + st.leaderName + ", plan " + std::to_string(st.mapId) + " " + st.plan);
+        ObjectGuid const guid = sObjectMgr.GetPlayerGuidByName(st.leaderName);
+        PartyBotBossProfile profile;
+        std::string problems;
+        if (guid.IsEmpty())
+            return SelfTestEnd("no character with that name");
+        if (!PartyBotAI::LoadBossProfile(st.mapId, st.plan, profile, problems) || profile.steps.empty())
+            return SelfTestEnd("plan missing or without step lines");
+        st.leaderLow = guid.GetCounter();
+        if (!sPlayerBotMgr.AddBot(st.leaderLow, false, new PlayerBotAI()))
+            return SelfTestEnd("leader could not log in (is its account online? log out first)");
+        st.phase = PB_ST_LOGIN;
+        st.phaseStart = now;
+        return;
+    }
+
+    Player* pLeader = ObjectAccessor::FindPlayerNotInWorld(ObjectGuid(HIGHGUID_PLAYER, st.leaderLow));
+    if (pLeader && !pLeader->IsInWorld())
+        pLeader = nullptr;
+
+    switch (st.phase)
+    {
+        case PB_ST_LOGIN:
+            if (pLeader && !pLeader->IsBeingTeleported())
+            {
+                SelfTestLine("leader " + st.leaderName + " is in the world (map " + std::to_string(pLeader->GetMapId()) + ")");
+                st.phase = PB_ST_STEPS;
+                st.step = 1;
+                st.nextAction = now + 3000;
+            }
+            else if (WorldTimer::getMSTimeDiff(st.phaseStart, now) > 60000)
+                SelfTestEnd("leader did not get into the world within 60 s");
+            return;
+        case PB_ST_STEPS:
+        {
+            if (!pLeader)
+                return SelfTestEnd("leader left the world during the steps");
+            if (WorldTimer::getMSTimeDiff(st.nextAction, now) > 0x80000000 || pLeader->IsBeingTeleported())
+                return; // not yet
+            PartyBotBossProfile profile;
+            std::string problems;
+            if (!PartyBotAI::LoadBossProfile(st.mapId, st.plan, profile, problems) || st.step > profile.steps.size())
+                return SelfTestEnd("plan changed during the test");
+            std::string const label = profile.steps[st.step - 1];
+            std::string const kind = PlanStepKind(profile, label);
+            s_lastStepResult.erase(pLeader->GetObjectGuid());
+            SelfTestCommand(pLeader, ".partybot plan step " + std::to_string(st.mapId) + " " + st.plan + " " + std::to_string(st.step));
+            auto const result = s_lastStepResult.find(pLeader->GetObjectGuid());
+            bool const ok = result != s_lastStepResult.end() && result->second.first;
+            std::string const text = result != s_lastStepResult.end() ? result->second.second : "no answer";
+            bool const last = st.step == profile.steps.size();
+            if (!ok && last)
+            {
+                // Boss Go: repeated while the boss has not come near (patrol).
+                if (!st.goStart)
+                    st.goStart = now;
+                if (WorldTimer::getMSTimeDiff(st.goStart, now) > PB_SELFTEST_GO_MS)
+                    return SelfTestEnd(("step " + label + " never worked: " + text).c_str());
+                st.nextAction = now + 3000;
+                return;
+            }
+            SelfTestLine("step " + std::to_string(st.step) + " " + label + ": " + (ok ? "done" : "NOT DONE (" + text + ")"));
+            if (!ok && kind != "spots")
+                return SelfTestEnd(("step " + label + " failed: " + text).c_str());
+            if (!ok)
+                SelfTestLine("FINDING: Spots step refused; the test goes on with the spots as saved");
+            if (last)
+            {
+                SelfTestCommand(pLeader, ".gm on"); // the passive leader is no target
+                st.phase = PB_ST_PULL;
+                st.phaseStart = now;
+                st.botsAtStart = uint32(GetLeaderBots(pLeader).size());
+                st.minAlive = st.botsAtStart;
+                return;
+            }
+            ++st.step;
+            st.nextAction = now + (kind == "raid" ? 10000 : kind == "prepare" ? 15000 : kind == "action" ? 4000 : 2000);
+            return;
+        }
+        case PB_ST_PULL:
+        case PB_ST_FIGHT:
+        {
+            if (!pLeader)
+                return SelfTestEnd("leader left the world during the fight");
+            PartyBotBossProfile profile;
+            std::string problems;
+            PartyBotAI::LoadBossProfile(st.mapId, st.plan, profile, problems);
+            Creature* pBoss = pLeader->FindNearestCreature(profile.entry, 250.0f, false);
+            uint32 alive = 0;
+            for (auto const& bot : GetLeaderBots(pLeader))
+                if (bot.first->IsAlive())
+                    ++alive;
+            st.minAlive = std::min(st.minAlive, alive);
+            if (st.phase == PB_ST_PULL)
+            {
+                if (pBoss && pBoss->IsInCombat())
+                {
+                    st.phase = PB_ST_FIGHT;
+                    st.fightStart = now;
+                    SelfTestLine("pull: the boss fights " + std::to_string(WorldTimer::getMSTimeDiff(st.phaseStart, now) / 1000) +
+                        " s after Boss Go, on " + (pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody"));
+                }
+                else if (WorldTimer::getMSTimeDiff(st.phaseStart, now) > PB_SELFTEST_PULL_MS)
+                    SelfTestEnd("no pull within 7 min after Boss Go");
+                return;
+            }
+            uint32 const fightSec = WorldTimer::getMSTimeDiff(st.fightStart, now) / 1000;
+            if (!pBoss || !pBoss->IsAlive())
+            {
+                char text[160];
+                snprintf(text, sizeof(text), "KILL in %u s, %u of %u bots alive at the end (lowest %u)", fightSec, alive, st.botsAtStart, st.minAlive);
+                return SelfTestEnd(text);
+            }
+            if (!alive)
+                return SelfTestEnd(("WIPE after " + std::to_string(fightSec) + " s (all bots dead), boss at " +
+                    std::to_string(uint32(pBoss->GetHealthPercent())) + "%").c_str());
+            if (!pBoss->IsInCombat())
+            {
+                if (!st.quietSince)
+                    st.quietSince = now;
+                else if (WorldTimer::getMSTimeDiff(st.quietSince, now) > 10000)
+                    return SelfTestEnd(("RESET after " + std::to_string(fightSec) + " s (boss left the fight), " +
+                        std::to_string(alive) + " bots alive").c_str());
+            }
+            else
+                st.quietSince = 0;
+            if (fightSec * IN_MILLISECONDS > PB_SELFTEST_FIGHT_MS)
+                SelfTestEnd(("TIMEOUT after " + std::to_string(fightSec) + " s, boss at " + std::to_string(uint32(pBoss->GetHealthPercent())) + "%").c_str());
+            return;
+        }
+        case PB_ST_REPORT:
+            // The [Fight] report prints 5 s after the fight; then clean up.
+            if (WorldTimer::getMSTimeDiff(st.phaseStart, now) < 8000)
+                return;
+            if (pLeader)
+            {
+                SelfTestCommand(pLeader, ".partybot remove all");
+                SelfTestCommand(pLeader, ".partybot boss off");
+                SelfTestCommand(pLeader, ".gm off");
+            }
+            if (FILE* pOut = fopen(PB_SELFTEST_RESULT, "w"))
+            {
+                for (auto const& text : st.lines)
+                    fprintf(pOut, "%s\n", text.c_str());
+                fclose(pOut);
+            }
+            st.phase = PB_ST_LOGOUT;
+            st.phaseStart = now;
+            return;
+        case PB_ST_LOGOUT:
+            if (WorldTimer::getMSTimeDiff(st.phaseStart, now) < 3000)
+                return;
+            if (st.leaderLow)
+                sPlayerBotMgr.DeleteBot(st.leaderLow);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfTest] finished, leader logged out");
+            st = SelfTestState();
+            return;
+        default:
+            return;
+    }
 }

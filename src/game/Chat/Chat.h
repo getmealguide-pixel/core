@@ -133,6 +133,8 @@ class ChatHandler
         bool HasSentErrorMessage() { return m_sentErrorMessage;}
         // 28 stage 4 (Boss Planner steps): did the last ExecuteCommand's handler succeed (unknown command = no)?
         bool LastCommandOk() const { return m_lastCommandOk; }
+        // 28 stage 4 (Boss Planner self-test): runs a command at once on this handler (world thread); true = it succeeded.
+        bool ExecuteCommandNow(char const* text);
         // 28 stage 4: while set (world thread only), the last system message sent to this session is kept here.
         static thread_local WorldSession* s_captureSession;
         static thread_local std::string s_capturedMessage;
