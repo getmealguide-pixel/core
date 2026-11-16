@@ -1622,8 +1622,13 @@ bool ChatHandler::hasStringAbbr(char const* name, char const* part)
     return true;
 }
 
+thread_local WorldSession* ChatHandler::s_captureSession = nullptr;
+thread_local std::string ChatHandler::s_capturedMessage;
+
 void ChatHandler::SendSysMessage(char const* str)
 {
+    if (s_captureSession && s_captureSession == m_session)
+        s_capturedMessage = str; // 28 stage 4: Boss Planner step result
     WorldPacket data;
 
     // need copy to prevent corruption by strtok call in LineFromMessage original string
@@ -1909,6 +1914,7 @@ void ChatHandler::ExecuteCommand(char const* text)
     ChatCommand* parentCommand = nullptr;
 
     ChatCommandSearchResult res = FindCommand(getCommandTable(), text, command, &parentCommand);
+    m_lastCommandOk = false;
 
     switch (res)
     {
@@ -1958,7 +1964,8 @@ void ChatHandler::ExecuteCommand(char const* text)
                 }
             }
 
-            if ((this->*(command->Handler))((char*)text))   // text content destroyed at call
+            m_lastCommandOk = (this->*(command->Handler))((char*)text);   // text content destroyed at call
+            if (m_lastCommandOk)
             {
                 if (m_session && command->Flags & COMMAND_FLAGS_CRITICAL)
                 {

@@ -7422,6 +7422,19 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("healgroup needs melee and healer numbers (healer2, shaman1, priest1, ..)");
         }
+        else if (key == "step")
+        {
+            // 28 stage 4: step <button>: one guided step of the panel (an action label of this plan, Add Raid, Spots
+            // or Get in position), in file order.
+            std::string text;
+            std::getline(in, text);
+            text.erase(0, text.find_first_not_of(' '));
+            text.erase(text.find_last_not_of(' ') + 1);
+            if (text.empty() || text.find('~') != std::string::npos)
+                problem("step needs a button name (an action label, Add Raid, Spots or Get in position; no ~)");
+            else
+                profile.steps.push_back(text);
+        }
         else if (key == "maintank")
         {
             std::string who;
@@ -7486,6 +7499,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# planspot <name> stacked|close <label> | planspot <name>[+<name>..] spread <yards> <label>: the spot\n"
             "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n"
             "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n"
+            "# step <button>: guided steps of the panel, in this order: an action label, Add Raid, Spots (all plan spots\n"
+            "#   saved) or Get in position. Each step's button shows when the one before succeeded.\n"
             "# maintank auto|me|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots).\n"
             "# healgroup melee <healerN|shamanN|priestN|..> ..: melee-side healers: stand on spot melee, heal only melee (and\n"
             "#   each other), hide at spot hidemelee, wait the pull timer with the melee. The other healers heal the raid.\n"
@@ -7552,6 +7567,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     }
     for (auto const& action : profile.actions)
         file << "action " << action.first << '~' << action.second << '\n';
+    for (auto const& step : profile.steps)
+        file << "step " << step << '\n';
     if (profile.mainTank != "auto")
         file << "maintank " << profile.mainTank << '\n';
     if (!profile.healMelee.empty())

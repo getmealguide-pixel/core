@@ -131,6 +131,11 @@ class ChatHandler
 
         bool isValidChatMessage(std::string const& msg);
         bool HasSentErrorMessage() { return m_sentErrorMessage;}
+        // 28 stage 4 (Boss Planner steps): did the last ExecuteCommand's handler succeed (unknown command = no)?
+        bool LastCommandOk() const { return m_lastCommandOk; }
+        // 28 stage 4: while set (world thread only), the last system message sent to this session is kept here.
+        static thread_local WorldSession* s_captureSession;
+        static thread_local std::string s_capturedMessage;
 
         std::string playerLink(std::string const& name) const { return m_session ? "|cffffffff|Hplayer:"+name+"|h["+name+"]|h|r" : name; }
         std::string GetNameLink(Player* chr) const;
@@ -1188,6 +1193,7 @@ class ChatHandler
         static std::map<uint32 /*Account Id*/, uint32 /*Permission Mask*/> m_rbacAccountBannedPermissions;
         static bool m_loadCommandTable;
         bool m_sentErrorMessage;
+        bool m_lastCommandOk = false;                 // 28 stage 4
 };
 
 class CliHandler : public ChatHandler

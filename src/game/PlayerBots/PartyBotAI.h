@@ -252,6 +252,8 @@ struct PartyBotBossProfile
     std::string mainTank = "auto";        // 28 stage 2: "maintank auto|me|<bot name>" (applied while the plan is on)
     std::vector<std::string> healMelee;   // 28 stage 4: "healgroup melee <healerN|classN> ..": melee-side healers (melee spot,
                                           //     heal only the melee group, hide at hidemelee, wait the pull timer with melee)
+    std::vector<std::string> steps;       // 28 stage 4: "step <button>": the panel's guided order (action label, Add Raid,
+                                          //     Spots, Get in position)
 };
 
 // 28 stage 2: fight switches of a leader's active plan (panel). Reset on Panic, wipe, kill, plan off.

@@ -4288,13 +4288,15 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         if (!found)
         {
             SendSysMessage("No boss profile: use .partybot boss reset <name>, e.g. .partybot boss reset vaelastrasz.");
-            return true;
+            SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
+            return false;
         }
         Map* pMap = pPlayer->GetMap();
         if (pMap->GetId() != resetProfile.mapId || !pMap->IsDungeon())
         {
             SendSysMessage("Go into the boss's instance first.");
-            return true;
+            SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
+            return false;
         }
         if (InstanceData* pInstance = pMap->GetInstanceData())
         {
@@ -4307,7 +4309,8 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         if (!pData || pData->position.mapId != pMap->GetId())
         {
             PSendSysMessage("Boss %u has no spawn on this map.", resetProfile.entry);
-            return true;
+            SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
+            return false;
         }
         char const* how;
         if (Creature* pBoss = pMap->GetCreature(bossGuid))
@@ -4326,7 +4329,8 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             {
                 delete pNew;
                 SendSysMessage("Boss reset failed: could not load him.");
-                return true;
+                SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
+                return false;
             }
             pMap->Add(pNew);
             how = "loaded again";
@@ -4361,7 +4365,14 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         Creature* pBoss = GetStateBoss(pPlayer, *pState);
         if (!pBoss || !pBoss->IsAlive())
         {
-            SendSysMessage("The boss is not near (or dead): come closer first.");
+            // 28 stage 4: one plain sentence why (the panel's Boss Go step shows it).
+            CreatureInfo const* pInfo = sObjectMgr.GetCreatureTemplate(profile.entry);
+            std::string const bossName = pInfo ? pInfo->name : "The boss";
+            if (pBoss)
+                PSendSysMessage("%s is dead: reset him first (Reset boss).", bossName.c_str());
+            else
+                PSendSysMessage("%s has not come within %.0f yd of you yet (he may patrol): wait until he is close, then press again.",
+                    bossName.c_str(), std::max(profile.radius, 60.0f));
             SetSentErrorMessage(true);
             return false;
         }
@@ -4706,6 +4717,21 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     PlanReply(pLeader, "BP~setdone~" + std::to_string(plan.mapId) + "~" + plan.name);
 }
 
+// 28 stage 4 guided steps: what a plan step runs: "action" (an action line of the plan, same label), "raid" (Add Raid),
+// "spots" (every plan spot saved), "prepare" (Get in position); "unknown" otherwise.
+static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string const& step, size_t* pAction = nullptr)
+{
+    std::string const lower = ToLowerText(step);
+    for (size_t i = 0; i < plan.actions.size(); ++i)
+        if (ToLowerText(plan.actions[i].first) == lower)
+        {
+            if (pAction)
+                *pAction = i;
+            return "action";
+        }
+    return lower == "add raid" ? "raid" : lower == "spots" ? "spots" : lower == "get in position" ? "prepare" : "unknown";
+}
+
 static void SendPlanSync(Player* pPlayer)
 {
     ObjectGuid const leaderGuid = pPlayer->GetObjectGuid();
@@ -4737,6 +4763,8 @@ static void SendPlanSync(Player* pPlayer)
         }
         for (size_t i = 0; i < plan.actions.size(); ++i)
             PlanReply(pPlayer, "BP~action~" + prefix + std::to_string(i + 1) + "~" + plan.actions[i].first);
+        for (size_t i = 0; i < plan.steps.size(); ++i)
+            PlanReply(pPlayer, "BP~stepdef~" + prefix + std::to_string(i + 1) + "~" + plan.steps[i] + "~" + PlanStepKind(plan, plan.steps[i]));
         SendPlanSettings(pPlayer, plan, isActive);
         PlanReply(pPlayer, "BP~phase~" + prefix + (!isActive ? "off" : stateItr != s_bossStates.end() && !stateItr->second.prepare ? "1" : "prepare"));
         summary += (summary.empty() ? "" : ", ") + PlanTitle(entry.second) + " (" + std::to_string(plan.planSpots.size()) + " spots, " +
@@ -5195,6 +5223,95 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         return true;
     }
 
+    // 28 stage 4 guided steps: .partybot plan step <map> <name> <n> runs step n (its commands right here, in order,
+    // stopping at the first that fails) and answers BP~step~<map>~<name>~<n>~ok|fail~<one sentence>.
+    if (action == "step")
+    {
+        uint32 index = 0;
+        in >> index;
+        std::string const prefix = "BP~step~" + std::to_string(mapId) + "~" + planName + "~" + std::to_string(index) + "~";
+        auto const answer = [&](bool ok, std::string text)
+        {
+            std::replace(text.begin(), text.end(), '~', '-');
+            std::replace(text.begin(), text.end(), '\n', ' ');
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s step %u: %s%s", pPlayer->GetName(), title.c_str(), index,
+                ok ? "done" : "NOT DONE: ", ok ? "" : text.c_str());
+            PlanReply(pPlayer, prefix + (ok ? "ok~" : "fail~") + text);
+        };
+        if (index < 1 || index > plan.steps.size())
+        {
+            answer(false, "That step is not in the plan any more: press Restart steps.");
+            return true;
+        }
+        std::string const& step = plan.steps[index - 1];
+        size_t actionIndex = 0;
+        std::string const kind = PlanStepKind(plan, step, &actionIndex);
+        std::vector<std::string> commands;
+        if (kind == "action")
+        {
+            std::stringstream list(plan.actions[actionIndex].second);
+            for (std::string command; std::getline(list, command, ';');)
+            {
+                command.erase(0, command.find_first_not_of(' '));
+                command.erase(command.find_last_not_of(' ') + 1);
+                if (command.empty())
+                    continue;
+                if (command[0] == '.')
+                    command.erase(0, 1);
+                if (ToLowerText(command).compare(0, 13, "partybot plan") == 0)
+                    continue; // as the action button: no plan commands
+                commands.push_back(command);
+            }
+        }
+        else if (kind == "raid")
+            commands.push_back("partybot raid");
+        else if (kind == "prepare")
+            commands.push_back("partybot plan prepare " + std::to_string(mapId) + " " + planName);
+        else if (kind == "spots")
+        {
+            std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(leaderGuid, mapId, planName);
+            std::string missing;
+            for (PartyBotPlanSpot const& planSpot : plan.planSpots)
+                if (!IsPlanSpotSaved(planSpot, spots, nullptr))
+                    missing += (missing.empty() ? "" : ", ") + planSpot.label;
+            if (!missing.empty())
+                answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
+            else
+                answer(true, "All " + std::to_string(plan.planSpots.size()) + " spots are saved.");
+            return true;
+        }
+        else
+        {
+            answer(false, "Step \"" + step + "\" is not a button of this plan (an action label, Add Raid, Spots or Get in position).");
+            return true;
+        }
+        WorldSession* const pSession = GetSession();
+        for (std::string const& command : commands)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s step %u \"%s\" -> .%s", pPlayer->GetName(), title.c_str(), index,
+                step.c_str(), command.c_str());
+            std::vector<char> text(command.begin(), command.end());
+            text.push_back(0);
+            s_captureSession = pSession;
+            s_capturedMessage.clear();
+            ExecuteCommand(text.data());
+            s_captureSession = nullptr;
+            if (!LastCommandOk())
+            {
+                answer(false, s_capturedMessage.empty() ? "." + command + " did not work." : s_capturedMessage);
+                return true;
+            }
+        }
+        // Add Raid answers "added 0, failed n" when the raid is full: done when you have bots now.
+        if (kind == "raid" && GetLeaderBots(pPlayer).empty())
+        {
+            answer(false, s_capturedMessage.empty() ? "No bot joined your group." : s_capturedMessage);
+            return true;
+        }
+        answer(true, step + " done.");
+        return true;
+    }
+
     // 28 stage 2: settings (saved in the plan file; the active plan changes at once).
     if (action == "set")
     {
@@ -5306,8 +5423,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (stateItr == s_bossStates.end() || !PartyBotAI::GetActiveBossProfile(leaderGuid, active) || active.mapId != mapId ||
             active.name != planName)
         {
-            PlanReply(pPlayer, "Get in position: not done, plan " + title + " is off. Press Plan on first.");
-            return true;
+            PlanReply(pPlayer, "Get in position: not done, plan " + title + " is off. Turn it on first (Plan on, or the step that does it).");
+            SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
+            return false;
         }
         uint32 onPrepare = 0, onFight = 0;
         std::string without;
