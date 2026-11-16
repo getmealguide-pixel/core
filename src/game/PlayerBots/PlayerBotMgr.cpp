@@ -6293,9 +6293,18 @@ static void UpdateSelfTest(uint32 diff)
         return;
     }
 
+    // Only our bot session counts as the leader: a player who logs in with that account takes the character over
+    // (13:38 test: the runner then sent its cleanup commands to the real player).
     Player* pLeader = ObjectAccessor::FindPlayerNotInWorld(ObjectGuid(HIGHGUID_PLAYER, st.leaderLow));
-    if (pLeader && !pLeader->IsInWorld())
+    bool const takenOver = pLeader && pLeader->GetSession() && !pLeader->GetSession()->GetBot();
+    if (pLeader && (!pLeader->IsInWorld() || takenOver))
         pLeader = nullptr;
+    if (takenOver && st.phase != PB_ST_REPORT && st.phase != PB_ST_LOGOUT)
+    {
+        SelfTestLine("a player logged in with the leader's account: test stopped (log out during a self-test)");
+        st.leaderLow = 0; // never touch the player's session
+        return SelfTestEnd("STOPPED: the leader's account was logged in by a player");
+    }
 
     switch (st.phase)
     {
@@ -6314,8 +6323,8 @@ static void UpdateSelfTest(uint32 diff)
         {
             if (!pLeader)
                 return SelfTestEnd("leader left the world during the steps");
-            if (WorldTimer::getMSTimeDiff(st.nextAction, now) > 0x80000000 || pLeader->IsBeingTeleported())
-                return; // not yet
+            if (int32(st.nextAction - now) > 0 || pLeader->IsBeingTeleported())
+                return; // not yet (getMSTimeDiff is unsigned both ways: no use for "in the future")
             PartyBotBossProfile profile;
             std::string problems;
             if (!PartyBotAI::LoadBossProfile(st.mapId, st.plan, profile, problems) || st.step > profile.steps.size())
