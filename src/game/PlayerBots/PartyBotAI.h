@@ -249,6 +249,15 @@ struct PartyBotBossProfile
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
     std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
+    std::string mainTank = "auto";        // 28 stage 2: "maintank auto|me|<bot name>" (applied while the plan is on)
+};
+
+// 28 stage 2: fight switches of a leader's active plan (panel). Reset on Panic, wipe, kill, plan off.
+struct PartyBotPlanSwitches
+{
+    bool dpsPause = false;                // damage dealers hold (pull wait) until switched off
+    bool nuke = false;                    // damage dealers ignore the threat cap and the hide spots
+    bool swapOff = false;                 // tank rotation (profile tankswap) off
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -449,8 +458,20 @@ public:
     // 22: with an active boss profile on that map the spots are the profile's (saved into its file),
     // else the map's (spots_map<id>.txt).
     // 28: plan = save into that boss plan of the leader's map (the active copy too when it is the active one).
+    // 28 stage 2: yards = close spacing (0 = PB_SPOT_CLOSE_SPACING).
     static bool SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z,
-        PartyBotSpotStyle style = PB_SPOT_STACKED, std::string const& plan = ""); // false = file error
+        PartyBotSpotStyle style = PB_SPOT_STACKED, std::string const& plan = "", float yards = 0.0f); // false = file error
+    // 28 stage 2 quick save: why a place cannot hold a bot (nullptr = fine; z out = its ground): no ground on the
+    // center's floor, lava/slime, or no line of sight to the center.
+    static char const* CheckSpotPlace(Map* pMap, float cx, float cy, float cz, float x, float y, float& z);
+    // count points spread around the center (hex grid, nearest first), yards apart; bad places skipped and
+    // counted in report ("3 no ground, 1 lava, ..").
+    static std::vector<PartyBotSpotPoint> BuildSpreadPoints(Map* pMap, float cx, float cy, float cz, uint32 count,
+        float yards, std::string& report);
+    // The spot a tank pull starts from: "pull", else the puller's prepare spot ("pre_" + its tank slot).
+    static PartyBotSpot const* FindPullSpot(std::vector<PartyBotSpot> const& spots, std::string const& tankSlot);
+    static PartyBotPlanSwitches GetPlanSwitches(ObjectGuid leaderGuid);
+    static void SetPlanSwitches(ObjectGuid leaderGuid, PartyBotPlanSwitches const& switches);
     // 23a spread: the points for every spot in names (spots missing so far are created at the first point).
     static bool SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
         std::vector<PartyBotSpotPoint> const& points, std::string const& plan = "");
@@ -546,6 +567,13 @@ public:
     // 20b: after a tank pull timer each bot holds its saved role spot (melee, ranged, healer, mt/ot1..).
     void GoToRoleSpot();
     std::string GetRoleSpotName() const;          // melee, ranged, healer; tanks their slot (mt, ot1, ..); "" = none
+    // 28 stage 2 Prepare phase: "pre_<bot name>", "pre_<class>" (not tanks), "pre_<role spot>"; "" = none saved.
+    std::string GetPrepareSpotName() const;
+    std::string GoToPrepareSpot();                // holds its prepare spot (else its fight spot); returns which
+    void LeavePrepareHold(char const* why);       // phase 1: from the prepare spot to the fight spot
+    bool m_prepareHold = false;
+    void SetDpsPause(bool on);                    // 28: the Pause DPS switch (damage dealers only)
+    bool m_dpsPause = false;
     std::string GetOwnSpotPoint(PartyBotSpot const& spot, float& x, float& y, float& z) const; // 23a close/spread place
     void LeaveRoleSpot(char const* why);          // logged; back to following
     // 25: a home spot (profile "spots home", every role spot but mt): held only while nothing is to be fought or

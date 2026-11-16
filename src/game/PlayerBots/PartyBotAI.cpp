@@ -2295,6 +2295,7 @@ void PartyBotAI::EndPullWait(char const* why)
     m_pullWaitDuration = 0;
     m_pullWaitToRoleSpot = false;
     m_pullWaitArmedGuid.Clear();
+    m_dpsPause = false;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: stops waiting (%s)", me->GetName(), why);
 }
 
@@ -5031,7 +5032,12 @@ void PartyBotAI::ResolveTankSlots(Group* pGroup, PartyBotTankSlotMap& slots)
         }
     }
 
-    // 2. Automatic: tanking players first (the user is MT when tanking), then tank bots.
+    // 2. Automatic: tanking players first (the user is MT when tanking), then tank bots. 28 (user 2026-11-16,
+    // bug 3): a tanking player gets a slot by himself only while the group has no tank bot.
+    bool const tankBots = std::any_of(slots.begin(), slots.end(), [](auto const& s)
+        { Player* p = ObjectAccessor::FindPlayer(s.first); return p && dynamic_cast<PartyBotAI*>(p->AI()); }) || !autoBots.empty();
+    if (tankBots)
+        autoPlayers.clear();
     std::vector<Player*> autoTanks = autoPlayers;
     autoTanks.insert(autoTanks.end(), autoBots.begin(), autoBots.end());
 
@@ -6982,7 +6988,11 @@ static std::string GetSpotFile(uint32 mapId)
 static void WriteSpotStyle(std::ostream& out, PartyBotSpot const& spot)
 {
     if (spot.style == PB_SPOT_CLOSE)
+    {
         out << " close";
+        if (spot.yards > 0.0f)
+            out << ' ' << spot.yards;
+    }
     else if (spot.style == PB_SPOT_SPREAD)
     {
         out << " spread " << spot.group << ' ' << spot.yards << ' ' << spot.points.size();
@@ -7000,7 +7010,11 @@ static bool ReadSpotStyle(std::istream& in, PartyBotSpot& spot)
     std::transform(word.begin(), word.end(), word.begin(), ::tolower);
     if (word == "close")
     {
+        // 28 stage 2: "close <yards>" = adjustable spacing (no number: PB_SPOT_CLOSE_SPACING).
         spot.style = PB_SPOT_CLOSE;
+        float yards = 0.0f;
+        if (in >> yards && yards >= 0.5f && yards <= 10.0f)
+            spot.yards = yards;
         return true;
     }
     uint32 count = 0;
@@ -7075,6 +7089,7 @@ static bool WriteSpotsLocked(uint32 mapId)
 
 static std::mutex s_bossMutex;
 static std::map<ObjectGuid, PartyBotBossProfile> s_activeBoss;        // leader -> active profile
+static std::map<ObjectGuid, PartyBotPlanSwitches> s_planSwitches;     // 28: leader -> fight switches (s_bossMutex)
 
 std::string PartyBotAI::GetBossProfileFile(uint32 mapId, std::string const& name)
 {
@@ -7384,6 +7399,14 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 profile.actions.emplace_back(label, commands);
         }
+        else if (key == "maintank")
+        {
+            std::string who;
+            if (in >> who)
+                profile.mainTank = ToLower(who);
+            else
+                problem("maintank needs auto, me or a bot name");
+        }
         else if (key == "note")
         {
             std::string text;
@@ -7439,7 +7462,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n"
             "# planspot <name> stacked|close <label> | planspot <name>[+<name>..] spread <yards> <label>: the spot\n"
             "#   buttons of the Boss Planner panel (in this order) and the spots Check expects.\n"
-            "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n";
+            "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n"
+            "# maintank auto|me|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots).\n"
+            "# Spots named pre_<role|slot|class|bot> are Prepare spots (Get in position); spot close <yards> = spacing.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -7502,6 +7527,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     }
     for (auto const& action : profile.actions)
         file << "action " << action.first << '~' << action.second << '\n';
+    if (profile.mainTank != "auto")
+        file << "maintank " << profile.mainTank << '\n';
     for (auto const& note : profile.notes)
         file << "note " << note << '\n';
     return bool(file);
@@ -7616,7 +7643,9 @@ PartyBotThreatMode PartyBotAI::GetBossThreatMode(ObjectGuid leaderGuid, uint8& s
         {
             stopPct = itr->second.capStop;
             startPct = itr->second.capStart;
-            return itr->second.threat;
+            // 28: switch Nuke: no threat cap while the plan is on.
+            auto const sw = s_planSwitches.find(leaderGuid);
+            return sw != s_planSwitches.end() && sw->second.nuke ? PB_THREAT_OFF : itr->second.threat;
         }
     }
     return sPlayerBotMgr.GetThreatCap(stopPct, startPct) ? PB_THREAT_CAP : PB_THREAT_OFF;
@@ -7777,7 +7806,26 @@ uint32 PartyBotAI::GetBossSwapSpell(ObjectGuid leaderGuid)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
-    return itr == s_activeBoss.end() ? 0 : itr->second.swapSpell;
+    if (itr == s_activeBoss.end())
+        return 0;
+    auto const sw = s_planSwitches.find(leaderGuid);
+    return sw != s_planSwitches.end() && sw->second.swapOff ? 0 : itr->second.swapSpell; // 28: tank rotation switch
+}
+
+PartyBotPlanSwitches PartyBotAI::GetPlanSwitches(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_planSwitches.find(leaderGuid);
+    return itr == s_planSwitches.end() ? PartyBotPlanSwitches() : itr->second;
+}
+
+void PartyBotAI::SetPlanSwitches(ObjectGuid leaderGuid, PartyBotPlanSwitches const& switches)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    if (!switches.dpsPause && !switches.nuke && !switches.swapOff)
+        s_planSwitches.erase(leaderGuid);
+    else
+        s_planSwitches[leaderGuid] = switches;
 }
 
 uint32 PartyBotAI::GetBossEggWait(ObjectGuid leaderGuid)
@@ -7916,10 +7964,11 @@ static char const* GetSpotStyleName(PartyBotSpotStyle style)
 }
 
 bool PartyBotAI::SaveSpot(Player* pLeader, std::string const& name, float x, float y, float z, PartyBotSpotStyle style,
-    std::string const& plan)
+    std::string const& plan, float yards)
 {
     PartyBotSpot spot = { name, x, y, z };
     spot.style = style;
+    spot.yards = style == PB_SPOT_CLOSE ? yards : 0.0f;
     std::string owner;
     int32 const result = EditLeaderSpots(pLeader, [&spot](std::vector<PartyBotSpot>& spots)
     {
@@ -9417,9 +9466,12 @@ char const* PartyBotAI::StartSpotPull(Unit* pBoss)
     if (pBoss->IsInCombat())
         return "the boss is already fighting";
     std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-    PartyBotSpot const* pPull = FindSpot(spots, PB_PULL_SPOT);
+    // 28: the pull starts from spot pull, else the tank's prepare spot (Firemaw: pre_mt).
+    std::string ownSlot = tank ? GetTankSlotName(GetSlotOf(GetTankSlots(), me)) : "";
+    std::transform(ownSlot.begin(), ownSlot.end(), ownSlot.begin(), ::tolower);
+    PartyBotSpot const* pPull = FindPullSpot(spots, ownSlot);
     if (!pPull)
-        return "no \"pull\" spot on this map (.partybot spot save pull)";
+        return tank ? "no \"pull\" spot and no prepare spot for its slot (pre_mt, ..)" : "no \"pull\" spot on this map (.partybot spot save pull)";
     if (!tank && !m_spells.hunter.pArcaneShot && !m_spells.hunter.pAimedShot)
         return "no Arcane Shot or Aimed Shot";
 
@@ -9558,6 +9610,7 @@ void PartyBotAI::CancelBossOpening(char const* why)
 
 void PartyBotAI::ResetBossOrders(char const* why)
 {
+    m_prepareHold = false;
     EndSpotPull(why, true);
     ReleaseOffTankHold(why);
     EndSpotGrab(why, false);
@@ -9600,6 +9653,7 @@ void PartyBotAI::GoToRoleSpot()
 {
     if (IsCamping())
         return; // the camp beats the role spot
+    m_prepareHold = false;
     if (m_stealthOrder)
     {
         m_stealthOrder = false;
@@ -9654,12 +9708,167 @@ std::string PartyBotAI::GetRoleSpotName() const
         case ROLE_RANGE_DPS: name = "ranged"; break;
         case ROLE_HEALER:    name = "healer"; break;
         case ROLE_TANK:
+        {
             name = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
             std::transform(name.begin(), name.end(), name.begin(), ::tolower);
+            // 28 (user 2026-11-16, bug 4): a spare tank whose slot has no saved spot joins the highest saved
+            // off-tank spot below its slot (it is last in the taunt order anyway: slot order).
+            if (name.size() == 3 && name.compare(0, 2, "ot") == 0)
+            {
+                std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+                if (!FindSpot(spots, name.c_str()))
+                    for (char n = char(name[2] - 1); n >= '1'; --n)
+                    {
+                        std::string const lower = std::string("ot") + n;
+                        if (FindSpot(spots, lower.c_str()))
+                            return lower;
+                    }
+            }
             break;
+        }
         default: break;
     }
     return name;
+}
+
+#define PB_DPS_PAUSE_MS (60 * MINUTE * IN_MILLISECONDS) // 28: Pause DPS switch (ends when switched off)
+#define PB_SPREAD_MAX_SLOTS 331                           // 28: quick-save spread: 10 hex rings searched
+static void GetHexSlotOffset(uint32 slot, float spacing, float& dx, float& dy);
+
+// 28 stage 2 Prepare phase: the bot's pre-pull spot.
+std::string PartyBotAI::GetPrepareSpotName() const
+{
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    std::string own = me->GetName();
+    std::transform(own.begin(), own.end(), own.begin(), ::tolower);
+    std::vector<std::string> candidates = { "pre_" + own };
+    static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+    if (m_role != ROLE_TANK && me->GetClass() < sizeof(classNames) / sizeof(classNames[0]) && *classNames[me->GetClass()])
+        candidates.push_back(std::string("pre_") + classNames[me->GetClass()]);
+    std::string role;
+    switch (m_role)
+    {
+        case ROLE_MELEE_DPS: role = "melee"; break;
+        case ROLE_RANGE_DPS: role = "ranged"; break;
+        case ROLE_HEALER:    role = "healer"; break;
+        case ROLE_TANK:
+            role = GetTankSlotName(GetSlotOf(GetTankSlots(), me));
+            std::transform(role.begin(), role.end(), role.begin(), ::tolower);
+            break;
+        default: break;
+    }
+    if (!role.empty() && role != "none")
+        candidates.push_back("pre_" + role);
+    for (auto const& name : candidates)
+        if (FindSpot(spots, name.c_str()))
+            return name;
+    return "";
+}
+
+// "Get in position": hold the prepare spot (its own place on a close/spread one), else the fight spot.
+std::string PartyBotAI::GoToPrepareSpot()
+{
+    std::string const name = GetPrepareSpotName();
+    if (name.empty())
+    {
+        GoToRoleSpot();
+        return m_roleSpotName.empty() ? "" : m_roleSpotName;
+    }
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, name.c_str());
+    float x = pSpot->x, y = pSpot->y, z = pSpot->z;
+    std::string const where = GetOwnSpotPoint(*pSpot, x, y, z);
+    m_stealthOrder = false;
+    OrderHoldSpot(me->GetMapId(), x, y, z);
+    m_prepareHold = true;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to prepare spot %s%s (%.1f yd)", me->GetName(), name.c_str(), where.c_str(),
+        me->GetDistance(x, y, z, SizeFactor::None));
+    return name;
+}
+
+// Phase 1 (the boss fights): a bot still on its prepare spot goes to its fight spot; one waiting for the
+// pull timer goes there when the timer ends; the pulling tank keeps its pull job.
+void PartyBotAI::LeavePrepareHold(char const* why)
+{
+    if (!m_prepareHold)
+        return;
+    m_prepareHold = false;
+    if (HasSpotPull())
+        return;
+    if (IsPullWaiting())
+    {
+        m_pullWaitToRoleSpot = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: leaves its prepare spot when the pull timer ends (%s)", me->GetName(), why);
+        return;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: prepare spot -> fight spot (%s)", me->GetName(), why);
+    GoToRoleSpot();
+}
+
+void PartyBotAI::SetDpsPause(bool on)
+{
+    if (m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS)
+        return;
+    if (on)
+    {
+        bool const toRoleSpot = IsPullWaiting() && m_pullWaitToRoleSpot;
+        me->AttackStop(true);
+        StartPullWait(PB_DPS_PAUSE_MS, toRoleSpot);
+        m_dpsPause = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: DPS pause on", me->GetName());
+    }
+    else if (m_dpsPause)
+    {
+        bool const toRoleSpot = m_pullWaitToRoleSpot;
+        EndPullWait("DPS pause off");
+        if (toRoleSpot)
+            GoToRoleSpot();
+    }
+}
+
+// 28 stage 2 quick save. See the header.
+char const* PartyBotAI::CheckSpotPlace(Map* pMap, float cx, float cy, float cz, float x, float y, float& z)
+{
+    z = pMap->GetHeight(x, y, cz + 3.0f);
+    if (z <= INVALID_HEIGHT || std::fabs(z - cz) > PB_SPOT_FLOOR_TOLERANCE)
+        return "no ground on this floor";
+    GridMapLiquidData liquid;
+    GridMapLiquidStatus const status = pMap->GetTerrain()->getLiquidStatus(x, y, z + 0.5f, MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME, &liquid);
+    if (status & (LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER))
+        return "lava or slime";
+    if ((x != cx || y != cy) && !pMap->isInLineOfSight(cx, cy, cz + 2.0f, x, y, z + 2.0f))
+        return "wall or no sight to the marker";
+    return nullptr;
+}
+
+std::vector<PartyBotSpotPoint> PartyBotAI::BuildSpreadPoints(Map* pMap, float cx, float cy, float cz, uint32 count,
+    float yards, std::string& report)
+{
+    std::vector<PartyBotSpotPoint> points;
+    std::map<std::string, uint32> skipped;
+    // Hex rings around the marker, nearest first: an even blob centred on it, not a ring.
+    for (uint32 slot = 0; points.size() < count && slot < PB_SPREAD_MAX_SLOTS; ++slot)
+    {
+        float dx, dy, z;
+        GetHexSlotOffset(slot, yards, dx, dy);
+        if (char const* why = CheckSpotPlace(pMap, cx, cy, cz, cx + dx, cy + dy, z))
+        {
+            ++skipped[why];
+            continue;
+        }
+        points.push_back({ cx + dx, cy + dy, z });
+    }
+    report.clear();
+    for (auto const& entry : skipped)
+        report += (report.empty() ? "" : ", ") + std::to_string(entry.second) + " " + entry.first;
+    return points;
+}
+
+PartyBotSpot const* PartyBotAI::FindPullSpot(std::vector<PartyBotSpot> const& spots, std::string const& tankSlot)
+{
+    if (PartyBotSpot const* pPull = FindSpot(spots, PB_PULL_SPOT))
+        return pPull;
+    return tankSlot.empty() ? nullptr : FindSpot(spots, ("pre_" + tankSlot).c_str());
 }
 
 // 23a close style: slot n of a hexagonal grid around the spot (0 = the spot, then rings of 6, 12, ..),
@@ -9692,6 +9901,8 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     if (spot.style == PB_SPOT_STACKED)
         return "";
     std::vector<std::string> const names = spot.style == PB_SPOT_SPREAD ? SplitSpotGroup(spot.group) : std::vector<std::string>{ spot.name };
+    // 28: a prepare spot ("pre_..") is shared by the bots whose prepare spot it is.
+    bool const prepare = spot.name.compare(0, 4, "pre_") == 0;
     std::vector<uint32> order;
     if (Group* pGroup = me->GetGroup())
     {
@@ -9699,7 +9910,7 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
         {
             Player* pMember = itr->getSource();
             PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
-            if (pAI && std::find(names.begin(), names.end(), pAI->GetRoleSpotName()) != names.end())
+            if (pAI && std::find(names.begin(), names.end(), prepare ? pAI->GetPrepareSpotName() : pAI->GetRoleSpotName()) != names.end())
                 order.push_back(pMember->GetGUIDLow());
         }
     }
@@ -9729,7 +9940,7 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     for (uint32 slot = 0; slot < PB_SPOT_CLOSE_MAX_SLOTS; ++slot)
     {
         float dx, dy;
-        GetHexSlotOffset(slot, PB_SPOT_CLOSE_SPACING, dx, dy);
+        GetHexSlotOffset(slot, spot.yards > 0.0f ? spot.yards : PB_SPOT_CLOSE_SPACING, dx, dy);
         float const px = spot.x + dx, py = spot.y + dy;
         float const pz = me->GetMap()->GetHeight(px, py, spot.z + 3.0f);
         if (slot && (pz <= INVALID_HEIGHT || std::fabs(pz - spot.z) > PB_SPOT_FLOOR_TOLERANCE ||
@@ -10906,7 +11117,9 @@ bool PartyBotAI::UpdateStackHide()
 {
     uint32 aura = 0;
     uint8 stacks = 0, healerStacks = 0;
-    if (!me->IsAlive() || !GetBossHide(m_leaderGuid, aura, stacks, healerStacks))
+    // 28: switch Nuke: damage dealers do not hide.
+    bool const nuke = (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && GetPlanSwitches(m_leaderGuid).nuke;
+    if (!me->IsAlive() || nuke || !GetBossHide(m_leaderGuid, aura, stacks, healerStacks))
     {
         if (m_hiding)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: hiding ends (%s)", me->GetName(), me->IsAlive() ? "boss profile off" : "dead");
@@ -10936,7 +11149,7 @@ bool PartyBotAI::UpdateStackHide()
     }
 
     // 27 (user 2026-11-16 Firemaw): melee wait out the pull timer on spot hide (no stacks before they start).
-    bool const pullHide = m_role == ROLE_MELEE_DPS && IsPullWaiting() && me->IsInCombat() && !targeted;
+    bool const pullHide = m_role == ROLE_MELEE_DPS && IsPullWaiting() && !m_dpsPause && me->IsInCombat() && !targeted;
     if (m_hiding && m_hideForPull)
     {
         if (pullHide || myStacks)
