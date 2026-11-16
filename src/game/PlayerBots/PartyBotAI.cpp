@@ -11439,8 +11439,9 @@ bool PartyBotAI::UpdateStackHide()
                     float const a = step * M_PI_F / 180.0f;
                     float const px = pSpot->x + radius * std::cos(a), py = pSpot->y + radius * std::sin(a);
                     float const pz = me->GetMap()->GetHeight(px, py, pSpot->z + 3.0f);
+                    // Self-test 15:17: a ray from him to the point disagreed with the fight's own check: use the same one.
                     if (pz <= INVALID_HEIGHT || std::fabs(pz - pSpot->z) > 3.0f ||
-                        me->GetMap()->isInLineOfSight(ex, ey, ez, px, py, pz + 2.0f))
+                        me->IsWithinLOSAtPosition(px, py, pz, ex, ey, ez, true, 0.0f))
                         continue;
                     found = true;
                     m_hidePointSet = true;

@@ -4745,11 +4745,11 @@ static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string con
 // 28 stage 4 (Firemaw 13:10: spot meleeheal saved on hidemelee = the melee healers never saw anyone to heal): fight spots
 // that bots hold in the fight (ranged, healer, meleeheal, their numbered spots and class spots; not tanks, melee, prepare,
 // pull or hide spots) must not lie on a hide spot. Returns "<label> is on <hide label>, .." ("" = none).
-// 28 stage 4: the boss's line-of-sight height (his model height when he is loaded on this map, else 2 yd).
-static float PlanBossEyeHeight(Player* pPlayer, PartyBotBossProfile const& plan, bool inMap)
+// 28 stage 4: the hider's line-of-sight height for spot checks (the fight checks from the hider at its own height to
+// the boss's position + 1 yd: WorldObject::IsWithinLOSInMap / GetLosCheckPosition). Players and bots: their model height.
+static float PlanBossEyeHeight(Player* pPlayer, PartyBotBossProfile const& /*plan*/, bool /*inMap*/)
 {
-    Creature const* pBoss = inMap ? pPlayer->FindNearestCreature(plan.entry, 500.0f, true) : nullptr;
-    return pBoss ? std::max(2.0f, pBoss->GetCollisionHeight()) : 2.0f;
+    return std::max(1.5f, pPlayer->GetCollisionHeight());
 }
 
 static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap,
@@ -4787,7 +4787,7 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
         // died): a hide spot must be out of sight of spot boss.
         // Self-test 14:32: the check from 2 yd height passed, but Firemaw sees from his model height: all hide spots in sight.
         if (pMap && bossSpot != spots.end() &&
-            pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + eyeHeight, hide.x, hide.y, hide.z + 2.0f))
+            pMap->isInLineOfSight(hide.x, hide.y, hide.z + eyeHeight, bossSpot->x, bossSpot->y, bossSpot->z + 1.0f))
             text += (text.empty() ? "" : ", ") + label(hide.name) + " can see " + label("boss") + " (it does not hide)";
         for (PartyBotSpot const& spot : spots)
         {
@@ -5225,8 +5225,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         auto const hidden = [&](float px, float py, float pz)
         {
             static float const offsets[5][2] = { { 0.0f, 0.0f }, { 3.0f, 0.0f }, { -3.0f, 0.0f }, { 0.0f, 3.0f }, { 0.0f, -3.0f } };
+            // The fight's check: from the hider (its height) to his position + 1 yd (GetLosCheckPosition).
             for (auto const& o : offsets)
-                if (pMap->isInLineOfSight(pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + eye, px, py, pz + 2.0f))
+                if (pPlayer->IsWithinLOSAtPosition(px, py, pz, pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + 1.0f, true, 0.0f))
                     return false;
             if (pMt)
             {
