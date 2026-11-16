@@ -10714,6 +10714,18 @@ static bool WalkToPoint(Player* pBot, float x, float y, float z)
 
 #define PB_HIDE_SPOT "hide"          // 27: out of the boss's sight (.partybot spot save hide)
 #define PB_HIDE_MAX_MS 45000         // 27: back to the fight after this long even with the debuff still on
+
+// 27 (user 2026-11-16 after the Firemaw kill: ranged ran far to the one hide spot): melee use spot "hidemelee",
+// ranged and healers "hideranged"; without it (and for tanks) spot "hide".
+static PartyBotSpot const* FindHideSpot(std::vector<PartyBotSpot> const& spots, uint8 role)
+{
+    PartyBotSpot const* pSpot = nullptr;
+    if (role == ROLE_MELEE_DPS)
+        pSpot = FindSpot(spots, "hidemelee");
+    else if (role == ROLE_RANGE_DPS || role == ROLE_HEALER)
+        pSpot = FindSpot(spots, "hideranged");
+    return pSpot ? pSpot : FindSpot(spots, PB_HIDE_SPOT);
+}
 #define PB_SWAP_WINDOW_MS 4000       // 27: the next tank taunts within this long after the swap spell hit
 
 // 27 (Firemaw Flame Buffet: every 2-3 s to everyone in his sight, +150 fire damage taken per stack, 20 s):
@@ -10774,7 +10786,7 @@ bool PartyBotAI::UpdateStackHide()
         // 27 (Firemaw test 01:20: healers held back by a "half the healers" cap took 12-15 stacks and died first):
         // no cap; hidden healers keep healing from the hide spot (below).
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-        PartyBotSpot const* pSpot = FindSpot(spots, PB_HIDE_SPOT);
+        PartyBotSpot const* pSpot = FindHideSpot(spots, m_role);
         if (!pSpot)
         {
             if (!m_hideSpotMissingLogged)
@@ -10795,7 +10807,7 @@ bool PartyBotAI::UpdateStackHide()
     }
 
     std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
-    PartyBotSpot const* pSpot = FindSpot(spots, PB_HIDE_SPOT);
+    PartyBotSpot const* pSpot = FindHideSpot(spots, m_role);
     if (!pSpot)
     {
         m_hiding = false;
