@@ -1855,9 +1855,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     }
 
     // 20b: an off-tank holding its role spot takes over the main tank spot once it has a boss's aggro.
-    // 27: not in a taunt-swap fight (tanks take turns on their own spots; the boss would be dragged each swap).
-    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" &&
-        !GetBossSwapSpell(m_leaderGuid))
+    // 27 (user 2026-11-16 Firemaw: the boss must never face the raid): the tank that held spot mt takes this
+    // off-tank's spot in exchange (no two tanks on spot mt, so Wing Buffet hits only the holder).
+    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt")
         for (auto const pAttacker : me->GetAttackers())
             if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             {
@@ -1868,6 +1868,17 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: has the aggro of %s, moves from spot %s to spot mt (%.1f yd)",
                         me->GetName(), GetLogName(pAttacker).c_str(), m_roleSpotName.c_str(),
                         me->GetDistance(mt->x, mt->y, mt->z, SizeFactor::None));
+                    if (Group* pGroup = me->GetGroup())
+                        for (GroupReference* gitr = pGroup->GetFirstMember(); gitr != nullptr; gitr = gitr->next())
+                            if (Player* pOther = gitr->getSource())
+                                if (PartyBotAI* pOtherAI = dynamic_cast<PartyBotAI*>(pOther->AI()))
+                                    if (pOther != me && pOtherAI->m_role == ROLE_TANK && pOtherAI->m_roleSpotName == "mt")
+                                    {
+                                        pOtherAI->m_holdX = m_holdX; pOtherAI->m_holdY = m_holdY; pOtherAI->m_holdZ = m_holdZ;
+                                        pOtherAI->m_roleSpotName = m_roleSpotName;
+                                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: lost spot mt to %s, takes spot %s",
+                                            pOther->GetName(), me->GetName(), m_roleSpotName.c_str());
+                                    }
                     m_holdX = mt->x; m_holdY = mt->y; m_holdZ = mt->z;
                     m_roleSpotName = "mt";
                 }
