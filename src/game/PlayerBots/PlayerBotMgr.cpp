@@ -4302,7 +4302,9 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         {
             for (auto const& data : resetProfile.resetData)
                 pInstance->SetData(data.first, data.second);
-            pInstance->SaveToDB();
+            // 28 stage 4: never save an empty state text (it would mark every boss of the instance not done).
+            if (!resetProfile.resetData.empty() && pInstance->Save() && *pInstance->Save())
+                pInstance->SaveToDB();
         }
         ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);
         CreatureData const* pData = bossGuid.IsEmpty() ? nullptr : sObjectMgr.GetCreatureData(bossGuid.GetCounter());

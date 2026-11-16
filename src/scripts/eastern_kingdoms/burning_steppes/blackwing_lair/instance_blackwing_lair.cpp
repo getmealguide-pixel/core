@@ -874,6 +874,13 @@ struct instance_blackwing_lair : public ScriptedInstance
 
     char const* Save() override
     {
+        // 28 stage 4: always the current state. The text was only built when a boss died, so a save right after a
+        // server restart (.partybot boss reset) wrote "" = every boss not done (Broodlord's trash and traps came back).
+        std::ostringstream saveStream;
+        saveStream << m_auiEncounter[0] << " " << m_auiEncounter[1] << " " << m_auiEncounter[2] << " " << m_auiEncounter[3] << " " << m_auiEncounter[4] <<
+        " " << m_auiEncounter[5] << " " << m_auiEncounter[6] << " " << m_auiEncounter[7] << " " << m_auiEncounter[8] << " " << m_auiData[DATA_CHROM_BREATH] <<
+        " " << m_auiData[DATA_NEF_COLOR] << " " << m_auiEncounter[9] << " " << m_auiData[DATA_SCEPTER_RUN_TIME] << " " << m_auiData[DATA_SCEPTER_CHAMPION];
+        strInstData = saveStream.str();
         return strInstData.c_str();
     }
 
