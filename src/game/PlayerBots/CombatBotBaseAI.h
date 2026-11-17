@@ -470,6 +470,7 @@ public:
             SpellEntry const* pDistractingShot;
             SpellEntry const* pScareBeast;
             SpellEntry const* pVolley;
+            SpellEntry const* pTranquilizingShot; // removes a boss frenzy (plan line tranq)
         } hunter;
         struct
         {

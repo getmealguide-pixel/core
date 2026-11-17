@@ -245,8 +245,9 @@ struct PartyBotBossProfile
     uint8 hideStacks = 0;                 //     walks to spot "hide" (out of the boss's sight) until the aura is gone
     uint8 hideHealerStacks = 0;
     std::vector<uint32> burstSpells;      // 28 stage 4: "burst <spell> ..": the boss's big hit on the tank (cast start = prepare)
-    uint32 swapSpell = 0;                 // 27: "tankswap <spell>": after the boss's spell lands on its tank the
-                                          //     next tank taunts (MT, OT1, OT2, ...); tanks keep their own spots
+    uint32 tranqAura = 0;                 // "tranq <aura>": hunters remove this boss frenzy with Tranquilizing Shot in turn
+    std::vector<uint32> swapSpells;       // 27: "tankswap <spell> ..": after one of the boss's spells lands on its tank
+                                          //     the next tank taunts (MT, OT1, OT2, ...); Ebonroc: Wing Buffet + Shadow
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
     std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
@@ -512,7 +513,9 @@ public:
     static std::vector<std::string> GetBossHealMelee(ObjectGuid leaderGuid); // 28 stage 4: active plan's healgroup melee
     static bool IsBossBurstSpell(ObjectGuid leaderGuid, uint32 spellId);     // 28 stage 4: plan line burst
     static bool HasBossBurst(ObjectGuid leaderGuid);
-    static uint32 GetBossSwapSpell(ObjectGuid leaderGuid); // 27
+    static bool IsBossSwapSpell(ObjectGuid leaderGuid, uint32 spellId); // 27: plan line tankswap (rotation switch on)
+    static bool HasBossSwap(ObjectGuid leaderGuid);
+    static uint32 GetBossTranqAura(ObjectGuid leaderGuid); // plan line tranq (0 = none)
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
     static std::vector<uint32> GetBossKillOrder(ObjectGuid leaderGuid); // 25
@@ -614,6 +617,7 @@ public:
     bool m_bombSpotMissingLogged = false;
     // 27 stacking-debuff hiding (profile "hide") and taunt swap (profile "tankswap")
     bool UpdateStackHide();                      // true while walking to / standing on spot hide
+    bool UpdateTranqShot();                      // hunter: Tranquilizing Shot on the boss's frenzy (plan line tranq), in turn
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
     bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals

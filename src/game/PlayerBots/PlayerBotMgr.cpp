@@ -3764,8 +3764,14 @@ static char const* PullText(PartyBotBossProfile const& profile)
     if (profile.hideAura)
         extra += ", hide at " + std::to_string(profile.hideStacks) + " stacks (healers " + std::to_string(profile.hideHealerStacks) +
             ") of spell " + std::to_string(profile.hideAura);
-    if (profile.swapSpell)
-        extra += ", taunt swap after spell " + std::to_string(profile.swapSpell);
+    if (profile.tranqAura)
+        extra += ", Tranquilizing Shot on aura " + std::to_string(profile.tranqAura);
+    if (!profile.swapSpells.empty())
+    {
+        extra += ", taunt swap after spell";
+        for (uint32 spell : profile.swapSpells)
+            extra += " " + std::to_string(spell);
+    }
     if (profile.pull == PB_BOSS_PULL_NONE)
         snprintf(text, sizeof(text), "none, off-tanks wait %s%s", otWait.c_str(), extra.c_str());
     else
@@ -4710,7 +4716,7 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     std::string const sw = "BP~switch~" + std::to_string(plan.mapId) + "~" + plan.name + "~";
     PlanReply(pLeader, sw + "dpspause~" + (switches.dpsPause ? "on" : "off") + "~Pause DPS");
     PlanReply(pLeader, sw + "nuke~" + (switches.nuke ? "on" : "off") + "~Nuke");
-    if (plan.swapSpell)
+    if (!plan.swapSpells.empty())
         PlanReply(pLeader, sw + "rotation~" + (switches.swapOff ? "off" : "on") + "~Tank rotation");
     // 28 stage 4: melee-side healers (plan line healgroup melee) with the bot that has the number now.
     if (!plan.healMelee.empty())
@@ -4751,11 +4757,53 @@ static std::string PlanStepKind(PartyBotBossProfile const& plan, std::string con
 // 28 stage 4 (Firemaw 13:10: spot meleeheal saved on hidemelee = the melee healers never saw anyone to heal): fight spots
 // that bots hold in the fight (ranged, healer, meleeheal, their numbered spots and class spots; not tanks, melee, prepare,
 // pull or hide spots) must not lie on a hide spot. Returns "<label> is on <hide label>, .." ("" = none).
-// 28 stage 4: the hider's line-of-sight height for spot checks (the fight checks from the hider at its own height to
-// the boss's position + 1 yd: WorldObject::IsWithinLOSInMap / GetLosCheckPosition). Players and bots: their model height.
-static float PlanBossEyeHeight(Player* pPlayer, PartyBotBossProfile const& /*plan*/, bool /*inMap*/)
+// The boss's eye height for hide checks. His area spells (Flame Buffet) check sight FROM HIM: his position + his model
+// height to the target's position + 1 yd (Spell.cpp area targets: caster->IsWithinLOSInMap(target)). Self-test 14
+// (2026-11-16 16:38): the old check from the hider's height up to him + 1 yd passed a spot he saw over (18 stacks).
+// 0 = the boss is not in this map within 250 yd (sight cannot be checked).
+static float PlanBossEyeHeight(Player* pPlayer, PartyBotBossProfile const& plan, bool inMap)
 {
-    return std::max(1.5f, pPlayer->GetCollisionHeight());
+    if (!inMap)
+        return 0.0f;
+    Creature const* pBoss = pPlayer->FindNearestCreature(plan.entry, 250.0f, true);
+    if (!pBoss)
+        pBoss = pPlayer->FindNearestCreature(plan.entry, 250.0f, false);
+    return pBoss ? pBoss->GetCollisionHeight() : 0.0f;
+}
+
+// Check (2026-11-16, measured spots for new bosses): per saved spot (first point of a spread) the facts the fight
+// needs, from spot boss: ground under it (same floor, 3 yd), the boss sees it (his eye height -> spot + 1 yd; healers
+// and ranged need that, hide spots must not), and whether it lies in his front cone (spot boss -> spot mt, 120 deg,
+// 45 yd: breath, Wing Buffet) - only the holding tank (mt) belongs there. "angle" = degrees from his nose.
+static std::string PlanSpotGeometry(std::vector<PartyBotSpot> const& spots, Map const* pMap, float eyeHeight)
+{
+    auto const find = [&spots](char const* name) { auto const itr = std::find_if(spots.begin(), spots.end(),
+        [name](PartyBotSpot const& s) { return s.name == name; }); return itr == spots.end() ? nullptr : &*itr; };
+    PartyBotSpot const* pBoss = find("boss");
+    PartyBotSpot const* pMt = find("mt");
+    if (!pMap || !pBoss)
+        return "not checked (needs you in the map and spot boss saved)";
+    if (eyeHeight <= 0.0f)
+        return "not checked (the boss is not within 250 yd: his eye height is unknown)";
+    float const front = pMt ? std::atan2(pMt->y - pBoss->y, pMt->x - pBoss->x) : 0.0f;
+    std::string text;
+    char buf[200];
+    for (PartyBotSpot const& spot : spots)
+    {
+        if (spot.name == "boss")
+            continue;
+        float const gz = pMap->GetHeight(spot.x, spot.y, spot.z + 3.0f);
+        bool const ground = gz > INVALID_HEIGHT && std::fabs(gz - spot.z) <= 3.0f;
+        bool const seen = pMap->isInLineOfSight(pBoss->x, pBoss->y, pBoss->z + eyeHeight, spot.x, spot.y, spot.z + 1.0f, true);
+        float const dx = spot.x - pBoss->x, dy = spot.y - pBoss->y;
+        float const dist = std::sqrt(dx * dx + dy * dy);
+        float const angle = std::fabs(std::remainder(std::atan2(dy, dx) - front, 2.0f * M_PI_F)) * 180.0f / M_PI_F;
+        bool const cone = pMt && dist <= 45.0f && angle <= 60.0f && spot.name != "mt";
+        snprintf(buf, sizeof(buf), "%s %.1f yd angle %.0f%s%s%s", spot.name.c_str(), dist, angle, ground ? "" : " NO GROUND",
+            seen ? " seen" : " hidden", cone ? " IN FRONT CONE" : "");
+        text += (text.empty() ? "" : "; ") + std::string(buf);
+    }
+    return text.empty() ? "no spots" : text;
 }
 
 static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap,
@@ -4792,8 +4840,11 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
         // 28 stage 4 (self-test 14:08: "BOSS STILL IN SIGHT" on the tanks' hide spot, the tank never lost his stacks and
         // died): a hide spot must be out of sight of spot boss.
         // Self-test 14:32: the check from 2 yd height passed, but Firemaw sees from his model height: all hide spots in sight.
-        if (pMap && bossSpot != spots.end() &&
-            pMap->isInLineOfSight(hide.x, hide.y, hide.z + eyeHeight, bossSpot->x, bossSpot->y, bossSpot->z + 1.0f))
+        // The game's rule: from the boss (his eye height) to the hider + 1 yd.
+        if (pMap && bossSpot != spots.end() && eyeHeight <= 0.0f)
+            text += (text.empty() ? "" : ", ") + label(hide.name) + ": sight not checked (the boss is not near you)";
+        else if (pMap && bossSpot != spots.end() &&
+            pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + eyeHeight, hide.x, hide.y, hide.z + 1.0f))
             text += (text.empty() ? "" : ", ") + label(hide.name) + " can see " + label("boss") + " (it does not hide)";
         for (PartyBotSpot const& spot : spots)
         {
@@ -5131,6 +5182,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
         if (!onHide.empty())
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
+        PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
+            PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");
@@ -5226,18 +5279,24 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         }
         Map* pMap = pPlayer->GetMap();
         float const eye = PlanBossEyeHeight(pPlayer, plan, inMap);
+        if (eye <= 0.0f)
+        {
+            PlanReply(pPlayer, "Find hide: not done (" + title + " is not within 250 yd of you: his eye height is unknown).");
+            SetSentErrorMessage(true);
+            return false;
+        }
         float const frontAngle = pMt ? std::atan2(pMt->y - pBossSpot->y, pMt->x - pBossSpot->x) : 0.0f;
         float const half = (60.0f + 15.0f) * M_PI_F / 180.0f;
         auto const hidden = [&](float px, float py, float pz)
         {
             static float const offsets[5][2] = { { 0.0f, 0.0f }, { 3.0f, 0.0f }, { -3.0f, 0.0f }, { 0.0f, 3.0f }, { 0.0f, -3.0f } };
-            // The fight's check: from the hider (its height) to his position + 1 yd (GetLosCheckPosition); the hider
-            // may stand 1.2 yd off the point (self-test 15:21), so the point and 4 points around it.
+            // The game's check (his area spells): from him (his eye height) to the hider + 1 yd; the hider may stand
+            // 1.2 yd off the point (self-test 15:21), so the point and 4 points around it.
             static float const around[5][2] = { { 0.0f, 0.0f }, { 1.2f, 0.0f }, { -1.2f, 0.0f }, { 0.0f, 1.2f }, { 0.0f, -1.2f } };
             for (auto const& o : offsets)
                 for (auto const& h : around)
-                    if (pPlayer->IsWithinLOSAtPosition(px + h[0], py + h[1], pz, pBossSpot->x + o[0], pBossSpot->y + o[1],
-                        pBossSpot->z + 1.0f, true, 0.0f))
+                    if (pMap->isInLineOfSight(pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + eye,
+                        px + h[0], py + h[1], pz + 1.0f, true))
                         return false;
             if (pMt)
             {
@@ -5567,7 +5626,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             switches.nuke = on;
             text = on ? "Nuke ON: damage dealers ignore the threat cap and the hide spots." : "Nuke OFF: threat cap and hiding as the plan says.";
         }
-        else if (key == "rotation" && active.swapSpell)
+        else if (key == "rotation" && !active.swapSpells.empty())
         {
             switches.swapOff = !on;
             text = on ? "Tank rotation ON: the next tank taunts after the boss's swap spell." : "Tank rotation OFF: no taunt swaps.";

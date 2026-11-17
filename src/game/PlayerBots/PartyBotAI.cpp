@@ -4441,6 +4441,7 @@ void PartyBotAI::LearnSpellsAndTalentsForLevel(bool resetTalents)
 }
 
 // Class books that only drop in raids (checked in the loot tables): bots start pre-raid.
+#define PB_ITEM_TOME_TRANQ_SHOT 16665
 static uint32 const RaidOnlyClassBooks[] =
 {
     // Ruins of Ahn'Qiraj (Kurinnaxx, Rajaxx, Moam, Buru, Ayamiss, Ossirian)
@@ -4453,7 +4454,7 @@ static uint32 const RaidOnlyClassBooks[] =
     21297, 21298, 21299,    // warrior: Heroic Strike IX, Battle Shout VII, Revenge VI
     21300, 21302, 21303,    // rogue: Backstab IX, Deadly Poison V, Feint V
     21304, 21306, 21307,    // hunter: Multi-Shot V, Serpent Sting IX, Aspect of the Hawk VII
-    16665,                  // Tome of Tranquilizing Shot (Lucifron, Molten Core)
+    PB_ITEM_TOME_TRANQ_SHOT, // Tome of Tranquilizing Shot (Lucifron, Molten Core): learned from gear level 2
     22739,                  // Tome of Polymorph: Turtle (Gahz'ranka, Zul'Gurub)
 };
 
@@ -4487,7 +4488,10 @@ void PartyBotAI::LearnClassBookSpells()
 
             SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(spellId);
             std::string const name = pSpell ? pSpell->SpellName[0] + (pSpell->Rank[0].empty() ? "" : " (" + pSpell->Rank[0] + ")") : std::to_string(spellId);
-            if (std::find(std::begin(RaidOnlyClassBooks), std::end(RaidOnlyClassBooks), proto.ItemId) != std::end(RaidOnlyClassBooks))
+            // User rules 2026-11-16: Molten Core loot is allowed from gear level 2 (pre-BWL): Tome of Tranquilizing Shot.
+            bool const mcBookAllowed = proto.ItemId == PB_ITEM_TOME_TRANQ_SHOT && GetDefaultGearLevel() >= 2;
+            if (!mcBookAllowed &&
+                std::find(std::begin(RaidOnlyClassBooks), std::end(RaidOnlyClassBooks), proto.ItemId) != std::end(RaidOnlyClassBooks))
             {
                 skipped += (skipped.empty() ? "" : ", ") + name;
                 continue;
@@ -5546,7 +5550,7 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
 // threat halved anyway, the boss went for a healer): read from the spell hit, not from the damage.
 void PartyBotAI::OnSpellHitBy(Unit* pCaster, SpellEntry const* pSpell)
 {
-    if (!me || !pCaster || !pSpell || m_role != ROLE_TANK || pCaster->GetVictim() != me || pSpell->Id != GetBossSwapSpell(m_leaderGuid))
+    if (!me || !pCaster || !pSpell || m_role != ROLE_TANK || pCaster->GetVictim() != me || !IsBossSwapSpell(m_leaderGuid, pSpell->Id))
         return;
     m_swapHitMs = WorldTimer::getMSTime();
     m_swapBossGuid = pCaster->GetObjectGuid();
@@ -7284,12 +7288,21 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (profile.burstSpells.empty())
                 problem("burst needs the boss spell, e.g. burst 22539");
         }
+        else if (key == "tranq")
+        {
+            uint32 aura = 0;
+            if (in >> aura && aura)
+                profile.tranqAura = aura;
+            else
+                problem("tranq needs the boss's frenzy aura, e.g. tranq 23342");
+        }
         else if (key == "tankswap")
         {
             uint32 spell = 0;
-            if (in >> spell && spell)
-                profile.swapSpell = spell;
-            else
+            while (in >> spell)
+                if (spell)
+                    profile.swapSpells.push_back(spell);
+            if (profile.swapSpells.empty())
                 problem("tankswap needs the boss spell, e.g. tankswap 23339");
         }
         else if (key == "healwait")
@@ -7497,7 +7510,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# kill <entry> ..: damage dealers take fighting enemies of these creature entries first, in this order.\n"
             "# hide <aura> <stacks> [healer <stacks>]: a bot with that many stacks of the aura walks to spot hide (out of\n"
             "#   the boss's sight) and comes back when the aura is gone; never the tank he hits; at most half the healers.\n"
-            "# tankswap <spell>: when the boss's spell lands on the tank he hits, the next tank (MT, OT1, OT2, ..., in\n"
+            "# tranq <aura>: when the boss has this frenzy aura, the lowest-numbered hunter with Tranquilizing Shot ready\n"
+            "#   (alive, in range and sight) removes it; the hunters take turns.\n"
+            "# tankswap <spell> ..: when one of the boss's spells lands on the tank he hits, the next tank (MT, OT1, OT2, ..., in\n"
             "#   melee, taunt ready, not hiding) taunts him; tanks keep their own spots (no move to spot mt).\n"
             "# healwait <s>: on a tank pull healers wait only <s> seconds (no line: the whole pull timer).\n"
             "# burst <spell> ..: the boss's big hits on his tank. When he starts casting one: that tank drinks a fire protection\n"
@@ -7547,8 +7562,15 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "pets on\n";
     if (profile.hideAura)
         file << "hide " << profile.hideAura << ' ' << uint32(profile.hideStacks) << " healer " << uint32(profile.hideHealerStacks) << '\n';
-    if (profile.swapSpell)
-        file << "tankswap " << profile.swapSpell << '\n';
+    if (profile.tranqAura)
+        file << "tranq " << profile.tranqAura << '\n';
+    if (!profile.swapSpells.empty())
+    {
+        file << "tankswap";
+        for (uint32 spell : profile.swapSpells)
+            file << ' ' << spell;
+        file << '\n';
+    }
     if (!profile.burstSpells.empty())
     {
         file << "burst";
@@ -7898,14 +7920,86 @@ bool PartyBotAI::HasBossBurst(ObjectGuid leaderGuid)
     return itr != s_activeBoss.end() && !itr->second.burstSpells.empty();
 }
 
-uint32 PartyBotAI::GetBossSwapSpell(ObjectGuid leaderGuid)
+bool PartyBotAI::IsBossSwapSpell(ObjectGuid leaderGuid, uint32 spellId)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
     if (itr == s_activeBoss.end())
-        return 0;
+        return false;
     auto const sw = s_planSwitches.find(leaderGuid);
-    return sw != s_planSwitches.end() && sw->second.swapOff ? 0 : itr->second.swapSpell; // 28: tank rotation switch
+    if (sw != s_planSwitches.end() && sw->second.swapOff) // 28: tank rotation switch
+        return false;
+    return std::find(itr->second.swapSpells.begin(), itr->second.swapSpells.end(), spellId) != itr->second.swapSpells.end();
+}
+
+uint32 PartyBotAI::GetBossTranqAura(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    return itr != s_activeBoss.end() ? itr->second.tranqAura : 0;
+}
+
+// Plan line "tranq <aura>" (Flamegor's Frenzy every 10 s, Tranquilizing Shot 20 s cooldown; also Magmadar, Chromaggus,
+// Huhuran): while the boss has the aura, the lowest-numbered hunter whose shot is off cooldown, with the mana, alive, not
+// hiding or feigned, and with the boss in range and sight shoots it (stops a cast for it). The others keep their rotation;
+// the next frenzy goes to the next ready hunter. True when this bot shot.
+bool PartyBotAI::UpdateTranqShot()
+{
+    if (!m_spells.hunter.pTranquilizingShot)
+        return false;
+    uint32 const aura = GetBossTranqAura(m_leaderGuid);
+    PartyBotBossProfile profile;
+    if (!aura || !GetActiveBossProfile(m_leaderGuid, profile))
+        return false;
+    Creature* pBoss = me->FindNearestCreature(profile.entry, 60.0f, true);
+    if (!pBoss || !pBoss->IsInCombat() || !pBoss->HasAura(aura))
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    auto const canShoot = [pBoss](Player* pHunter, PartyBotAI const* pAI)
+    {
+        SpellEntry const* pShot = pAI->m_spells.hunter.pTranquilizingShot;
+        if (!pShot || !pHunter->IsAlive() || pAI->m_hiding || pHunter->HasAuraType(SPELL_AURA_FEIGN_DEATH) ||
+            pHunter->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || !pHunter->IsSpellReady(pShot) ||
+            pHunter->GetPower(POWER_MANA) < Spell::CalculatePowerCost(pShot, pHunter))
+            return false;
+        SpellRangeEntry const* pRange = sSpellRangeStore.LookupEntry(pShot->rangeIndex);
+        float const dist = pHunter->GetDistance(pBoss);
+        return dist <= Spells::GetSpellMaxRange(pRange) && dist >= Spells::GetSpellMinRange(pRange) && pHunter->IsWithinLOSInMap(pBoss);
+    };
+    PartyBotAI const* pChosen = nullptr;
+    uint32 best = UINT32_MAX;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (pMember->GetClass() == CLASS_HUNTER && pMember->IsInMap(me))
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (canShoot(pMember, pAI) && pAI->GetClassNumber() < best)
+                    {
+                        best = pAI->GetClassNumber();
+                        pChosen = pAI;
+                    }
+    if (pChosen != this)
+        return false;
+    if (me->HasGCD(m_spells.hunter.pTranquilizingShot))
+        return true; // its turn: wait out the global cooldown, start nothing else
+    if (me->IsNonMeleeSpellCasted(false))
+        me->InterruptNonMeleeSpells(false);
+    if (DoCastSpell(pBoss, m_spells.hunter.pTranquilizingShot) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tranq] %s (hunter%u): Tranquilizing Shot on %s (%.0f yd)", me->GetName(), best,
+        GetLogName(pBoss).c_str(), me->GetDistance(pBoss));
+    return true;
+}
+
+bool PartyBotAI::HasBossSwap(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_bossMutex);
+    auto const itr = s_activeBoss.find(leaderGuid);
+    if (itr == s_activeBoss.end() || itr->second.swapSpells.empty())
+        return false;
+    auto const sw = s_planSwitches.find(leaderGuid);
+    return sw == s_planSwitches.end() || !sw->second.swapOff;
 }
 
 PartyBotPlanSwitches PartyBotAI::GetPlanSwitches(ObjectGuid leaderGuid)
@@ -11415,7 +11509,7 @@ bool PartyBotAI::UpdateStackHide()
             pBoss = me->GetMap()->GetUnit(pHolder->GetCasterGuid());
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hide] %s: on spot hide after %.1f s (%s)", me->GetName(),
             WorldTimer::getMSTimeDiffToNow(m_hideStartMs) / 1000.0f,
-            !pBoss ? "boss unknown" : me->IsWithinLOSInMap(pBoss) ? "BOSS STILL IN SIGHT: spot does not hide" : "out of his sight");
+            !pBoss ? "boss unknown" : pBoss->IsWithinLOSInMap(me) ? "BOSS STILL IN SIGHT: spot does not hide" : "out of his sight");
     }
     // 27: a healer on the hide spot heals whoever it can see from there (no new stacks out of his sight).
     if (m_hideArrived && m_role == ROLE_HEALER && !me->IsNonMeleeSpellCasted(false))
@@ -11624,7 +11718,7 @@ bool PartyBotAI::UpdateBurstPrep()
 
 bool PartyBotAI::UpdateTauntSwap()
 {
-    if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !GetBossSwapSpell(m_leaderGuid))
+    if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !HasBossSwap(m_leaderGuid))
         return false;
     Group* pGroup = me->GetGroup();
     if (!pGroup)
@@ -11635,7 +11729,6 @@ bool PartyBotAI::UpdateTauntSwap()
     // Self-test 14:55: announced again every tick of the cast (the taunt clears the mark; the victim changes) = 2-3 taunts
     // per Wing Buffet. One announcement per boss per PB_SWAP_CAST_ONCE_MS.
     static std::map<ObjectGuid, uint32> s_swapCastAnnounced;
-    uint32 const swapSpell = GetBossSwapSpell(m_leaderGuid);
     // 28 stage 4 (user: "taunt off"): the tank he hits below PB_TAUNT_OFF_PCT health calls the next tank (once per 6 s).
     if (me->GetHealthPercent() < PB_TAUNT_OFF_PCT && (!m_swapHitMs || WorldTimer::getMSTimeDiffToNow(m_swapHitMs) > 6000))
         for (Unit* pAttacker : me->GetAttackers())
@@ -11650,7 +11743,7 @@ bool PartyBotAI::UpdateTauntSwap()
     for (Unit* pAttacker : me->GetAttackers())
         if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             if (Spell const* pCast = pAttacker->GetCurrentSpell(CURRENT_GENERIC_SPELL))
-                if (pCast->m_spellInfo->Id == swapSpell &&
+                if (IsBossSwapSpell(m_leaderGuid, pCast->m_spellInfo->Id) &&
                     WorldTimer::getMSTimeDiffToNow(s_swapCastAnnounced[pAttacker->GetObjectGuid()]) > PB_SWAP_CAST_ONCE_MS)
                 {
                     s_swapCastAnnounced[pAttacker->GetObjectGuid()] = WorldTimer::getMSTime();
@@ -11778,7 +11871,7 @@ bool PartyBotAI::UpdateBossOnSpot()
 }
 
 // 28 stage 4 (user 2026-11-16): the pulling tank stays on the pull spot. It shoots its ranged weapon only when the boss is in
-// range, in sight and walking toward it (his distance shrank over the last half second), with no other enemy within
+// range, in sight and walking toward it (his distance shrank over the last half second) or standing still, with no other enemy within
 // PB_SPOTPULL_TRASH_DIST of him (never pull trash). A shot that did not start the fight is repeated under the same rule.
 // Without a ranged weapon it waits until the boss sees it. Always true (the job goes on until the boss fights or timeout).
 bool PartyBotAI::UpdateTankPullShot(Unit* pBoss, float sinceStart)
@@ -11811,9 +11904,11 @@ bool PartyBotAI::UpdateTankPullShot(Unit* pBoss, float sinceStart)
         waitLog("no ranged weapon, he has to see me");
         return true;
     }
-    if (!approaching)
+    // 2026-11-16 (Ebonroc rests 5 min at his patrol end, Flamegor wanders in place): a boss standing still is shot too;
+    // only one walking away is not (13:02: the shot missed as Firemaw walked out of range).
+    if (!approaching && pBoss->IsMoving())
     {
-        waitLog("he is not walking toward me");
+        waitLog("he is walking away from me");
         return true;
     }
     // Never pull trash: no other enemy (not fighting yet) near him.
@@ -13045,6 +13140,9 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
 void PartyBotAI::UpdateInCombatAI_Hunter()
 {
     MaintainHunterPet();
+
+    if (UpdateTranqShot())
+        return;
 
     // 25 (user 2026-11-15): in a boss fight, Feign Death every time it is ready together with the Frost Trap, lay
     // the trap while feigned (out of combat), stand up after PB_THREAT_FEIGN_MS and shoot on; the whole fight.

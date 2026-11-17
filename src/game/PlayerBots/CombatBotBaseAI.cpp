@@ -665,6 +665,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.hunter.pDisengage))
                         m_spells.hunter.pDisengage = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0].find("Tranquilizing Shot") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.hunter.pTranquilizingShot))
+                        m_spells.hunter.pTranquilizingShot = pSpellEntry;
+                }
                 else if (pSpellEntry->SpellName[0].find("Distracting Shot") != std::string::npos)
                 {
                     if (IsHigherRankSpell(m_spells.hunter.pDistractingShot))
