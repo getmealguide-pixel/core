@@ -834,10 +834,14 @@ bool ChatHandler::PartyBotAddRequirementCheck(Player const* pPlayer, Player cons
 
     if (Map const* pMap = pPlayer->GetMap())
     {
+        // 2026-11-17 (user): GMs do not count, as in the server's own limit (DungeonMap::CanEnter): a GM watching in
+        // the raid copy (40 players + watcher) blocked every re-added bot.
         if (pMap->IsDungeon() &&
-            pMap->GetPlayers().getSize() >= pMap->GetMapEntry()->maxPlayers)
+            pMap->GetPlayersCountExceptGMs() >= pMap->GetMapEntry()->maxPlayers)
         {
             SendSysMessage("Cannot add more bots. Instance is full.");
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: add refused: instance full (%u players, %u without GMs, limit %u)",
+                pPlayer->GetName(), uint32(pMap->GetPlayers().getSize()), pMap->GetPlayersCountExceptGMs(), pMap->GetMapEntry()->maxPlayers);
             return false;
         }
     }
@@ -6166,6 +6170,26 @@ bool ChatHandler::HandlePartyBotRemoveCommand(char* args)
         return true;
     }
 
+    // 2026-11-17 (user: prove a GM watcher cannot block a re-added bot; the self-test leader selects nothing):
+    // .partybot remove <bot name | number (melee8, healer2, mt, ot1) | class number (mage3)> = that bot of your group.
+    if (word)
+    {
+        Player* pPlayer = GetSession()->GetPlayer();
+        std::string const wanted = ToLowerText(word);
+        for (auto const& bot : GetLeaderBots(pPlayer))
+            if (ToLowerText(bot.first->GetName()) == wanted || bot.second->GetNumberName() == wanted ||
+                bot.second->GetClassNumberName() == wanted)
+            {
+                bot.second->botEntry->requestRemoval = true;
+                PSendSysMessage("%s removed.", bot.first->GetName());
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: remove %s (%s)", pPlayer->GetName(), wanted.c_str(), bot.first->GetName());
+                return true;
+            }
+        PSendSysMessage("No bot of your group is called or numbered %s.", word);
+        SetSentErrorMessage(true);
+        return false;
+    }
+
     Player* pTarget = GetSelectedPlayer();
     if (!pTarget)
     {
@@ -6378,7 +6402,7 @@ bool ChatHandler::HandleBattleBotShowAllPathsCommand(char* args)
 #define PB_SELFTEST_PULL_MS (7 * MINUTE * IN_MILLISECONDS)   // after Boss Go: the boss must fight within this
 #define PB_SELFTEST_FIGHT_MS (15 * MINUTE * IN_MILLISECONDS) // fight longer than this = timeout
 
-enum SelfTestPhase : uint8 { PB_ST_IDLE, PB_ST_LOGIN, PB_ST_STEPS, PB_ST_PULL, PB_ST_FIGHT, PB_ST_REPORT, PB_ST_LOGOUT };
+enum SelfTestPhase : uint8 { PB_ST_IDLE, PB_ST_LOGIN, PB_ST_WATCHER, PB_ST_STEPS, PB_ST_PULL, PB_ST_FIGHT, PB_ST_REPORT, PB_ST_LOGOUT };
 
 struct SelfTestState
 {
@@ -6393,6 +6417,12 @@ struct SelfTestState
     uint32 botsAtStart = 0, minAlive = 0;
     ObjectGuid bossGuid;            // found alive once, then followed (dead = kill)
     std::vector<std::string> setup; // request lines 2..: commands run as the leader before the steps (e.g. findhide)
+    // 2026-11-17 (user watches self-tests as GM "Watcher"): request line "watcher <name>" logs that character in too
+    // (its account must be offline), puts it in GM mode, invisible, into the leader's raid copy (.goname) before the
+    // steps, and logs it out at the end. Proves a GM watcher changes nothing.
+    std::string watcherName;
+    uint32 watcherLow = 0;
+    bool watcherSent = false;
     std::vector<std::string> lines; // result lines
 };
 static SelfTestState s_selfTest;
@@ -6408,6 +6438,14 @@ static void SelfTestEnd(char const* result)
     SelfTestLine(std::string("RESULT: ") + result);
     s_selfTest.phase = PB_ST_REPORT;
     s_selfTest.phaseStart = WorldTimer::getMSTime();
+}
+
+// "40 players, 1 GM" in the leader's map (self-test step lines: who is in the raid copy).
+static std::string SelfTestMapCount(Player* pLeader)
+{
+    uint32 const all = pLeader->GetMap()->GetPlayers().getSize();
+    uint32 const gms = all - pLeader->GetMap()->GetPlayersCountExceptGMs();
+    return std::to_string(all) + " players, " + std::to_string(gms) + " GM" + (gms == 1 ? "" : "s");
 }
 
 static bool SelfTestCommand(Player* pLeader, std::string const& command)
@@ -6436,18 +6474,22 @@ static void UpdateSelfTest(uint32 diff)
         if (!fgets(line, sizeof(line), pFile))
             line[0] = 0;
         std::vector<std::string> setup;
+        std::string watcherName;
         for (char more[256] = {}; fgets(more, sizeof(more), pFile);)
         {
             std::string command = more;
             command.erase(command.find_last_not_of("\r\n ") + 1);
             if (!command.empty() && command[0] == '.')
                 setup.push_back(command);
+            else if (ToLowerText(command).compare(0, 8, "watcher ") == 0)
+                watcherName = command.substr(8);
         }
         fclose(pFile);
         remove(PB_SELFTEST_FILE);
         std::istringstream in(line);
         st = SelfTestState();
         st.setup = setup;
+        st.watcherName = watcherName;
         in >> st.leaderName >> st.mapId >> st.plan;
         st.plan = ToLowerText(st.plan);
         SelfTestLine("request: leader " + st.leaderName + ", plan " + std::to_string(st.mapId) + " " + st.plan);
@@ -6490,10 +6532,52 @@ static void UpdateSelfTest(uint32 diff)
                 st.phase = PB_ST_STEPS;
                 st.step = 1;
                 st.nextAction = now + 3000;
+                if (!st.watcherName.empty())
+                {
+                    ObjectGuid const watcherGuid = sObjectMgr.GetPlayerGuidByName(st.watcherName);
+                    if (watcherGuid.IsEmpty())
+                        return SelfTestEnd(("no watcher character " + st.watcherName).c_str());
+                    if (!sPlayerBotMgr.AddBot(watcherGuid.GetCounter(), false, new PlayerBotAI()))
+                        return SelfTestEnd("watcher could not log in (is its account online? log out first)");
+                    st.watcherLow = watcherGuid.GetCounter();
+                    st.phase = PB_ST_WATCHER;
+                    st.phaseStart = now;
+                }
             }
             else if (WorldTimer::getMSTimeDiff(st.phaseStart, now) > 60000)
                 SelfTestEnd("leader did not get into the world within 60 s");
             return;
+        case PB_ST_WATCHER:
+        {
+            if (!pLeader)
+                return SelfTestEnd("leader left the world while the watcher logged in");
+            Player* pWatcher = ObjectAccessor::FindPlayerNotInWorld(ObjectGuid(HIGHGUID_PLAYER, st.watcherLow));
+            if (pWatcher && pWatcher->GetSession() && !pWatcher->GetSession()->GetBot())
+            {
+                st.watcherLow = 0; // never touch the player's session
+                return SelfTestEnd("STOPPED: the watcher's account was logged in by a player");
+            }
+            if (WorldTimer::getMSTimeDiff(st.phaseStart, now) > 60000)
+                return SelfTestEnd("watcher did not reach the leader's raid copy within 60 s");
+            if (!pWatcher || !pWatcher->IsInWorld() || pWatcher->IsBeingTeleported())
+                return;
+            if (!st.watcherSent)
+            {
+                st.watcherSent = true;
+                for (char const* command : { ".gm on", ".gm visible off" })
+                    SelfTestCommand(pWatcher, command);
+                SelfTestCommand(pWatcher, ".goname " + st.leaderName);
+                return;
+            }
+            if (pWatcher->GetMap() != pLeader->GetMap())
+                return;
+            SelfTestLine("watcher " + st.watcherName + " is in the leader's raid copy (instance " +
+                std::to_string(pLeader->GetInstanceId()) + ", " + (pWatcher->IsGameMaster() ? "GM" : "NOT GM") + ", " +
+                (pWatcher->IsGMVisible() ? "VISIBLE" : "invisible") + "): " + SelfTestMapCount(pLeader));
+            st.phase = PB_ST_STEPS;
+            st.nextAction = now + 3000;
+            return;
+        }
         case PB_ST_STEPS:
         {
             if (!pLeader)
@@ -6522,7 +6606,8 @@ static void UpdateSelfTest(uint32 diff)
                 st.nextAction = now + 3000;
                 return;
             }
-            SelfTestLine("step " + std::to_string(st.step) + " " + label + ": " + (ok ? "done" : "NOT DONE (" + text + ")"));
+            SelfTestLine("step " + std::to_string(st.step) + " " + label + ": " + (ok ? "done" : "NOT DONE (" + text + ")") +
+                " [" + SelfTestMapCount(pLeader) + "]");
             if (!ok && kind != "spots")
                 return SelfTestEnd(("step " + label + " failed: " + text).c_str());
             if (!ok)
@@ -6619,6 +6704,11 @@ static void UpdateSelfTest(uint32 diff)
                 return;
             if (st.leaderLow)
                 sPlayerBotMgr.DeleteBot(st.leaderLow);
+            if (st.watcherLow)
+            {
+                sPlayerBotMgr.DeleteBot(st.watcherLow);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfTest] watcher logged out");
+            }
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfTest] finished, leader logged out");
             st = SelfTestState();
             return;

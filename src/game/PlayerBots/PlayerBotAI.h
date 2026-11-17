@@ -38,7 +38,10 @@ class PlayerBotAI: public PlayerAI
 
         virtual bool OnSessionLoaded(PlayerBotEntry* entry, WorldSession* sess);
         virtual void OnBotEntryLoad(PlayerBotEntry* entry) {}
-        virtual void OnPacketReceived(WorldPacket const* /*packet*/) {} // server has sent a packet to this session
+        // Server has sent a packet to this session. 2026-11-17: the plain bot (self-test leader/watcher) answers a map
+        // change (SMSG_NEW_WORLD) like CombatBotBaseAI does; without it a far teleport never finished (not in world =
+        // no UpdateAI). Bots that override this handle their own packets.
+        virtual void OnPacketReceived(WorldPacket const* packet);
         void UpdateAI(uint32 const /*diff*/) override; // Handle delayed teleports
         virtual void OnPlayerLogin() {}
         virtual void OnDamageTaken(Unit* /*pAttacker*/, uint32 /*damage*/, SpellEntry const* /*pSpell*/) {} // 23: death-cause log

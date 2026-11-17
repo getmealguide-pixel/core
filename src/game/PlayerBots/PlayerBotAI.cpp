@@ -47,6 +47,12 @@ void PlayerBotAI::UpdateAI(uint32 const diff)
         me->GetSession()->HandleMoveWorldportAck();
 }
 
+void PlayerBotAI::OnPacketReceived(WorldPacket const* packet)
+{
+    if (me && packet->GetOpcode() == SMSG_NEW_WORLD)
+        me->GetSession()->QueuePacket(std::make_unique<NullClientPacket>(MSG_MOVE_WORLDPORT_ACK));
+}
+
 void PlayerBotAI::ReportHeal(Unit* pHealer, Unit* pVictim, SpellEntry const* pSpell, uint32 amount, int32 gain, bool absorb)
 {
     if (!pHealer)
