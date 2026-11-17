@@ -45,7 +45,6 @@ enum PartyBotBlock : uint8
     PB_BLOCK_SPOT_WALK,    // walks back to its spot
     PB_BLOCK_OT_WAIT,      // off-tank waits for the main tank's threat
     PB_BLOCK_OT_HOLD,      // off-tank holds under the holding tank's threat
-    PB_BLOCK_TANK_CLEAR,   // steps away from the boss's tank (cleave)
     PB_BLOCK_EAT_DRINK,
     PB_BLOCK_BUFFING,      // out of combat: buffs / a cast while the group fights
     PB_BLOCK_HIDE,         // 27: out of the boss's sight until its stacking debuff is gone (Firemaw)
@@ -75,6 +74,7 @@ struct PartyBotFightStats
     uint8 tankSlot = 0;                  // last slot held alive in the fight (PB_TANK_SLOT_NONE = 0)
     uint32 stateMs[PB_FS_COUNT] = {};
     uint32 blockMs[PB_BLOCK_COUNT] = {};
+    uint8 lastState = 0, lastBlock = 0;   // 2026-11-17 fight recording: what the bot did at the last tick
     std::map<uint32, uint32> casts;      // spell id -> casts started
     uint32 cancels = 0;                  // own casts the bot stopped (heal target full, threat hold)
     uint32 targetSwitches = 0;
@@ -340,6 +340,11 @@ public:
     std::string BuildFightLine(uint64& damage, uint64& heal, uint64& overheal, std::map<std::string, uint64>& taken) const;
     void EvaluateFight(PartyBotFightRecord& rec, uint32 now);
     void WriteFightReport(PartyBotFightRecord& rec, char const* why, uint32 endMs);
+    // 2026-11-17 fight recording (boss fights, file per fight for tools/fightview.py; see PB_REC_* in the .cpp)
+    void RecordFight(PartyBotFightRecord& rec, uint32 now);
+    void RecordFightSnapshot(PartyBotFightRecord& rec, Creature* pBoss, std::vector<Player*> const& members, uint32 t,
+        std::string const& reason, PartyBotBossProfile const* pProfile) const;
+    void RecordBossHit(Unit const* pCaster, SpellEntry const* pSpell, uint32 damage, bool isDamage);
     void OrderStay();
     // Player's attack/pull order: leaves stay/hold and attacks; the target beats the skull and
     // other marks until it dies or another order replaces it. overrideCC (attack, not pull): the
@@ -566,7 +571,7 @@ public:
     void LogDeviceAura();                         // every tick: hit by a device's trap spell
     void LogSweepRogueThreats();                  // every tick: sweep rogue loses stealth / is attacked
     // 20a pull from the saved "pull" spot (.partybot hunterpull / tankpull): walk there, pull (hunter:
-    // one instant shot; tank: being seen, else a ranged shot or steps closer), walk back to the own
+    // one instant shot; tank: being seen, else a ranged shot from the pull spot), walk back to the own
     // spot; the boss follows. A tank then holds its spot.
     char const* StartSpotPull(Unit* pBoss);       // nullptr = started, else why not
     bool HasSpotPull() const { return !m_spotPullBossGuid.IsEmpty(); }
@@ -623,13 +628,14 @@ public:
     bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals
     uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
     bool m_burstPotionDone = false, m_burstCooldownDone = false; // 28 stage 4: tank, this cast
-    uint32 m_burstDodgeUntilMs = 0;               // 28 stage 4: stepping out of the burst cone until then
-    float m_burstDodgeX = 0.0f, m_burstDodgeY = 0.0f, m_burstDodgeZ = 0.0f;
     ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
     uint32 m_burstHealUntilMs = 0;
     bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"
+    void UpdateBackupTakeover();                  // 2026-11-17: a backup tank takes a front tank spot no living tank holds
+    uint32 m_backupCheckMs = 0;
     uint32 m_bossSpotCheckMs = 0;                 // 28 stage 4: last check
     bool m_bossSpotDrag = false;                  // 28 stage 4: dragging him back to spot "boss" (hold point moved)
+    bool m_bossSpotDragBack = false;              // 2026-11-17: reached spot boss, walking back to spot mt
     bool m_hiding = false;
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
     uint32 m_hideStartMs = 0;
@@ -760,10 +766,8 @@ public:
     bool IsWarlockInGroup() const;
     void SetHealJob(uint8 job) { m_healJob = job; }
     bool UpdateHealJob();                          // 23: tank / bomb healer jobs (boss profile heal line)
-    bool UpdateBossTankDistance();                 // 23: melee + non-target tanks keep PB_TANK_CLEAR_DIST from the boss's target
     uint8 m_healJob = PB_HEAL_JOB_NONE;
     ObjectGuid m_healJobBossGuid;
-    uint32 m_tankDistNoPlaceTime = 0;
     bool m_aggroRunToMt = false;                  // 23: melee with the boss's aggro runs to spot mt
     std::vector<uint32> m_consumeQueue;           // items still to use (flask)
     bool ShouldBandage(char const*& why) const;
@@ -970,7 +974,6 @@ public:
     SpotPullPhase m_spotPullPhase = PB_SPOTPULL_WALK;
     uint32 m_spotPullStart = 0;                  // job start (ms)
     uint32 m_spotPullShotTime = 0;               // shot cast (ms), 0 = not yet
-    uint8 m_spotPullSteps = 0;                   // 3 yd steps closer (out of range / sight)
     SpellCastResult m_spotPullLastResult = SPELL_CAST_OK; // last shot attempt (timeout log)
     float m_spotPullX = 0.0f, m_spotPullY = 0.0f, m_spotPullZ = 0.0f; // pull spot
     float m_spotPullBackX = 0.0f, m_spotPullBackY = 0.0f, m_spotPullBackZ = 0.0f; // own spot after the shot

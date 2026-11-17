@@ -4810,6 +4810,82 @@ static std::string PlanSpotGeometry(std::vector<PartyBotSpot> const& spots, Map 
     return text.empty() ? "no spots" : text;
 }
 
+// The boss's melee reach to a player (his combat reach + a player's 1.5 + the 4/3 yd melee offset, at least 5 yd);
+// 0 = the boss is not in this map within 250 yd.
+static float PlanBossMeleeReach(Player* pPlayer, PartyBotBossProfile const& plan, bool inMap)
+{
+    if (!inMap)
+        return 0.0f;
+    Creature const* pBoss = pPlayer->FindNearestCreature(plan.entry, 250.0f, true);
+    if (!pBoss)
+        pBoss = pPlayer->FindNearestCreature(plan.entry, 250.0f, false);
+    return pBoss ? std::max(5.0f, pBoss->GetCombatReach() + 1.5f + 4.0f / 3.0f) : 0.0f;
+}
+
+// Check (2026-11-17, user rule: while a boss plan is on bots stay on their saved spots, no walking into range or
+// sight): per saved spot whether its job works from there, problems only. Tank spots (mt, ot1..): in melee reach of
+// spot boss and seen by him (taunt is melee range in 1.12). Ranged spots: within 30 yd of spot boss and seen by him.
+// Healer spots: within 40 yd of every tank spot and in sight of it (heal range).
+static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map const* pMap, float eyeHeight, float meleeReach)
+{
+    auto const itr = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& spot) { return spot.name == "boss"; });
+    if (!pMap || itr == spots.end())
+        return "not checked (needs you in the map and spot boss saved)";
+    if (eyeHeight <= 0.0f || meleeReach <= 0.0f)
+        return "not checked (the boss is not within 250 yd)";
+    PartyBotSpot const& boss = *itr;
+    auto const isTank = [](std::string const& name)
+    {
+        return name == "mt" || (name.size() > 2 && name.compare(0, 2, "ot") == 0 && std::isdigit(static_cast<unsigned char>(name[2])));
+    };
+    auto const dist2d = [](PartyBotSpot const& a, PartyBotSpot const& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); };
+    std::string text;
+    char buf[200];
+    auto const add = [&text, &buf]() { text += (text.empty() ? "" : "; ") + std::string(buf); };
+    for (PartyBotSpot const& spot : spots)
+    {
+        bool const seen = pMap->isInLineOfSight(boss.x, boss.y, boss.z + eyeHeight, spot.x, spot.y, spot.z + 1.0f, true);
+        float const dist = dist2d(spot, boss);
+        if (isTank(spot.name))
+        {
+            if (dist > meleeReach || !seen)
+            {
+                snprintf(buf, sizeof(buf), "%s %.1f yd from spot boss%s%s", spot.name.c_str(), dist,
+                    dist > meleeReach ? " (OUT OF MELEE REACH" : "", dist > meleeReach ? (seen ? ")" : ", NOT SEEN by him)") : " (NOT SEEN by him: wall or bars)");
+                add();
+            }
+        }
+        else if (spot.name.compare(0, 6, "ranged") == 0)
+        {
+            if (dist > 30.0f || !seen)
+            {
+                snprintf(buf, sizeof(buf), "%s %.1f yd from spot boss%s%s", spot.name.c_str(), dist, dist > 30.0f ? " (OVER 30 YD)" : "",
+                    seen ? "" : " (NOT SEEN by him)");
+                add();
+            }
+        }
+        else if (spot.name.compare(0, 6, "healer") == 0 || spot.name == "meleeheal")
+        {
+            for (PartyBotSpot const& tank : spots)
+            {
+                if (!isTank(tank.name))
+                    continue;
+                float const toTank = dist2d(spot, tank);
+                bool const sight = pMap->isInLineOfSight(spot.x, spot.y, spot.z + 1.5f, tank.x, tank.y, tank.z + 1.5f, true);
+                if (toTank > 40.0f || !sight)
+                {
+                    snprintf(buf, sizeof(buf), "%s -> %s %.1f yd%s%s", spot.name.c_str(), tank.name.c_str(), toTank,
+                        toTank > 40.0f ? " (OVER HEAL RANGE 40 YD)" : "", sight ? "" : " (NO SIGHT)");
+                    add();
+                }
+            }
+        }
+    }
+    snprintf(buf, sizeof(buf), "%.1f", meleeReach);
+    return text.empty() ? "every tank, ranged and healer spot works from where it is (melee reach " + std::string(buf) + " yd)" :
+        text + " (melee reach " + std::string(buf) + " yd)";
+}
+
 static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<PartyBotSpot> const& spots, Map const* pMap,
     float eyeHeight)
 {
@@ -5188,6 +5264,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
         PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
             PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
+        PlanReply(pPlayer, "Check " + title + ": reach: " + PlanSpotReach(spots, inMap ? pPlayer->GetMap() : nullptr,
+            PlanBossEyeHeight(pPlayer, plan, inMap), PlanBossMeleeReach(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");

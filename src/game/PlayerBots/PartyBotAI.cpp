@@ -46,6 +46,15 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <set>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+#include "Config/Config.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -226,8 +235,6 @@ enum PartyBotSpells
 #define PB_OT_THREAT_DELAY 3000      // 20b: off-tank attacks once the boss has been on the main tank this long (ms)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
-#define PB_TANK_CLEAR_DIST 11.0f     // 23: melee/other tanks keep this from the boss's target (Cleave chain, bomb 10 yd)
-#define PB_TANK_CLEAR_CONE (70.0f * M_PI_F / 180.0f) // 23: ... and stay this far off his nose and his tail
 #define PB_THREAT_CAP_HIT 2000.0f    // 26: threat cap counts this much (a crit) on top of the current threat
 #define PB_KILL_MELEE_RANGE 15.0f    // 26: melee take kill-order enemies this close first
 #define PB_FOCUS_HIT 700             // 26: damage one group member already on an add is counted to deal next
@@ -772,6 +779,9 @@ Player* PartyBotAI::SelectShieldTarget() const
 
 bool PartyBotAI::WalkIntoRange(Unit* pTarget, float range, char const* tag, char const* what, float margin)
 {
+    // 2026-11-17 (user: only saved spots while a boss plan is on): no step toward the target; the spot must be in range.
+    if (HasActiveBossProfile(m_leaderGuid))
+        return false;
     bool const inRange = me->IsWithinDistInMap(pTarget, range - 2.0f);
     bool const inSight = me->IsWithinLOSInMap(pTarget);
     if (inRange && inSight)
@@ -1875,6 +1885,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // 28 stage 4 (user 2026-11-16 Firemaw): the tank he hits keeps the boss on spot "boss", nose toward spot mt.
     UpdateBossOnSpot();
+    UpdateBackupTakeover();
 
     UpdateHomeSpot(false);
 
@@ -1895,11 +1906,6 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (UpdateOffTankThreatHold())
     {
         m_block = PB_BLOCK_OT_HOLD;
-        return;
-    }
-    if (UpdateBossTankDistance())
-    {
-        m_block = PB_BLOCK_TANK_CLEAR;
         return;
     }
     // 26: adds turned away from the raid (tank) and melee out of their front (cleave); fighting goes on.
@@ -2442,19 +2448,27 @@ struct PartyBotFightRecord
     uint64 removedDamage = 0;
     uint64 removedHeal = 0;
     uint64 removedOverheal = 0;
+    // 2026-11-17 fight recording (boss fights; PB_REC_*)
+    FILE* recFile = nullptr;
+    bool recTried = false;                       // the file is opened once per fight
+    uint32 recPollMs = 0, recSampleMs = 0;
+    ObjectGuid recVictim;                        // whom the boss hits
+    Spell const* recCast = nullptr;              // boss cast in progress: identity only, never read
+    uint32 recCastId = 0, recLastCastId = 0;
+    std::set<ObjectGuid> recRoster, recDead;
 };
 
 static std::mutex s_fightMutex;
 static std::map<ObjectGuid, PartyBotFightRecord> s_fights; // leader -> current / last fight
 static uint32 s_lastFightId = 0;
 
-static_assert(PB_BLOCK_COUNT == 23, "fight report: block names below");
+static_assert(PB_BLOCK_COUNT == 22, "fight report: block names below");
 static char const* GetFightBlockName(uint8 block)
 {
     static char const* const names[PB_BLOCK_COUNT] = { "", "orb job", "leader away", "potion/bandage", "consumables",
         "fire dodge", "kiting", "spot pull", "threat hold", "wand/gun running", "device job", "device camp",
         "stealth order", "ranged pull", "pull wait", "boss grab", "walk to spot", "off-tank wait", "off-tank threat hold",
-        "away from tank", "eat/drink", "buffing", "hiding from stacks" };
+        "eat/drink", "buffing", "hiding from stacks" };
     return block < PB_BLOCK_COUNT ? names[block] : "?";
 }
 
@@ -2501,6 +2515,258 @@ static uint32 FightSeconds(uint32 ms)
     return (ms + 500) / 1000;
 }
 
+// 2026-11-17 fight recording (user-approved plan "timeline + map"): every raid fight with a world boss also writes
+// <LogsDir>/fights/<start>_<boss>_<fight id>.txt, read by tools/fightview.py (timeline, flags, uptime, map). Same start
+// and end as the [Fight] report. Times are ms since the fight start. Lines:
+//   fight <id> start <date> <time> map <map> instance <id> boss <entry> <name> plan <plan|->
+//   R <name> <label> <class> <role>            roster (label: mt, ot1, healer2, melee5, ranged3, leader, -)
+//   T <ms> <reason>                            a snapshot follows: every second ("tick") and at the start and end
+//   B <x> <y> <z> <facing> <hp%> <victim|->    of every boss cast with a cast time ("cast_start <spell>"; the
+//   S <name> <x> <y> <z> <facing> <hp%> <alive> <stacks> <hide> <state> <block>   end = the moment it lands).
+//                                              stacks: the plan's hide aura; hide 0 = not hiding, 1 = hiding unseen,
+//                                              2 = hiding, SEEN; state/block: numbers into the "states"/"blocks" lines
+//                                              (what the bot did, fight report buckets; -1 = not a bot)
+//   E <ms> cast_start <id> on <target> | cast <ms> | cone <deg> | radius <yd> | <spell name>
+//   E <ms> cast_end <id> <spell name>          E <ms> hit <id> <bot> (the cast-time spell landed on it)
+//   E <ms> victim <new> | from <old> | threat <name> <threat>, ..   E <ms> dmg <bot> <amount> <health after> <spell|melee>
+//   E <ms> death <name> | <last hits>          end <duration ms> <why>
+#define PB_REC_KEEP 50          // newest recordings kept
+#define PB_REC_POLL_MS 50       // boss cast, boss target and deaths checked this often
+#define PB_REC_SAMPLE_MS 1000   // position snapshot
+
+static std::string RecordDir()
+{
+    std::string dir = sConfig.GetStringDefault("LogsDir", "");
+    if (!dir.empty() && dir.back() != '/' && dir.back() != '\\')
+        dir += '/';
+    return dir + "fights";
+}
+
+// Creates the folder and keeps the newest PB_REC_KEEP - 1 recordings (names start with the date: name order = age).
+static void RecordPrune(std::string const& dir)
+{
+    std::vector<std::string> names;
+#ifdef _WIN32
+    _mkdir(dir.c_str());
+    _finddata_t data;
+    intptr_t const handle = _findfirst((dir + "/*.txt").c_str(), &data);
+    if (handle != -1)
+    {
+        do
+            names.push_back(data.name);
+        while (_findnext(handle, &data) == 0);
+        _findclose(handle);
+    }
+#else
+    mkdir(dir.c_str(), 0755);
+    if (DIR* pDir = opendir(dir.c_str()))
+    {
+        while (dirent* pEntry = readdir(pDir))
+        {
+            std::string const name = pEntry->d_name;
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".txt") == 0)
+                names.push_back(name);
+        }
+        closedir(pDir);
+    }
+#endif
+    std::sort(names.begin(), names.end());
+    for (size_t i = 0; i + PB_REC_KEEP - 1 < names.size(); ++i)
+        remove((dir + "/" + names[i]).c_str());
+}
+
+static char const* RecordClassName(uint8 playerClass)
+{
+    static char const* const names[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+    return playerClass < sizeof(names) / sizeof(names[0]) && *names[playerClass] ? names[playerClass] : "?";
+}
+
+void PartyBotAI::RecordFight(PartyBotFightRecord& rec, uint32 now)
+{
+    if (rec.bossGuid.IsEmpty())
+        return;
+    Creature* pBoss = me->GetMap()->GetCreature(rec.bossGuid);
+    PartyBotBossProfile profile;
+    bool const plan = GetActiveBossProfile(m_leaderGuid, profile);
+    if (!rec.recTried)
+    {
+        rec.recTried = true;
+        std::string const dir = RecordDir();
+        RecordPrune(dir);
+        std::tm parts = {};
+#ifdef _WIN32
+        localtime_s(&parts, &rec.startTime);
+#else
+        localtime_r(&rec.startTime, &parts);
+#endif
+        char stamp[32], date[32];
+        strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &parts);
+        strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &parts);
+        std::string boss = rec.bossName;
+        for (char& c : boss)
+            if (!isalnum(static_cast<unsigned char>(c)))
+                c = '_';
+        std::string const path = dir + "/" + stamp + "_" + boss + "_" + std::to_string(rec.id) + ".txt";
+        rec.recFile = fopen(path.c_str(), "w");
+        if (!rec.recFile)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u cannot write the recording %s", rec.id, path.c_str());
+            return;
+        }
+        fprintf(rec.recFile, "fight %u start %s map %u instance %u boss %u %s plan %s\n", rec.id, date, me->GetMapId(),
+            me->GetInstanceId(), pBoss ? pBoss->GetEntry() : 0, boss.c_str(), plan ? profile.name.c_str() : "-");
+        // The S lines' state and block numbers (fight report names).
+        static char const* const stateNames[PB_FS_COUNT] = { "cast", "held", "gcd", "swing", "move", "idle", "dead", "no control" };
+        fprintf(rec.recFile, "states");
+        for (char const* name : stateNames)
+            fprintf(rec.recFile, "|%s", name);
+        fprintf(rec.recFile, "\nblocks");
+        for (uint8 i = 0; i < PB_BLOCK_COUNT; ++i)
+            fprintf(rec.recFile, "|%s", GetFightBlockName(i));
+        fprintf(rec.recFile, "\n");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u recording to %s", rec.id, path.c_str());
+    }
+    if (!rec.recFile || (rec.recPollMs && WorldTimer::getMSTimeDiff(rec.recPollMs, now) < PB_REC_POLL_MS))
+        return;
+    rec.recPollMs = now;
+    uint32 const t = WorldTimer::getMSTimeDiff(rec.startMs, now);
+    FILE* const pFile = rec.recFile;
+
+    // Roster (once per member) and deaths (with the bot's last hits).
+    std::vector<Player*> members;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsInMap(me))
+                    members.push_back(pMember);
+    for (Player* pMember : members)
+    {
+        ObjectGuid const guid = pMember->GetObjectGuid();
+        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+        if (rec.recRoster.insert(guid).second)
+        {
+            std::string label = guid == m_leaderGuid ? "leader" : pAI ? pAI->GetNumberName() : "";
+            fprintf(pFile, "R %s %s %s %s\n", pMember->GetName(), label.empty() ? "-" : label.c_str(), RecordClassName(pMember->GetClass()),
+                !pAI ? "player" : pAI->m_role == ROLE_TANK ? "tank" : pAI->m_role == ROLE_HEALER ? "healer" :
+                pAI->m_role == ROLE_MELEE_DPS ? "melee" : pAI->m_role == ROLE_RANGE_DPS ? "ranged" : "-");
+        }
+        if (!pMember->IsAlive())
+        {
+            if (rec.recDead.insert(guid).second)
+            {
+                std::string hits;
+                if (pAI)
+                    for (std::string const& hit : pAI->m_diagLastHits)
+                        hits += (hits.empty() ? "" : " | ") + hit;
+                fprintf(pFile, "E %u death %s | %s\n", t, pMember->GetName(), hits.empty() ? "no hits recorded" : hits.c_str());
+            }
+        }
+        else
+            rec.recDead.erase(guid);
+    }
+    if (!pBoss)
+        return;
+
+    // Whom the boss hits (with the top of his threat list: why he changed).
+    Unit const* pVictim = pBoss->GetVictim();
+    ObjectGuid const victim = pVictim ? pVictim->GetObjectGuid() : ObjectGuid();
+    if (victim != rec.recVictim)
+    {
+        std::vector<std::pair<float, std::string>> threat;
+        for (auto const* pRef : pBoss->GetThreatManager().getThreatList())
+            if (Unit const* pUnit = me->GetMap()->GetUnit(pRef->getUnitGuid()))
+                threat.push_back({ pRef->getThreat(), pUnit->GetName() });
+        std::sort(threat.rbegin(), threat.rend());
+        std::string top;
+        for (size_t i = 0; i < threat.size() && i < 4; ++i)
+            top += (i ? ", " : "") + threat[i].second + ' ' + std::to_string(uint32(threat[i].first));
+        Unit const* pOld = rec.recVictim.IsEmpty() ? nullptr : me->GetMap()->GetUnit(rec.recVictim);
+        fprintf(pFile, "E %u victim %s | from %s | threat %s\n", t, pVictim ? pVictim->GetName() : "-",
+            pOld ? pOld->GetName() : "-", top.empty() ? "-" : top.c_str());
+        rec.recVictim = victim;
+    }
+
+    // Boss casts with a cast time: start and end (= the moment it lands), each with a snapshot of everyone.
+    Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!pCast)
+        pCast = pBoss->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+    uint32 const castId = pCast ? pCast->m_spellInfo->Id : 0;
+    if (rec.recCastId && (pCast != rec.recCast || castId != rec.recCastId))
+    {
+        SpellEntry const* pOld = sSpellMgr.GetSpellEntry(rec.recCastId);
+        std::string const name = pOld ? pOld->SpellName[0] : "?";
+        fprintf(pFile, "E %u cast_end %u %s\n", t, rec.recCastId, name.c_str());
+        RecordFightSnapshot(rec, pBoss, members, t, "cast_end " + name, plan ? &profile : nullptr);
+        rec.recCastId = 0;
+        rec.recCast = nullptr;
+    }
+    if (pCast && !rec.recCastId)
+    {
+        SpellEntry const* pSpell = pCast->m_spellInfo;
+        Unit const* pTarget = pCast->m_targets.getUnitTarget();
+        float const cone = sSpellMgr.GetSpellCone(pSpell->Id) * 180.0f / M_PI_F;
+        float const radius = Spells::GetSpellRadius(sSpellRadiusStore.LookupEntry(pSpell->EffectRadiusIndex[0]));
+        fprintf(pFile, "E %u cast_start %u on %s | cast %d | cone %.0f | radius %.1f | %s\n", t, pSpell->Id,
+            pTarget ? pTarget->GetName() : "-", pCast->GetCastTime(), cone, radius, pSpell->SpellName[0].c_str());
+        rec.recCastId = pSpell->Id;
+        rec.recLastCastId = pSpell->Id;
+        rec.recCast = pCast;
+        RecordFightSnapshot(rec, pBoss, members, t, "cast_start " + pSpell->SpellName[0], plan ? &profile : nullptr);
+    }
+
+    if (!rec.recSampleMs || WorldTimer::getMSTimeDiff(rec.recSampleMs, now) >= PB_REC_SAMPLE_MS)
+    {
+        rec.recSampleMs = now;
+        RecordFightSnapshot(rec, pBoss, members, t, "tick", plan ? &profile : nullptr);
+    }
+}
+
+void PartyBotAI::RecordFightSnapshot(PartyBotFightRecord& rec, Creature* pBoss, std::vector<Player*> const& members, uint32 t,
+    std::string const& reason, PartyBotBossProfile const* pProfile) const
+{
+    FILE* const pFile = rec.recFile;
+    Unit const* pVictim = pBoss->GetVictim();
+    fprintf(pFile, "T %u %s\nB %.1f %.1f %.1f %.2f %.0f %s\n", t, reason.c_str(), pBoss->GetPositionX(), pBoss->GetPositionY(),
+        pBoss->GetPositionZ(), pBoss->GetOrientation(), pBoss->GetHealthPercent(), pVictim ? pVictim->GetName() : "-");
+    for (Player* pMember : members)
+    {
+        uint32 stacks = 0;
+        if (pProfile && pProfile->hideAura)
+            if (SpellAuraHolder const* pHolder = pMember->GetSpellAuraHolder(pProfile->hideAura))
+                stacks = pHolder->GetStackAmount();
+        uint32 hide = 0;
+        int32 state = -1, block = 0;
+        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+        {
+            if (pAI->m_hiding && pMember->IsAlive())
+                hide = pBoss->IsWithinLOSInMap(pMember) ? 2 : 1; // Flame Buffet's own rule: sight from him (Spell.cpp)
+            if (pAI->m_fight.fightId == rec.id)
+            {
+                state = pAI->m_fight.lastState;
+                block = pAI->m_fight.lastBlock;
+            }
+        }
+        fprintf(pFile, "S %s %.1f %.1f %.1f %.2f %.0f %u %u %u %d %d\n", pMember->GetName(), pMember->GetPositionX(), pMember->GetPositionY(),
+            pMember->GetPositionZ(), pMember->GetOrientation(), pMember->GetHealthPercent(), pMember->IsAlive() ? 1 : 0, stacks, hide, state, block);
+    }
+}
+
+// Damage the fight's boss did to this bot, and which bots his cast-time spell landed on.
+void PartyBotAI::RecordBossHit(Unit const* pCaster, SpellEntry const* pSpell, uint32 damage, bool isDamage)
+{
+    std::lock_guard<std::mutex> lock(s_fightMutex);
+    auto const itr = s_fights.find(m_leaderGuid);
+    if (itr == s_fights.end() || !itr->second.active || !itr->second.recFile || pCaster->GetObjectGuid() != itr->second.bossGuid)
+        return;
+    PartyBotFightRecord& rec = itr->second;
+    uint32 const t = WorldTimer::getMSTimeDiff(rec.startMs, WorldTimer::getMSTime());
+    if (isDamage)
+        fprintf(rec.recFile, "E %u dmg %s %u %u %s\n", t, me->GetName(), damage, me->GetHealth() > damage ? me->GetHealth() - damage : 0,
+            pSpell ? pSpell->SpellName[0].c_str() : "melee");
+    else if (pSpell && pSpell->Id == rec.recLastCastId)
+        fprintf(rec.recFile, "E %u hit %u %s\n", t, pSpell->Id, me->GetName());
+}
+
 void PartyBotAI::UpdateFightReport()
 {
     uint32 const now = WorldTimer::getMSTime();
@@ -2516,6 +2782,8 @@ void PartyBotAI::UpdateFightReport()
             rec.lastEvalMs = now;
             EvaluateFight(rec, now);
         }
+        if (rec.active)
+            RecordFight(rec, now);
         if (rec.active)
         {
             fightId = rec.id;
@@ -2565,6 +2833,8 @@ void PartyBotAI::UpdateFightReport()
     m_fight.stateMs[state] += slice;
     if (state == PB_FS_BLOCKED)
         m_fight.blockMs[m_block] += slice;
+    m_fight.lastState = uint8(state);
+    m_fight.lastBlock = state == PB_FS_BLOCKED ? uint8(m_block) : 0;
 
     // A switch = a new enemy while the last one still lives (picking the next after a kill is none).
     if (pVictim && pVictim->GetObjectGuid() != m_fight.lastVictimGuid)
@@ -2698,6 +2968,12 @@ void PartyBotAI::WriteFightReport(PartyBotFightRecord& rec, char const* why, uin
     for (PartyBotFightLine const& line : lines)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u %s", rec.id, line.text.c_str());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u end of report", rec.id);
+    if (rec.recFile)
+    {
+        fprintf(rec.recFile, "end %u %s\n", durationMs, why);
+        fclose(rec.recFile);
+        rec.recFile = nullptr;
+    }
     rec.active = false;
 }
 
@@ -3232,7 +3508,7 @@ bool PartyBotAI::UpdateGroundFire()
 {
     // Melee damage dealers stay on the boss (the tank walks it out of the fire). The kiter is left out
     // while taking the boss, running out, waiting and feigning (not on the way back).
-    if (!me->IsAlive() || m_role == ROLE_MELEE_DPS ||
+    if (!me->IsAlive() || m_role == ROLE_MELEE_DPS || HasActiveBossProfile(m_leaderGuid) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -5542,7 +5818,10 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
     if (m_diagLastHits.size() > PB_DEATH_LOG_HITS)
         m_diagLastHits.pop_front();
     if (m_fight.fightId) // 26: fight report, damage taken by source
+    {
         m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
+        RecordBossHit(pAttacker, pSpell, damage, true);
+    }
 }
 
 // 27 taunt swap: the boss's swap spell (Firemaw Wing Buffet) landed on this tank while he was hitting it. 28 stage 4
@@ -5550,6 +5829,8 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
 // threat halved anyway, the boss went for a healer): read from the spell hit, not from the damage.
 void PartyBotAI::OnSpellHitBy(Unit* pCaster, SpellEntry const* pSpell)
 {
+    if (me && pCaster && pSpell && m_fight.fightId)
+        RecordBossHit(pCaster, pSpell, 0, false);
     if (!me || !pCaster || !pSpell || m_role != ROLE_TANK || pCaster->GetVictim() != me || !IsBossSwapSpell(m_leaderGuid, pSpell->Id))
         return;
     m_swapHitMs = WorldTimer::getMSTime();
@@ -9639,8 +9920,6 @@ void PartyBotAI::LogSweepRogueThreats()
 #define PB_SPOTPULL_PATROL_NEAR 70.0f       // 27: ... walks out to shoot him only once he is this close on its floor
 #define PB_SPOTPULL_AFTER_SHOT 20000        // after the shot: pickup + walk back within 20 s
 #define PB_SPOTPULL_SHOT_WAIT 3000          // shot cast, boss not fighting after 3 s: shoot again
-#define PB_SPOTPULL_STEP 3.0f               // yd closer when out of range or sight
-#define PB_SPOTPULL_MAX_STEPS 2
 #define PB_SPOTPULL_REACHED 1.5f            // yd: on a spot
 #define PB_SPOTPULL_SEEN_WAIT 2000          // tank on the pull spot: 2 s for the boss to see it before shooting / stepping closer
 #define PB_SPOTPULL_TRASH_DIST 25.0f        // 28 stage 4: no tank shot while another enemy (not fighting) is this close to the boss
@@ -9703,7 +9982,6 @@ char const* PartyBotAI::StartSpotPull(Unit* pBoss)
     m_spotPullPhase = PB_SPOTPULL_WALK;
     m_spotPullStart = WorldTimer::getMSTime();
     m_spotPullShotTime = 0;
-    m_spotPullSteps = 0;
     m_spotPullLastResult = SPELL_CAST_OK;
     m_spotPullX = pPull->x; m_spotPullY = pPull->y; m_spotPullZ = pPull->z;
     m_spotPullLastX = me->GetPositionX(); m_spotPullLastY = me->GetPositionY();
@@ -9874,12 +10152,13 @@ void PartyBotAI::GoToRoleSpot()
     OrderHoldSpot(me->GetMapId(), x, y, z);
     m_roleSpotName = name;
     m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
-    // 25 (user): hunters move freely in fights (range, line of sight), like melee.
-    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS && me->GetClass() != CLASS_HUNTER;
-    m_roleSpotLeash = m_role == ROLE_MELEE_DPS ? !m_homeSpot : m_role == ROLE_TANK && m_homeSpot;
+    // 2026-11-17 (user rule: while a boss plan is on, bots go only to saved plan spots; approved exceptions: melee reach): only melee
+    // damage dealers leave a home spot in a fight (hunters hold it too); tanks never step in from their spot.
+    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
+    m_roleSpotLeash = m_role == ROLE_MELEE_DPS && !m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
         me->GetDistance(x, y, z, SizeFactor::None), !m_homeSpot ? (m_roleSpotLeash ? ", melee leash" : "") :
-        m_role == ROLE_TANK ? ", home spot (fights what comes within 20 yd of it)" : m_homeHoldInFight ? ", home spot (held in fights)" :
+        m_role == ROLE_TANK ? ", home spot (held; fights what comes into its reach)" : m_homeHoldInFight ? ", home spot (held in fights)" :
         ", home spot (free in a fight)");
 }
 
@@ -11165,78 +11444,16 @@ bool PartyBotAI::UpdateHealJob()
     return pBombed->GetHealthPercent() < 90.0f && CastMainHeal(pBombed, GetHealNeed(pBombed));
 }
 
-// 23 (user 2026-11-15, Vael kill 01:16:30: Cleave from the off-tank killed 5 melee; the bombed main tank's
-// explosion 2): melee and tanks the boss is not hitting keep PB_TANK_CLEAR_DIST from the one he hits. They
-// slide around the boss at their own distance from him (so stay in melee reach), only on his sides (never
-// within PB_TANK_CLEAR_CONE of his nose or his tail), in sight of him.
-bool PartyBotAI::UpdateBossTankDistance()
-{
-    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_TANK) || !me->IsInCombat() || me->IsMoving() ||
-        !HasActiveBossProfile(m_leaderGuid))
-        return false;
-    Unit* pBoss = me->GetVictim();
-    if (!pBoss || !IsBossTarget(pBoss) || !pBoss->IsInCombat())
-        return false;
-    Unit* pTank = pBoss->GetVictim();
-    if (!pTank || pTank == me)
-        return false;
-    auto const centreDist = [](float x1, float y1, float x2, float y2) { return std::sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2)); };
-    float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
-    float const radius = centreDist(me->GetPositionX(), me->GetPositionY(), bx, by);
-    float const myAngle = pBoss->GetAngle(me), facing = pBoss->GetOrientation();
-    // Also when he turned and this bot is now off his sides (11:26 test: a rogue stood behind him).
-    // 26 (Razorgore kill: all 7 deaths = melee, his Cleave + War Stomp, "no free place on his sides"): behind is
-    // only closed for bosses with a tail attack (scripts: Onyxia, Nefarian, Vaelastrasz, Sapphiron).
-    uint32 const bossEntry = pBoss->GetEntry();
-    bool const tailAttack = bossEntry == 10184 || bossEntry == 11583 || bossEntry == 13020 || bossEntry == 15989;
-    float const myDiff = std::fabs(std::remainder(myAngle - facing, 2.0f * M_PI_F));
-    bool const offSide = myDiff < PB_TANK_CLEAR_CONE || (tailAttack && myDiff > M_PI_F - PB_TANK_CLEAR_CONE);
-    if (!offSide && centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()) >= PB_TANK_CLEAR_DIST)
-        return false;
-    for (int step = 1; step <= 12; ++step)
-        for (int sign : { 1, -1 })
-        {
-            float const angle = myAngle + sign * step * (M_PI_F / 18.0f); // 10 degree steps
-            float diff = std::fabs(std::remainder(angle - facing, 2.0f * M_PI_F)); // 0 = nose, pi = tail
-            if (diff < PB_TANK_CLEAR_CONE || (tailAttack && diff > M_PI_F - PB_TANK_CLEAR_CONE))
-                continue;
-            float x = bx + radius * std::cos(angle), y = by + radius * std::sin(angle), z = me->GetPositionZ();
-            if (centreDist(x, y, pTank->GetPositionX(), pTank->GetPositionY()) < PB_TANK_CLEAR_DIST)
-                continue;
-            me->UpdateAllowedPositionZ(x, y, z);
-            if (std::fabs(z - me->GetPositionZ()) > 3.0f || !pBoss->IsWithinLOS(x, y, z))
-                continue;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %.1f yd from %s (%s's target%s)%s: moves %.1f yd around him (side %.0f deg)",
-                me->GetName(), centreDist(me->GetPositionX(), me->GetPositionY(), pTank->GetPositionX(), pTank->GetPositionY()),
-                pTank->GetName(), GetLogName(pBoss).c_str(), IsDoomedToDie(pTank) ? ", bombed" : "",
-                offSide ? (myDiff < PB_TANK_CLEAR_CONE ? ", at his nose" : ", at his tail") : "",
-                centreDist(me->GetPositionX(), me->GetPositionY(), x, y), diff * 180.0f / M_PI_F);
-            if (m_holdPosition)
-            {
-                m_holdX = x; m_holdY = y; m_holdZ = z;
-            }
-            me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
-            return true;
-        }
-    if (!m_tankDistNoPlaceTime || WorldTimer::getMSTimeDiffToNow(m_tankDistNoPlaceTime) > 10000)
-    {
-        m_tankDistNoPlaceTime = WorldTimer::getMSTime();
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: near %s (%s's target) but no free place on his sides", me->GetName(),
-            pTank->GetName(), GetLogName(pBoss).c_str());
-    }
-    return false;
-}
-
 // 26 (user 2026-11-15 Razorgore: "the tank stands inside the raid with the dragonspawn, 10 cleaves per 4 s on the
 // raid"): a non-boss enemy faces the tank it hits and cleaves its front. A tank holding one in melee reach steps
 // around it to the side away from the ranged/healers standing in its front (within PB_CLEAVE_RANGE, PB_CLEAVE_CONE),
 // so the enemy turns its back to them; a melee damage dealer in the front of an enemy that hits someone else steps
 // behind it. Same distance from the enemy (melee reach kept), same floor, enemy in sight; one step per
-// PB_CLEAVE_MOVE_MS. Bosses keep their own rules (spots, UpdateBossTankDistance).
+// PB_CLEAVE_MOVE_MS. Bosses keep their own rules (spots). Off while a boss plan is on (2026-11-17 only saved spots).
 void PartyBotAI::UpdateCleavePosition()
 {
     if ((m_role != ROLE_TANK && m_role != ROLE_MELEE_DPS) || !me->IsInCombat() || me->IsMoving() ||
-        me->IsNonMeleeSpellCasted(false, false, true))
+        me->IsNonMeleeSpellCasted(false, false, true) || HasActiveBossProfile(m_leaderGuid))
         return;
     Unit* pVictim = me->GetVictim();
     if (!pVictim || !pVictim->IsAlive() || IsBossTarget(pVictim) || !me->CanReachWithMeleeAutoAttack(pVictim) ||
@@ -11564,14 +11781,6 @@ bool PartyBotAI::UpdateBurstPrep()
 {
     if (!me->IsAlive() || !me->IsInCombat() || !HasBossBurst(m_leaderGuid))
         return false;
-    // 28 stage 4 (self-test 15:27:41: Firemaw turned to a non-tank for a moment and the breath hit the whole stack):
-    // stepping out of the cone (below) goes on until the cast is over.
-    if (m_burstDodgeUntilMs && int32(m_burstDodgeUntilMs - WorldTimer::getMSTime()) > 0)
-    {
-        WalkToPoint(me, m_burstDodgeX, m_burstDodgeY, m_burstDodgeZ);
-        return true;
-    }
-    m_burstDodgeUntilMs = 0;
     // Healers act once per cast; the tank retries during the cast (its global cooldown blocks potions, self-test 15:10).
     bool const sameCast = m_burstPrepMs && WorldTimer::getMSTimeDiffToNow(m_burstPrepMs) < PB_BURST_PREP_MS;
     if (sameCast && (m_role != ROLE_TANK || (m_burstPotionDone && m_burstCooldownDone)))
@@ -11585,38 +11794,8 @@ bool PartyBotAI::UpdateBurstPrep()
     Unit* pTank = pBoss->GetVictim();
     if (!pTank || !pTank->IsAlive())
         return false;
-    // Everyone but his target: in the cone (spell_cone angle + 20 deg, spell radius + 3 yd) at the cast start = run
-    // sideways to just outside it (same distance from him, the nearer side), held until the cast is over.
-    if (pTank != me && !sameCast)
-    {
-        SpellEntry const* pSpell = pCast->m_spellInfo;
-        float const arc = sSpellMgr.GetSpellCone(pSpell->Id) + 20.0f * M_PI_F / 180.0f;
-        float const radius = Spells::GetSpellRadius(sSpellRadiusStore.LookupEntry(pSpell->EffectRadiusIndex[0])) + 3.0f;
-        float const dist = pBoss->GetDistance(me, SizeFactor::None);
-        if (arc > 0.0f && dist <= radius && pBoss->HasInArc(me, arc))
-        {
-            float const facing = pBoss->GetOrientation();
-            float const rel = std::remainder(pBoss->GetAngle(me) - facing, 2.0f * M_PI_F);
-            for (float side : { rel >= 0.0f ? 1.0f : -1.0f, rel >= 0.0f ? -1.0f : 1.0f })
-            {
-                float const a = facing + side * (arc * 0.5f + 25.0f * M_PI_F / 180.0f);
-                float const d = std::max(8.0f, dist);
-                float const x = pBoss->GetPositionX() + d * std::cos(a), y = pBoss->GetPositionY() + d * std::sin(a);
-                float const z = me->GetMap()->GetHeight(x, y, me->GetPositionZ() + 3.0f);
-                if (z <= INVALID_HEIGHT || std::fabs(z - me->GetPositionZ()) > 4.0f)
-                    continue;
-                m_burstPrepMs = WorldTimer::getMSTime();
-                m_burstDodgeUntilMs = WorldTimer::getMSTime() + 2500;
-                m_burstDodgeX = x; m_burstDodgeY = y; m_burstDodgeZ = z;
-                if (me->IsNonMeleeSpellCasted(false))
-                    me->InterruptNonMeleeSpells(false);
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: in %s's %s cone (%.1f yd), steps out (%.1f yd)", me->GetName(),
-                    GetLogName(pBoss).c_str(), pSpell->SpellName[0].c_str(), dist, me->GetDistance(x, y, z, SizeFactor::None));
-                WalkToPoint(me, x, y, z);
-                return true;
-            }
-        }
-    }
+    // 2026-11-17 (user): no step out of the cone to a computed point (09:24 self-test: the whole raid ran across the
+    // room). Bots stay on their saved spots; the spots keep them out of his front.
     if (m_role != ROLE_TANK && m_role != ROLE_HEALER)
         return false;
     if (!sameCast)
@@ -11815,8 +11994,8 @@ bool PartyBotAI::UpdateTauntSwap()
 // that, tell the tank to position him so he does not kill the raid, nose to him at his tank spot"): spot "boss" (saved
 // by the user) is where the boss stands. The tank he hits (any slot; the one that gets him takes spot mt) stands on spot
 // mt; he faces it, so his nose points from spot boss toward spot mt. Once a second: when he is more than
-// PB_BOSS_SPOT_SLACK from spot boss, the tank walks to the point just past spot boss (seen from him), so he follows it
-// onto the spot; then it goes back to spot mt and he only turns.
+// PB_BOSS_SPOT_SLACK from spot boss, the tank walks onto spot boss (he follows), then back to spot mt (he follows and
+// stops in its reach, on spot boss). 2026-11-17 (user): saved spots only (was a computed point just past spot boss).
 #define PB_BOSS_SPOT_CHECK_MS 1000
 #define PB_BOSS_SPOT_SLACK 3.0f
 bool PartyBotAI::UpdateBossOnSpot()
@@ -11854,20 +12033,114 @@ bool PartyBotAI::UpdateBossOnSpot()
         }
         return false;
     }
-    // Walk to the point just past spot boss on the line from him: he follows and stops on the spot.
-    float const angle = pBoss->GetAngle(pSpot->x, pSpot->y);
-    float const reach = std::max(2.0f, (pBoss->GetCombatReach() + me->GetCombatReach()) * 0.8f);
-    float const x = pSpot->x + reach * std::cos(angle), y = pSpot->y + reach * std::sin(angle);
-    float z = me->GetMap()->GetHeight(x, y, pSpot->z + 3.0f);
-    if (z <= INVALID_HEIGHT || std::fabs(z - pSpot->z) > 3.0f)
-        z = pSpot->z;
-    if (!m_bossSpotDrag || me->GetDistance(x, y, z, SizeFactor::None) > 2.0f)
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: %s is %.1f yd off spot boss, brings him back (walks %.1f yd)",
-            me->GetName(), GetLogName(pBoss).c_str(), off, me->GetDistance(x, y, z, SizeFactor::None));
-    m_bossSpotDrag = true;
-    m_holdMapId = me->GetMapId();
-    m_holdX = x; m_holdY = y; m_holdZ = z;   // spot name stays "mt": back there once he is on spot boss
+    if (!m_bossSpotDrag)
+    {
+        m_bossSpotDrag = true;
+        m_bossSpotDragBack = false;
+        m_holdMapId = me->GetMapId();
+        m_holdX = pSpot->x; m_holdY = pSpot->y; m_holdZ = pSpot->z;   // spot name stays "mt"
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: %s is %.1f yd off spot boss, brings him back: walks onto spot boss (%.1f yd)",
+            me->GetName(), GetLogName(pBoss).c_str(), off, me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
+        return true;
+    }
+    if (!m_bossSpotDragBack && me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) <= PB_SPOTPULL_REACHED)
+    {
+        m_bossSpotDragBack = true;
+        m_holdX = pMt->x; m_holdY = pMt->y; m_holdZ = pMt->z;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: on spot boss, back to spot mt (%s %.1f yd off spot boss)", me->GetName(),
+            GetLogName(pBoss).c_str(), off);
+    }
+    else if (m_bossSpotDragBack && me->GetDistance(pMt->x, pMt->y, pMt->z, SizeFactor::None) <= PB_SPOTPULL_REACHED)
+    {
+        m_bossSpotDrag = false; // still off: the next check walks the round again
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[BossSpot] %s: back on spot mt, %s still %.1f yd off spot boss", me->GetName(),
+            GetLogName(pBoss).c_str(), off);
+        return false;
+    }
     return true;
+}
+
+// 2026-11-17 (user Firemaw: MT and OT1 rotate, OT2-OT5 wait out of his reach as backups; "build the backup takeover,
+// saved spots only"): front tank spots = spot mt and every ot spot within the boss's melee reach of spot boss (taunt
+// is melee range in 1.12). A tank on a spot out of his reach is a backup. Front spots that no living tank holds are
+// filled by the living backups in slot order (OT2 first), each walking to that saved spot and holding it; the taunt
+// swap then uses it like any tank in reach. Once a second, in a boss fight with a plan on.
+#define PB_BACKUP_CHECK_MS 1000
+void PartyBotAI::UpdateBackupTakeover()
+{
+    if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !m_holdPosition || m_roleSpotName.empty() ||
+        !HasActiveBossProfile(m_leaderGuid))
+        return;
+    if (m_backupCheckMs && WorldTimer::getMSTimeDiffToNow(m_backupCheckMs) < PB_BACKUP_CHECK_MS)
+        return;
+    m_backupCheckMs = WorldTimer::getMSTime();
+    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    Group* pGroup = me->GetGroup();
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pBossSpot = FindSpot(spots, "boss");
+    if (!pBoss || !pBoss->IsInCombat() || !pGroup || !pBossSpot)
+        return;
+    float const reach = pBoss->GetCombatReach() + me->GetCombatReach() + 4.0f / 3.0f;
+    auto const isFront = [&](std::string const& name)
+    {
+        PartyBotSpot const* pSpot = FindSpot(spots, name.c_str());
+        if (!pSpot)
+            return false;
+        if (name == "mt")
+            return true;
+        if (name.size() < 3 || name.compare(0, 2, "ot") != 0 || !std::isdigit(static_cast<unsigned char>(name[2])))
+            return false;
+        return std::sqrt(std::pow(pSpot->x - pBossSpot->x, 2.0f) + std::pow(pSpot->y - pBossSpot->y, 2.0f)) <= reach;
+    };
+    // The front spot a living tank stands for: its current spot, else (still on the pull or a prepare spot: self-test
+    // 10:00, the puller's spot mt counted as free and a backup took it) its slot's fight spot.
+    auto const frontOf = [&isFront](PartyBotAI const* pAI)
+    {
+        if (isFront(pAI->m_roleSpotName))
+            return pAI->m_roleSpotName;
+        std::string const slotSpot = pAI->GetRoleSpotName();
+        return isFront(slotSpot) ? slotSpot : std::string();
+    };
+    if (!frontOf(this).empty())
+        return; // a front tank
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    std::set<std::string> held;
+    std::vector<std::pair<uint8, ObjectGuid>> backups; // living backups by slot
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                if (pAI->m_role == ROLE_TANK && pMember->IsAlive() && pMember->IsInMap(me))
+                {
+                    std::string const front = frontOf(pAI);
+                    if (!front.empty())
+                        held.insert(front);
+                    else if (!pAI->m_roleSpotName.empty())
+                        backups.push_back({ GetSlotOf(slots, pMember), pMember->GetObjectGuid() });
+                }
+    std::sort(backups.begin(), backups.end());
+    std::vector<std::string> vacant;
+    for (PartyBotSpot const& spot : spots)
+        if (isFront(spot.name) && !held.count(spot.name) && std::find(vacant.begin(), vacant.end(), spot.name) == vacant.end())
+            vacant.push_back(spot.name);
+    std::sort(vacant.begin(), vacant.end(), [](std::string const& a, std::string const& b)
+        { return a == "mt" ? b != "mt" : b == "mt" ? false : a < b; }); // mt first, then ot1, ot2, ..
+    size_t index = 0;
+    while (index < backups.size() && backups[index].second != me->GetObjectGuid())
+        ++index;
+    if (index >= backups.size() || index >= vacant.size())
+        return;
+    std::string const name = vacant[index];
+    PartyBotSpot const* pSpot = FindSpot(spots, name.c_str());
+    float x = pSpot->x, y = pSpot->y, z = pSpot->z;
+    GetOwnSpotPoint(*pSpot, x, y, z);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): backup takes front spot %s (no living tank holds it), walks %.1f yd from spot %s",
+        me->GetName(), GetTankSlotName(GetSlotOf(slots, me)).c_str(), name.c_str(), me->GetDistance(x, y, z, SizeFactor::None),
+        m_roleSpotName.c_str());
+    OrderHoldSpot(me->GetMapId(), x, y, z);
+    m_roleSpotName = name;
+    m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
+    m_homeHoldInFight = m_homeSpot;
+    m_roleSpotLeash = false;
 }
 
 // 28 stage 4 (user 2026-11-16): the pulling tank stays on the pull spot. It shoots its ranged weapon only when the boss is in
@@ -12037,6 +12310,7 @@ bool PartyBotAI::UpdateSpotPull()
                 m_spells.hunter.pAimedShot && me->IsSpellReady(m_spells.hunter.pAimedShot) ? m_spells.hunter.pAimedShot : nullptr;
             if (!pShot && !m_spotPullTank)
                 return true; // both on cooldown: wait (the timeout ends a stuck pull)
+            SpellCastResult const previous = m_spotPullLastResult;
             SpellCastResult const result = DoCastSpell(pBoss, pShot);
             m_spotPullLastResult = result;
             if (result == SPELL_CAST_OK)
@@ -12049,24 +12323,10 @@ bool PartyBotAI::UpdateSpotPull()
                     me->GetSpeed(MOVE_RUN));
                 return true;
             }
-            if (result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT)
-            {
-                if (m_spotPullSteps >= PB_SPOTPULL_MAX_STEPS)
-                {
-                    EndSpotPull(result == SPELL_FAILED_OUT_OF_RANGE ? "out of range after 2 steps closer" :
-                        "no line of sight after 2 steps closer", true);
-                    return false;
-                }
-                ++m_spotPullSteps;
-                float const angle = me->GetAngle(pBoss);
-                m_spotPullX = me->GetPositionX() + PB_SPOTPULL_STEP * std::cos(angle);
-                m_spotPullY = me->GetPositionY() + PB_SPOTPULL_STEP * std::sin(angle);
-                m_spotPullZ = me->GetPositionZ();
-                m_spotPullPhase = PB_SPOTPULL_WALK;
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: no pull from here (%s, %.1f yd), steps %.0f yd closer (step %u of %u)",
-                    me->GetName(), result == SPELL_FAILED_OUT_OF_RANGE ? "out of range" : "no line of sight",
-                    me->GetDistance(pBoss, SizeFactor::None), PB_SPOTPULL_STEP, uint32(m_spotPullSteps), PB_SPOTPULL_MAX_STEPS);
-            }
+            // 2026-11-17 (user: only saved spots): no steps closer; it waits on the pull spot (the timeout ends a stuck pull).
+            if ((result == SPELL_FAILED_OUT_OF_RANGE || result == SPELL_FAILED_LINE_OF_SIGHT) && result != previous)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: no shot from the pull spot (%s, %.1f yd): waits there", me->GetName(),
+                    result == SPELL_FAILED_OUT_OF_RANGE ? "out of range" : "no line of sight", me->GetDistance(pBoss, SizeFactor::None));
             return true; // other results (cooldown, facing): try again next update until the timeout
         }
         case PB_SPOTPULL_BACK:
@@ -12803,6 +13063,13 @@ void PartyBotAI::StartKiteReturn()
         EndKite("back at the path start, to its own spot");
         return;
     }
+    // 2026-11-17 (user: only saved spots while a boss plan is on): back to its saved role spot, not to where it stood.
+    if (HasActiveBossProfile(m_leaderGuid) && !GetRoleSpotName().empty())
+    {
+        EndKite("back at the path start, to its saved spot");
+        GoToRoleSpot();
+        return;
+    }
     if (m_kiteReturnMapId != me->GetMapId() ||
         me->GetDistance(m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, SizeFactor::None) < PB_KITE_POINT_REACHED)
     {
@@ -13086,7 +13353,7 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
     if (m_steppingBack && !IsSteppingBack())
         m_steppingBack = false;
 
-    if (m_role != ROLE_RANGE_DPS || !CanMoveOnOwn() || IsPullWaiting() || m_steppingBack ||
+    if (m_role != ROLE_RANGE_DPS || !CanMoveOnOwn() || IsPullWaiting() || m_steppingBack || HasActiveBossProfile(m_leaderGuid) ||
         me->GetCombatDistance(pVictim) >= PB_STEP_BACK_TRIGGER || pVictim->GetVictim() == me ||
         (m_stepBackTime && WorldTimer::getMSTimeDiffToNow(m_stepBackTime) < PB_STEP_BACK_INTERVAL))
         return false;
@@ -13194,7 +13461,7 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
             // 23 (00:04 test): a hunter holding a spot inside its dead zone of a big boss (Vael: 25 yd from
             // his centre is still "too close") moves its hold point straight back until the combat
             // distance is PB_HUNTER_SPOT_COMBAT_DIST (in sight of the boss; else up to 30 deg to a side).
-            if (m_holdPosition && !pVictim->IsMoving())
+            if (m_holdPosition && !pVictim->IsMoving() && !HasActiveBossProfile(m_leaderGuid)) // 2026-11-17: saved spots only
             {
                 // Centre-to-centre distance (GetDistance2d subtracts the sizes: the 00:22 test moved 0 yd).
                 float const back = PB_HUNTER_SPOT_COMBAT_DIST - me->GetCombatDistance(pVictim);
