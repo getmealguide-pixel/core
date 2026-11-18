@@ -749,6 +749,11 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.mage.pArcaneExplosion))
                         m_spells.mage.pArcaneExplosion = pSpellEntry;
                 }
+                else if (pSpellEntry->SpellName[0].find("Arcane Missiles") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.mage.pArcaneMissiles))
+                        m_spells.mage.pArcaneMissiles = pSpellEntry;
+                }
                 else if (pSpellEntry->SpellName[0].find("Frost Nova") != std::string::npos)
                 {
                     if (IsHigherRankSpell(m_spells.mage.pFrostNova))
@@ -3458,9 +3463,11 @@ bool CombatBotBaseAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* p
 
     // Aura already on the target: not again. Exceptions: stacking warrior debuffs (Sunder
     // Armor; the caller decides on stacks and refresh) and nukes with a side aura (Frostbolt).
+    // 2026-11-18 (Chromaggus kill 12:31, arcane weakness: 58 Frostbolts vs 33 Arcane Missiles): channeled spells too (Arcane
+    // Missiles, Mind Flay put a per-caster aura on the target: one mage's channel blocked every other mage).
     if (pSpellEntry->IsSpellAppliesAura() && pTarget->HasAura(pSpellEntry->Id) &&
        !(pSpellEntry->SpellFamilyName == SPELLFAMILY_WARRIOR && pSpellEntry->GetStackAmount() > 1) &&
-       !IsNukeWithSideAura(pSpellEntry, me))
+       !IsNukeWithSideAura(pSpellEntry, me) && !pSpellEntry->IsChanneledSpell())
         return false;
 
     SpellRangeEntry const* srange = sSpellRangeStore.LookupEntry(pSpellEntry->rangeIndex);

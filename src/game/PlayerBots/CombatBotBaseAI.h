@@ -484,6 +484,7 @@ public:
             SpellEntry const* pFireBlast;
             SpellEntry const* pFireball;
             SpellEntry const* pArcaneExplosion;
+            SpellEntry const* pArcaneMissiles; // 2026-11-18: Chromaggus shimmer (arcane weakness) only
             SpellEntry const* pFrostNova;
             SpellEntry const* pConeofCold;
             SpellEntry const* pBlink;

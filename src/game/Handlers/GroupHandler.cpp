@@ -29,6 +29,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "Group.h"
+#include "PlayerBotMgr.h"
 #include "Utilities/Random.h"
 #include "SocialMgr.h"
 #include "Util.h"
@@ -503,6 +504,7 @@ void WorldSession::HandleGroupChangeSubGroupOpcode(WorldPackets::Group::GroupCha
         if (ObjectGuid guid = sObjectMgr.GetPlayerGuidByName(packet.name))
             group->ChangeMembersGroup(guid, packet.groupNr);
     }
+    sPlayerBotMgr.SaveRaidLayout(GetPlayer()); // 2026-11-18: the leader's hand-made raid layout is kept for the next raid
 }
 
 void WorldSession::HandleGroupSwapSubGroupOpcode(WorldPackets::Group::GroupSwapSubGroup const& packet)
@@ -536,6 +538,7 @@ void WorldSession::HandleGroupSwapSubGroupOpcode(WorldPackets::Group::GroupSwapS
 
         group->SwapMembersGroup(swapGuid, swapWithGuid);
     }
+    sPlayerBotMgr.SaveRaidLayout(GetPlayer()); // 2026-11-18: the leader's hand-made raid layout is kept for the next raid
 }
 
 void WorldSession::HandleGroupAssistantLeaderOpcode(WorldPackets::Group::GroupAssistantLeader const& packet)

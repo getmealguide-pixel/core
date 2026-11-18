@@ -40,6 +40,7 @@
 #include "GameObjectAI.h"
 #include "Totem.h"
 #include "CreatureAI.h"
+#include "PartyBotAI.h"
 #include "BattleGroundMgr.h"
 #include "BattleGround.h"
 #include "BattleGroundWS.h"
@@ -5475,6 +5476,14 @@ void Spell::EffectKnockBack(SpellEffectIndex effIdx)
 {
     if (!unitTarget || unitTarget->IsTaxiFlying())
         return;
+
+    // 2026-11-17 (user Firemaw): plan line "knockback off": the leader's party bots stay where they stand.
+    if (PartyBotAI::IgnoresKnockback(unitTarget, m_caster))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Knockback] %s: %s's knockback ignored (plan: knockback off)", unitTarget->GetName(),
+            m_caster->GetName());
+        return;
+    }
 
     // remove Dream Fog Sleep aura to let target be launched
     // ugly and barely working solution untill proper pending states handling implemented

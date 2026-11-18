@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cctype>
 #include <sstream>
+#include <fstream>
 
 INSTANTIATE_SINGLETON_1(PlayerBotMgr);
 
@@ -198,6 +199,7 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
 
 static void UpdateBossProfiles(uint32 diff);
 static void UpdateSelfTest(uint32 diff); // 28 stage 4: boss plan self-test (selftest_request.txt)
+static void UpdateRaidLayouts();        // 2026-11-18: raid layout restore after Add Raid
 
 std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
 {
@@ -217,6 +219,7 @@ void PlayerBotMgr::Update(uint32 diff)
     // 22: boss profiles (activation near a boss, boss death, boss go after the sweep).
     UpdateBossProfiles(diff);
     UpdateSelfTest(diff);
+    UpdateRaidLayouts(); // 2026-11-18: saved raid groups back after Add Raid
 
     // Temporary bots.
     std::map<uint32, uint32>::iterator it;
@@ -1869,9 +1872,10 @@ bool ChatHandler::HandlePartyBotSweepCommand(char* args)
 // own place at once (the waits still start when he fights), and healers do not wait at all (heavy damage
 // from the first seconds; user 2026-11-14).
 // healerDuration (27, profile healwait): healers on a tank pull wait only this long (0 = the whole duration).
+// onSpot (2026-11-17, plan line pull tank onspot): see below and PartyBotAI::StartOnSpotPullWait.
 static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip, uint32 duration,
     std::string& paused, std::string& healerCC, bool toRoleSpots = false, Unit* pBoss = nullptr,
-    ObjectGuid armedBossGuid = ObjectGuid(), bool placeNow = false, uint32 healerDuration = 0)
+    ObjectGuid armedBossGuid = ObjectGuid(), bool placeNow = false, uint32 healerDuration = 0, bool onSpot = false, bool otHidden = false)
 {
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -1881,6 +1885,22 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
         PartyBotAI* pAI = GetCommandedPartyBotAI(pMember);
         if (!pAI || pAI->IsCamping()) // a camping rogue stays at its device
             continue;
+        // 2026-11-17 (user Firemaw, plan line pull tank onspot): "Everyone waits on their own saved spot. Nobody follows or moves.
+        // Everyone else starts only when Firemaw is on the MT at spot mt." Every bot walks to its own spot now and waits there
+        // (no timer); off-tanks start attacking at the same moment.
+        if (onSpot && pBoss)
+        {
+            if (pAI->m_role == ROLE_TANK)
+            {
+                // 2026-11-17 (Chromaggus lever plan): off-tanks stay where they wait (hidden) until he is on the MT on spot mt.
+                pAI->StartOffTankDelay(pBoss, !otHidden);
+                pAI->m_pullWaitUntilMtSpot = true;
+                continue;
+            }
+            pAI->StartOnSpotPullWait(); // own spot; melee on spot hidemelee (user 2026-11-17 12:3x)
+            paused += paused.empty() ? pMember->GetName() : std::string(", ") + pMember->GetName();
+            continue;
+        }
         if (toRoleSpots && pAI->m_role == ROLE_TANK)
         {
             if (pBoss)
@@ -2425,11 +2445,29 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: profile healwait: healers wait only that long on a tank pull (Firemaw hits the main tank from second one).
     uint32 healerDuration = 0;
     PartyBotBossProfile profile;
-    if (tank && PartyBotAI::GetActiveBossProfile(pLeader->GetObjectGuid(), profile) && profile.healWaitSeconds > 0)
+    bool const hasProfile = tank && PartyBotAI::GetActiveBossProfile(pLeader->GetObjectGuid(), profile);
+    bool const onSpot = hasProfile && profile.pull == PB_BOSS_PULL_TANK && profile.pullOnSpot;
+    // 2026-11-18 (user Chromaggus round 2: "switch the lever puller from hunter to rogue; hunters keep the Tranq rotation only"):
+    // the lever rogue (plan leverrogue = rogue number, else rogue1) gets the lever job; the MT waits on spot mtpull.
+    bool const leverPull = hasProfile && profile.extras.leverEntry;
+    Player* pLeverRogue = nullptr;
+    if (leverPull)
+    {
+        uint32 const wanted = profile.extras.leverRogue ? profile.extras.leverRogue : 1;
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !pLeverRogue; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    if (pMember->GetClass() == CLASS_ROGUE && pMember->IsAlive() && pAI->GetClassNumber() == wanted)
+                        pLeverRogue = pMember;
+    }
+    if (hasProfile && profile.healWaitSeconds > 0 && !onSpot)
         healerDuration = uint32(profile.healWaitSeconds) * IN_MILLISECONDS;
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
-        tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration);
+        tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot, leverPull);
+    if (pLeverRogue)
+        if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
+            pAI->StartLeverJob();
     if (healerDuration)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: healers wait %u s (profile healwait)", pLeader->GetName(),
             healerDuration / IN_MILLISECONDS);
@@ -2438,8 +2476,15 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
         pLeader->GetName(), kind, CombatBotBaseAI::GetLogName(pBoss).c_str(), pPuller->GetName(),
         tank ? "others" : "DPS", duration / 1000.0f, waitSeconds ? "set" : "auto",
         paused.empty() ? "none" : paused.c_str(), healerCC.empty() ? "none" : healerCC.c_str());
-    char text[256];
-    if (tank)
+    char text[400];
+    if (leverPull)
+        snprintf(text, sizeof(text), "%s waits on spot mtpull for %s. %s uses the lever, Sprints to spot mt and Vanishes once the MT has him. "
+            "Everyone else waits hidden until he is on the MT on spot mt.", pPuller->GetName(), pBoss->GetName(),
+            pLeverRogue ? pLeverRogue->GetName() : "NO ROGUE (no lever pull)");
+    else if (onSpot)
+        snprintf(text, sizeof(text), "%s pulls %s from the pull spot. Everyone else waits on their own spot until %s attacks it on spot mt.",
+            pPuller->GetName(), pBoss->GetName(), pBoss->GetName());
+    else if (tank)
         snprintf(text, sizeof(text), "%s pulls %s from the pull spot. Everyone else waits %.0f s, then walks to their spot.",
             pPuller->GetName(), pBoss->GetName(), duration / 1000.0f);
     else
@@ -3697,6 +3742,114 @@ static std::vector<std::pair<Player*, PartyBotAI*>> GetLeaderBots(Player* pLeade
     return bots;
 }
 
+// ---------------------------------------------------------------------------------------------
+// 2026-11-18 (user round 3: "I re-organize raid groups every raid/reset by hand. The server remembers which group each bot is
+// in; after every re-invite every bot goes back; if I move a bot by hand that becomes the new layout. No new buttons."):
+// raidlayout_<leader>.txt in the server folder: one line "<class number> <group 1-8>" per bot (priest3 2). Bots are new
+// characters at every Add Raid; the class number (by creation order) names the same job each time. Saved when the leader
+// moves a bot in the raid window (subgroup change/swap opcodes); restored PB_RAID_LAYOUT_QUIET_MS after the last bot joined
+// the leader's raid (moves into a free slot, else a swap with a bot that is not where it belongs). Bots without a saved
+// number stay where they are.
+#define PB_RAID_LAYOUT_QUIET_MS 5000
+static std::map<ObjectGuid, uint32> s_raidJoinMs;
+
+static std::string RaidLayoutFile(Player const* pLeader)
+{
+    return std::string("raidlayout_") + pLeader->GetName() + ".txt";
+}
+
+void PlayerBotMgr::SaveRaidLayout(Player* pLeader)
+{
+    Group* pGroup = pLeader ? pLeader->GetGroup() : nullptr;
+    if (!pGroup || !pGroup->isRaidGroup() || (pLeader->GetSession() && pLeader->GetSession()->GetBot()))
+        return;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    if (bots.empty())
+        return;
+    std::ofstream file(RaidLayoutFile(pLeader), std::ios::trunc);
+    if (!file)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: raid layout NOT saved (cannot write %s)", pLeader->GetName(),
+            RaidLayoutFile(pLeader).c_str());
+        return;
+    }
+    for (auto const& bot : bots)
+        file << bot.second->GetClassNumberName() << ' ' << uint32(pGroup->GetMemberGroup(bot.first->GetObjectGuid())) + 1 << '\n';
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: raid layout saved (%u bots, you moved one)", pLeader->GetName(), uint32(bots.size()));
+}
+
+void PlayerBotMgr::NoteRaidJoin(ObjectGuid leaderGuid)
+{
+    s_raidJoinMs[leaderGuid] = WorldTimer::getMSTime();
+}
+
+static void ApplyRaidLayout(Player* pLeader)
+{
+    Group* pGroup = pLeader->GetGroup();
+    std::ifstream file(RaidLayoutFile(pLeader));
+    if (!pGroup || !pGroup->isRaidGroup() || !file)
+        return;
+    std::map<std::string, uint8> wanted;
+    std::string number;
+    uint32 sub = 0;
+    while (file >> number >> sub)
+        if (sub >= 1 && sub <= MAX_RAID_SUBGROUPS)
+            wanted[number] = uint8(sub - 1);
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    auto const want = [&wanted](PartyBotAI const* pAI) -> int
+    {
+        auto const itr = wanted.find(pAI->GetClassNumberName());
+        return itr == wanted.end() ? -1 : int(itr->second);
+    };
+    uint32 moved = 0, stuck = 0;
+    for (auto const& bot : bots)
+    {
+        int const target = want(bot.second);
+        if (target < 0 || pGroup->GetMemberGroup(bot.first->GetObjectGuid()) == uint8(target))
+            continue;
+        if (pGroup->HasFreeSlotSubGroup(uint8(target)))
+        {
+            pGroup->ChangeMembersGroup(bot.first, uint8(target));
+            ++moved;
+            continue;
+        }
+        // Full: swap with a bot there that belongs elsewhere (never the leader or a bot already in place).
+        Player* pSwap = nullptr;
+        for (auto const& other : bots)
+            if (other.first != bot.first && pGroup->GetMemberGroup(other.first->GetObjectGuid()) == uint8(target) &&
+                want(other.second) != target)
+            {
+                pSwap = other.first;
+                break;
+            }
+        if (pSwap)
+        {
+            pGroup->SwapMembersSubGroups(bot.first, pSwap);
+            ++moved;
+        }
+        else
+            ++stuck;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: raid layout restored: %u bot(s) moved%s", pLeader->GetName(), moved,
+        stuck ? (", " + std::to_string(stuck) + " could not (their group is full of bots that belong there)").c_str() : "");
+}
+
+static void UpdateRaidLayouts()
+{
+    uint32 const now = WorldTimer::getMSTime();
+    for (auto itr = s_raidJoinMs.begin(); itr != s_raidJoinMs.end();)
+    {
+        if (WorldTimer::getMSTimeDiff(itr->second, now) < PB_RAID_LAYOUT_QUIET_MS)
+        {
+            ++itr;
+            continue;
+        }
+        if (Player* pLeader = ObjectAccessor::FindPlayer(itr->first))
+            ApplyRaidLayout(pLeader);
+        itr = s_raidJoinMs.erase(itr);
+    }
+}
+
 static Creature* FindProfileBoss(Player* pLeader, uint32 entry, float range)
 {
     if (!entry || range <= 0.0f)
@@ -3759,15 +3912,16 @@ static Creature* GetStateBoss(Player* pLeader, BossProfileState const& state)
 
 static char const* PullText(PartyBotBossProfile const& profile)
 {
-    static char text[256];
+    static char text[768];
     std::string const otWait = profile.otWaitSeconds < 0 ? std::string("3 s or 1.5x threat") : std::to_string(profile.otWaitSeconds) + " s";
     // 27: healer wait, stack hiding and taunt swap shown with the pull.
     std::string extra;
     if (profile.pull == PB_BOSS_PULL_TANK && profile.healWaitSeconds > 0)
         extra += ", healers wait " + std::to_string(profile.healWaitSeconds) + " s";
     if (profile.hideAura)
-        extra += ", hide at " + std::to_string(profile.hideStacks) + " stacks (healers " + std::to_string(profile.hideHealerStacks) +
-            ") of spell " + std::to_string(profile.hideAura);
+        extra += ", hide at " + std::to_string(profile.hideStacks) + " stacks (healers " +
+            (profile.hideHealerStacks ? std::to_string(profile.hideHealerStacks) : std::string("never")) + ") of spell " +
+            std::to_string(profile.hideAura);
     if (profile.tranqAura)
         extra += ", Tranquilizing Shot on aura " + std::to_string(profile.tranqAura);
     if (!profile.swapSpells.empty())
@@ -3775,8 +3929,27 @@ static char const* PullText(PartyBotBossProfile const& profile)
         extra += ", taunt swap after spell";
         for (uint32 spell : profile.swapSpells)
             extra += " " + std::to_string(spell);
+        if (profile.swapEverySeconds)
+            extra += " every " + std::to_string(profile.swapEverySeconds) + " s";
     }
-    if (profile.pull == PB_BOSS_PULL_NONE)
+    if (profile.tanksOnSpot)
+        extra += ", tanks onspot";
+    // 2026-11-17 Chromaggus lines.
+    PartyBotPlanExtras const& ex = profile.extras;
+    if (ex.leverEntry)
+        extra += ", lever " + std::to_string(ex.leverEntry) + " (others wait hidden)";
+    if (!ex.hideCastSpells.empty())
+        extra += ", hide " + std::to_string(ex.hideCastAhead) + " s before breaths (first " + std::to_string(ex.hideCastFirst) +
+            " s, every " + std::to_string(ex.hideCastEvery) + " s)";
+    if (!ex.dispelOrder.empty())
+        extra += ", dispel order " + std::to_string(ex.dispelOrder.front()) + " first";
+    if (ex.lowHpPct)
+        extra += ", healers on the tank below " + std::to_string(ex.lowHpPct) + "%";
+    if (!ex.shimmer.empty())
+        extra += std::string(", school switch ") + (ex.shimmerOn ? "on" : "off");
+    if (profile.pull == PB_BOSS_PULL_TANK && profile.pullOnSpot)
+        snprintf(text, sizeof(text), "tank onspot (all wait on their spots until the boss is on the MT on spot mt)%s", extra.c_str());
+    else if (profile.pull == PB_BOSS_PULL_NONE)
         snprintf(text, sizeof(text), "none, off-tanks wait %s%s", otWait.c_str(), extra.c_str());
     else
         snprintf(text, sizeof(text), "%s, DPS wait %u s, off-tanks wait %s%s", profile.pull == PB_BOSS_PULL_TANK ? "tank" : "hostile",
@@ -3787,7 +3960,8 @@ static char const* PullText(PartyBotBossProfile const& profile)
 static std::string ThreatText(PartyBotBossProfile const& profile)
 {
     if (profile.threat == PB_THREAT_CAP)
-        return "cap " + std::to_string(profile.capStop) + "/" + std::to_string(profile.capStart) + "%";
+        return "cap " + std::to_string(profile.capStop) + "/" + std::to_string(profile.capStart) + "%" +
+            (profile.capTopTank ? " of the top tank" : "");
     return profile.threat == PB_THREAT_OFFTANK ? "offtank" : "off";
 }
 
@@ -4211,7 +4385,7 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         for (auto const& spot : profile.spots)
             spots += (spots.empty() ? "" : ", ") + spot.name;
         bool const userMainTank = IsLeaderMainTank(pPlayer);
-        char line[512];
+        char line[1024];
         snprintf(line, sizeof(line), "Boss profile %s (file %s): entry %u, %s, auto radius %.0f yd.", profile.name.c_str(),
             PartyBotAI::GetBossProfileFile(profile.mapId, profile.name).c_str(), profile.entry,
             pBoss ? (std::string(pBoss->GetName()) + (pBoss->IsInCombat() ? " fighting, " : " idle, ") +
@@ -4224,6 +4398,13 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear));
         SendSysMessage(line);
         PSendSysMessage("Spots: %s.", spots.empty() ? "none (.partybot spot save <name>)" : spots.c_str());
+        // 2026-11-17 (user Chromaggus): which 2 breaths this instance has.
+        std::string const breaths = PartyBotAI::GetBreathText(pPlayer->GetMapId() == profile.mapId ? pPlayer->GetMap() : nullptr, profile.extras);
+        if (!breaths.empty())
+        {
+            PSendSysMessage("%s.", breaths.c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), breaths.c_str());
+        }
         for (auto const& note : profile.notes)
             PSendSysMessage("Note: %s", note.c_str());
         if (pState->goSweep)
@@ -4320,6 +4501,31 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             if (!resetProfile.resetData.empty() && pInstance->Save() && *pInstance->Save())
                 pInstance->SaveToDB();
         }
+        // 2026-11-17 (Chromaggus plan line resetdoor): his cage door and the lever back to their spawn state (closed), so the
+        // respawned boss stays in his cage until the lever is used again.
+        std::string doorText;
+        for (uint32 doorEntry : resetProfile.extras.resetDoors)
+        {
+            uint32 found = 0, closed = 0;
+            auto worker = [&](GameObjectDataPair const& pair)
+            {
+                if (pair.second.id != doorEntry || pair.second.position.mapId != pMap->GetId())
+                    return false;
+                ++found;
+                if (GameObject* pGo = pMap->GetGameObject(ObjectGuid(HIGHGUID_GAMEOBJECT, doorEntry, pair.first)))
+                {
+                    // 2026-11-17 21:2x (user: "cant even open his cage now after reset"): a used lever without an auto-close
+                    // time stays GO_ACTIVATED with GO_FLAG_IN_USE, so Use() ignores it; back to usable as at spawn.
+                    pGo->RemoveFlag(GAMEOBJECT_FLAGS, GO_FLAG_IN_USE);
+                    pGo->SetLootState(GO_READY);
+                    pGo->SetGoState(pair.second.go_state);
+                    ++closed;
+                }
+                return false;
+            };
+            sObjectMgr.DoGOData(worker);
+            doorText += (doorText.empty() ? "" : ", ") + std::to_string(doorEntry) + (closed ? " reset" : found ? " not loaded" : " not on this map");
+        }
         ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);
         CreatureData const* pData = bossGuid.IsEmpty() ? nullptr : sObjectMgr.GetCreatureData(bossGuid.GetCounter());
         if (!pData || pData->position.mapId != pMap->GetId())
@@ -4331,6 +4537,9 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         char const* how;
         if (Creature* pBoss = pMap->GetCreature(bossGuid))
         {
+            // 2026-11-17 (user Chromaggus: "I reset 20 times and he is still outside his cage"): his script moves his home out of
+            // the cage when the door opens; the respawn uses the home. Back to the spawn spot from the world DB first.
+            pBoss->ResetHomePosition();
             if (pBoss->IsAlive())
                 pBoss->ForcedDespawn(0, 1);
             else
@@ -4355,9 +4564,9 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         for (auto const& data : resetProfile.resetData)
             dataText += (dataText.empty() ? "" : ", ") + std::to_string(data.first) + "=" + std::to_string(data.second);
         char line[300];
-        snprintf(line, sizeof(line), "Boss %s reset: %s on his spawn spot (%.2f %.2f %.2f facing %.2f), instance data %s.",
+        snprintf(line, sizeof(line), "Boss %s reset: %s on his spawn spot (%.2f %.2f %.2f facing %.2f), instance data %s%s%s.",
             resetProfile.name.c_str(), how, pData->position.x, pData->position.y, pData->position.z, pData->position.o,
-            dataText.empty() ? "unchanged" : dataText.c_str());
+            dataText.empty() ? "unchanged" : dataText.c_str(), doorText.empty() ? "" : ", doors ", doorText.c_str());
         SendSysMessage(line);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), line);
         return true;
@@ -4693,14 +4902,97 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     num("otwait", plan.otWaitSeconds, -1, 25, "OT wait s (-1 = auto)");
     if (plan.hideAura)
     {
-        num("hide", plan.hideStacks, 1, 30, "Hide at stacks");
-        num("hidehealer", plan.hideHealerStacks, 1, 30, "Healers hide at");
+        // 2026-11-17 (user): the hide value per group; healers 0 = never; tank rotation stacks (0 = off).
+        num("hidetank", plan.HideStacksFor(ROLE_TANK), 1, 30, "Tanks hide at");
+        num("hidemelee", plan.HideStacksFor(ROLE_MELEE_DPS), 1, 30, "Melee hide at");
+        num("hideranged", plan.HideStacksFor(ROLE_RANGE_DPS), 1, 30, "Ranged hide at");
+        num("hidehealer", plan.hideHealerStacks, 0, 30, "Healers hide at (0 = never)");
+        if (plan.tanksOnSpot)
+            num("rotate", plan.rotateStacks, 0, 30, "Tank rotation at stacks (0 = off)");
     }
     if (plan.threat == PB_THREAT_CAP)
     {
-        num("capstop", plan.capStop, plan.capStart + 1, 150, "Threat stop %");
-        num("capstart", plan.capStart, 0, plan.capStop - 1, "Threat start %");
+        num("capstop", plan.capStop, 10, 150, "Threat stop %");
+        num("capstart", plan.capStart, 0, plan.capStop, "Threat start % (= stop: below stop)");
     }
+    // 2026-11-17 Chromaggus: hide before the breath per group, how early; school switch on Shimmer.
+    PartyBotPlanExtras const& ex = plan.extras;
+    if (!ex.hideCastSpells.empty())
+    {
+        num("hidecastahead", ex.hideCastAhead, 1, 10, "Hide before breath s");
+        flag("hidecasttank", ex.hideCastTank, "Off-tanks hide (breath)");
+        flag("hidecastmelee", ex.hideCastMelee, "Melee hide (breath)");
+        flag("hidecastranged", ex.hideCastRanged, "Ranged hide (breath)");
+        flag("hidecasthealer", ex.hideCastHealer, "Healers hide (breath)");
+    }
+    if (!ex.shimmer.empty())
+        flag("shimmer", ex.shimmerOn, "School switch (Shimmer)");
+    if (plan.pull == PB_BOSS_PULL_TANK && plan.pullOnSpot)
+        num("dpsdelay", int32(ex.dpsDelaySeconds), 0, 60, "DPS start after s (pull)");
+    // 2026-11-18 (user round 2: "low HP cooldowns at a panel %, default 20"): plan line lowhp; 0 = off.
+    if (ex.lowHpPct || !ex.hideCastSpells.empty())
+        num("lowhp", int32(ex.lowHpPct), 0, 50, "Low HP cooldowns at %");
+    // 2026-11-17 (user): which 2 breaths this instance has (panel info line).
+    std::string const infoPrefix = "BP~info~" + std::to_string(plan.mapId) + "~" + plan.name + "~";
+    std::string const breaths = PartyBotAI::GetBreathText(pLeader->GetMapId() == plan.mapId ? pLeader->GetMap() : nullptr, ex);
+    if (!breaths.empty())
+        PlanReply(pLeader, infoPrefix + breaths);
+    // 2026-11-17 (user Chromaggus: "show every assignment and number in the panel; if the raid has fewer of a class, tell me who
+    // is missing"): each assignment with the bot that has the number now.
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    std::string missing;
+    auto const who = [&](std::string const& key) -> std::string
+    {
+        for (auto const& bot : bots)
+            if (bot.second->GetNumberName() == key || bot.second->GetClassNumberName() == key)
+                return key + " " + bot.first->GetName();
+        if (key == "tank" || key == "healer" || key == "dps" || key == "hunter")
+            return key;
+        missing += (missing.empty() ? "" : ", ") + key;
+        return key + " MISSING";
+    };
+    if (ex.leverEntry)
+    {
+        uint32 const leverRogue = ex.leverRogue ? ex.leverRogue : 1;
+        PlanReply(pLeader, infoPrefix + "Lever: " + who("rogue" + std::to_string(leverRogue)) + "; MT waits on spot mtpull");
+        std::string options;
+        for (auto const& bot : bots)
+            if (bot.first->GetClass() == CLASS_ROGUE)
+                options += (options.empty() ? "" : ",") + std::to_string(bot.second->GetClassNumber());
+        PlanReply(pLeader, prefix + "leverrogue~choice~" + std::to_string(leverRogue) + "~" + (options.empty() ? std::string("1") : options) +
+            "~~Lever rogue");
+    }
+    for (auto const& job : ex.healJobs)
+    {
+        std::string line;
+        for (auto const& name : job.second)
+            line += (line.empty() ? "" : ", ") + who(name);
+        std::string slot = job.first;
+        std::transform(slot.begin(), slot.end(), slot.begin(), ::toupper);
+        PlanReply(pLeader, infoPrefix + slot + " healers: " + line);
+    }
+    if (!plan.healMelee.empty())
+    {
+        std::string line;
+        for (auto const& name : plan.healMelee)
+            line += (line.empty() ? "" : ", ") + who(name);
+        PlanReply(pLeader, infoPrefix + "Melee healers: " + line);
+    }
+    for (auto const& cure : ex.cures)
+        if (!cure.supplyFor.empty())
+        {
+            ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(cure.item);
+            std::string const itemName = pProto ? pProto->Name1 : std::to_string(cure.item);
+            std::string line;
+            for (auto const& entry : cure.supplyFor)
+            {
+                line += (line.empty() ? "" : ", ") + who(entry.first) + " " + std::to_string(entry.second);
+                num(("sand_" + entry.first).c_str(), entry.second, 0, 20, (itemName + " " + entry.first).c_str());
+            }
+            PlanReply(pLeader, infoPrefix + itemName + ": " + line);
+        }
+    if (!missing.empty())
+        PlanReply(pLeader, infoPrefix + "MISSING in the raid: " + missing);
     flag("aoe", !plan.aoeOff, "AoE spells");
     flag("pets", plan.petsOn, "Pets on adds");
     flag("curses", plan.curses, "Warlock curses");
@@ -4738,6 +5030,19 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         PlanReply(pLeader, "BP~healers~" + std::to_string(plan.mapId) + "~" + plan.name + "~melee~" + list);
     }
     PlanReply(pLeader, "BP~setdone~" + std::to_string(plan.mapId) + "~" + plan.name);
+}
+
+// 2026-11-18: a Healer spot save empties the melee healers (PartyBotAI::SaveSpot): the panel gets the plan's settings again.
+static void RefreshPlanSettingsAfterSave(Player* pLeader, uint32 mapId, std::string const& planName, std::string const& spotName)
+{
+    if (spotName != "healer")
+        return;
+    PartyBotBossProfile active, plan;
+    std::string problems;
+    if (PartyBotAI::GetActiveBossProfile(pLeader->GetObjectGuid(), active) && active.mapId == mapId && active.name == planName)
+        SendPlanSettings(pLeader, active, true);
+    else if (PartyBotAI::LoadBossProfile(mapId, planName, plan, problems))
+        SendPlanSettings(pLeader, plan, false);
 }
 
 // 28 stage 4: the last guided step result per leader (ok, sentence), for the self-test.
@@ -4826,7 +5131,10 @@ static float PlanBossMeleeReach(Player* pPlayer, PartyBotBossProfile const& plan
 // sight): per saved spot whether its job works from there, problems only. Tank spots (mt, ot1..): in melee reach of
 // spot boss and seen by him (taunt is melee range in 1.12). Ranged spots: within 30 yd of spot boss and seen by him.
 // Healer spots: within 40 yd of every tank spot and in sight of it (heal range).
-static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map const* pMap, float eyeHeight, float meleeReach)
+// healerOutOfSight (2026-11-17, user Firemaw: plan with a stacking aura to hide from): the healer spot must be out of the
+// boss's sight from spot boss, and must see the melee spot, the melee hide spot and every tank spot.
+static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map const* pMap, float eyeHeight, float meleeReach,
+    bool healerOutOfSight = false)
 {
     auto const itr = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& spot) { return spot.name == "boss"; });
     if (!pMap || itr == spots.end())
@@ -4866,9 +5174,15 @@ static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map con
         }
         else if (spot.name.compare(0, 6, "healer") == 0 || spot.name == "meleeheal")
         {
+            if (healerOutOfSight && seen)
+            {
+                snprintf(buf, sizeof(buf), "%s SEEN by him (must be out of his sight)", spot.name.c_str());
+                add();
+            }
             for (PartyBotSpot const& tank : spots)
             {
-                if (!isTank(tank.name))
+                bool const melee = healerOutOfSight && (tank.name == "melee" || tank.name == "hidemelee");
+                if (!isTank(tank.name) && !melee)
                     continue;
                 float const toTank = dist2d(spot, tank);
                 bool const sight = pMap->isInLineOfSight(spot.x, spot.y, spot.z + 1.5f, tank.x, tank.y, tank.z + 1.5f, true);
@@ -4876,6 +5190,11 @@ static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map con
                 {
                     snprintf(buf, sizeof(buf), "%s -> %s %.1f yd%s%s", spot.name.c_str(), tank.name.c_str(), toTank,
                         toTank > 40.0f ? " (OVER HEAL RANGE 40 YD)" : "", sight ? "" : " (NO SIGHT)");
+                    add();
+                }
+                else if (healerOutOfSight)
+                {
+                    snprintf(buf, sizeof(buf), "%s sees %s (%.1f yd)", spot.name.c_str(), tank.name.c_str(), toTank);
                     add();
                 }
             }
@@ -4894,10 +5213,16 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
         for (std::string const& name : PartyBotAI::SplitSpotGroup(planSpot.name))
             labels[name] = planSpot.label;
     auto const label = [&labels](std::string const& name) { auto const itr = labels.find(name); return itr != labels.end() ? itr->second : name; };
-    auto const isHide = [](std::string const& name) { return name == "hide" || name == "hidemelee" || name == "hideranged"; };
-    auto const isFree = [&isHide](std::string const& name)
+    auto const isHide = [](std::string const& name)
+        { return name == "hide" || name == "hidemelee" || name == "hideranged" || name == "hidehealer" || name == "hidemeleeheal" ||
+            name.compare(0, 5, "hide_") == 0; }; // 2026-11-18: own hide spots (Hide OT1 = hide_ot1)
+    // 2026-11-17: healers that never hide (hide .. healer never) may stand next to a hide spot.
+    bool const healersNeverHide = plan.hideAura && !plan.hideHealerStacks;
+    auto const isFree = [&isHide, healersNeverHide](std::string const& name)
     {
-        if (isHide(name) || name.compare(0, 4, "pre_") == 0 || name == "pull" || name == "staging" || name == "mt" || name == "boss" ||
+        if (healersNeverHide && name.compare(0, 6, "healer") == 0)
+            return true;
+        if (isHide(name) || name.compare(0, 4, "pre_") == 0 || name == "pull" || name == "staging" || name == "mt" || name == "boss" || name == "othold" ||
             name.compare(0, 5, "melee") == 0 && name != "meleeheal")
             return true;
         return name.size() > 2 && name.compare(0, 2, "ot") == 0 && std::isdigit(static_cast<unsigned char>(name[2]));
@@ -4910,8 +5235,17 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
     {
         float const dx = bossSpot->x - mtSpot->x, dy = bossSpot->y - mtSpot->y;
         float const dist = std::sqrt(dx * dx + dy * dy);
-        if (dist > 6.0f || dist < 2.0f) // Firemaw: melee reach 6.7 yd
-            text = label("mt") + " is " + FormatYards(dist) + " from " + label("boss") + " (must be 2-6 yd, next to him)";
+        // 2026-11-17 (user Chromaggus: MT 9 yd from a much bigger boss refused): the limit is the boss's own melee reach
+        // (his size + a player's + 4/3) minus 0.7 yd, as Firemaw's 6.7 -> 6 yd; boss not loaded: 6 yd.
+        float maxDist = 6.0f;
+        if (pMap && plan.entry)
+        {
+            ObjectGuid const guid = sObjectMgr.GetOneCreatureByEntry(plan.entry);
+            if (Creature const* pBoss = guid.IsEmpty() ? nullptr : const_cast<Map*>(pMap)->GetCreature(guid))
+                maxDist = std::max(6.0f, pBoss->GetCombatReach() + 1.5f + 4.0f / 3.0f - 0.7f);
+        }
+        if (dist > maxDist || dist < 2.0f) // Firemaw: melee reach 6.7 yd
+            text = label("mt") + " is " + FormatYards(dist) + " from " + label("boss") + " (must be 2-" + FormatYards(maxDist) + ", next to him)";
     }
     for (PartyBotSpot const& hide : spots)
     {
@@ -4926,9 +5260,11 @@ static std::string PlanSpotsOnHide(PartyBotBossProfile const& plan, std::vector<
         else if (pMap && bossSpot != spots.end() &&
             pMap->isInLineOfSight(bossSpot->x, bossSpot->y, bossSpot->z + eyeHeight, hide.x, hide.y, hide.z + 1.0f))
             text += (text.empty() ? "" : ", ") + label(hide.name) + " can see " + label("boss") + " (it does not hide)";
+        // 2026-11-17 (user Chromaggus: "can't save spots, retarded rule"): with breath hiding (hidecast) a bot hides only for
+        // the breath, so a fight spot beside a hide spot is wanted; no "is on" complaint for such plans.
         for (PartyBotSpot const& spot : spots)
         {
-            if (isFree(spot.name))
+            if (isFree(spot.name) || !plan.extras.hideCastSpells.empty())
                 continue;
             bool atHide = false;
             auto const close = [&](float x, float y, float z)
@@ -5023,6 +5359,44 @@ static void UpdatePlanQuickSaves()
     }
 }
 
+// 2026-11-17 (user: "Saving a group spot must replace the target-bot spots of every bot in that group"): deletes the saved
+// target-bot spots that a group spot covers: melee/ranged/healer -> melee3, healer2, ..; pre_<group> -> pre_<group>N;
+// hidemelee/hideranged/hidehealer -> hide_<group>N; hide (tanks) -> hide_mt, hide_otN. Returns the deleted names.
+static std::string ClearGroupTargetSpots(Player* pLeader, uint32 mapId, std::string const& planName, std::string const& groupSpot)
+{
+    std::string prefix;
+    bool tanks = false;
+    if (groupSpot == "melee" || groupSpot == "ranged" || groupSpot == "healer")
+        prefix = groupSpot;
+    else if (groupSpot == "pre_melee" || groupSpot == "pre_ranged" || groupSpot == "pre_healer")
+        prefix = groupSpot;
+    else if (groupSpot == "hidemelee" || groupSpot == "hideranged" || groupSpot == "hidehealer")
+        prefix = "hide_" + groupSpot.substr(4);
+    else if (groupSpot == "hide")
+        tanks = true;
+    else
+        return "";
+    PartyBotBossProfile plan;
+    std::string problems;
+    if (!PartyBotAI::LoadBossProfile(mapId, planName, plan, problems))
+        return "";
+    std::string cleared;
+    for (PartyBotSpot const& spot : plan.spots)
+    {
+        std::string const& name = spot.name;
+        bool match = false;
+        if (tanks)
+            match = name == "hide_mt" || (name.size() > 7 && name.compare(0, 7, "hide_ot") == 0 &&
+                name.find_first_not_of("0123456789", 7) == std::string::npos);
+        else
+            match = name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0 &&
+                name.find_first_not_of("0123456789", prefix.size()) == std::string::npos;
+        if (match && PartyBotAI::ClearSpot(pLeader, name, planName))
+            cleared += (cleared.empty() ? "" : ", ") + name;
+    }
+    return cleared;
+}
+
 // true = the click was a quick save (no move-here order).
 static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
 {
@@ -5085,6 +5459,13 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
         text = quick.shape == "close" ? "close around the marker, " + FormatYards(quick.yards) + " apart." : "stacked on the marker.";
     }
     PlanReply(pLeader, title + ": " + group + (quick.prepare ? " (Prepare)" : "") + " saved: " + text);
+    if (!quick.single)
+        for (std::string const& name : quick.names)
+        {
+            std::string const cleared = ClearGroupTargetSpots(pLeader, quick.mapId, quick.plan, name);
+            if (!cleared.empty())
+                PlanReply(pLeader, title + ": target-bot spots replaced by " + name + ": " + cleared + " deleted.");
+        }
     // Panel buttons of the saved spots turn green.
     PartyBotBossProfile plan;
     std::string problems;
@@ -5242,6 +5623,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             std::string& list = saved ? ok : missing;
             list += (list.empty() ? "" : ", ") + text;
             PlanReply(pPlayer, PlanStateLine(mapId, planName, planSpot.name, saved));
+            if (saved)
+                RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, planSpot.name);
         }
         for (PartyBotSpot const& spot : spots)
         {
@@ -5265,7 +5648,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
             PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": reach: " + PlanSpotReach(spots, inMap ? pPlayer->GetMap() : nullptr,
-            PlanBossEyeHeight(pPlayer, plan, inMap), PlanBossMeleeReach(pPlayer, plan, inMap)) + ".");
+            PlanBossEyeHeight(pPlayer, plan, inMap), PlanBossMeleeReach(pPlayer, plan, inMap), plan.hideAura != 0) + ".");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");
@@ -5338,6 +5721,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
     // saves <spot> at the ground point nearest to <near spot> (rings of 1.5 yd, up to 30 yd, same floor) that the boss
     // cannot see from spot boss nor from 3 yd around it (his model height; he moves a little), and that is outside his
     // front cone (spot boss -> spot mt, 120 deg + 15 deg each side, 45 yd). Measured, never guessed.
+    // 2026-11-17 23:0x (Chromaggus self-tests 1-3: after each Time Lapse he comes back to stand on top of the MT, up to 7 yd off
+    // spot boss, and saw the ranged hide spot from there): plans with hidecast also check from spot mt and 3 yd around it.
     if (action == "findhide")
     {
         std::string target, nearName;
@@ -5375,11 +5760,13 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // The game's check (his area spells): from him (his eye height) to the hider + 1 yd; the hider may stand
             // 1.2 yd off the point (self-test 15:21), so the point and 4 points around it.
             static float const around[5][2] = { { 0.0f, 0.0f }, { 1.2f, 0.0f }, { -1.2f, 0.0f }, { 0.0f, 1.2f }, { 0.0f, -1.2f } };
-            for (auto const& o : offsets)
-                for (auto const& h : around)
-                    if (pMap->isInLineOfSight(pBossSpot->x + o[0], pBossSpot->y + o[1], pBossSpot->z + eye,
-                        px + h[0], py + h[1], pz + 1.0f, true))
-                        return false;
+            for (PartyBotSpot const* pFrom : { pBossSpot, plan.extras.hideCastSpells.empty() ? nullptr : pMt })
+                if (pFrom)
+                    for (auto const& o : offsets)
+                        for (auto const& h : around)
+                            if (pMap->isInLineOfSight(pFrom->x + o[0], pFrom->y + o[1], pFrom->z + eye,
+                                px + h[0], py + h[1], pz + 1.0f, true))
+                                return false;
             if (pMt)
             {
                 float const dx = px - pBossSpot->x, dy = py - pBossSpot->y;
@@ -5452,7 +5839,16 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 int32 const saved = PartyBotAI::StopSpotRunRecording(pPlayer, reply);
                 PlanReply(pPlayer, reply);
                 if (saved > 0)
+                {
+                    for (std::string const& name : PartyBotAI::SplitSpotGroup(spotName))
+                    {
+                        std::string const cleared = ClearGroupTargetSpots(pPlayer, mapId, planName, name);
+                        if (!cleared.empty())
+                            PlanReply(pPlayer, title + ": target-bot spots replaced by " + name + ": " + cleared + " deleted.");
+                    }
                     PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
+                    RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, spotName);
+                }
                 return true;
             }
             std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(spotName);
@@ -5491,7 +5887,14 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         PlanReply(pPlayer, saved ? label + " saved. " + reply : label + ": " + reply);
         if (saved)
         {
+            for (std::string const& name : PartyBotAI::SplitSpotGroup(spotName))
+            {
+                std::string const cleared = ClearGroupTargetSpots(pPlayer, mapId, planName, name);
+                if (!cleared.empty())
+                    PlanReply(pPlayer, title + ": target-bot spots replaced by " + name + ": " + cleared + " deleted.");
+            }
             PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
+            RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, spotName);
             // Markers shown for this plan: shown again with the new place.
             auto const shown = s_planMarkers.find(leaderGuid);
             if (shown != s_planMarkers.end() && shown->second.plan == planName)
@@ -5586,7 +5989,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
-            else if (!onHide.empty())
+            // 2026-11-17 (user Chromaggus: "remove all of this red text"): placement remarks never block the Spots step of a
+            // breath-hiding plan (Check still lists them).
+            else if (!onHide.empty() && plan.extras.hideCastSpells.empty())
                 answer(false, onHide + ". Save it again.");
             else
                 answer(true, "All " + std::to_string(plan.planSpots.size()) + " spots are saved.");
@@ -5640,9 +6045,20 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             else if (key == "healwait" && range(0, 30)) { p.healWaitSeconds = number ? number : -1; shown = number ? value + " s" : "whole timer"; }
             else if (key == "otwait" && range(-1, 25)) { p.otWaitSeconds = number; shown = number < 0 ? "auto" : value + " s"; }
             else if (key == "hide" && p.hideAura && range(1, 30)) { p.hideStacks = uint8(number); shown = value + " stacks"; }
-            else if (key == "hidehealer" && p.hideAura && range(1, 30)) { p.hideHealerStacks = uint8(number); shown = value + " stacks"; }
-            else if (key == "capstop" && p.threat == PB_THREAT_CAP && range(p.capStart + 1, 150)) { p.capStop = uint8(number); shown = value + "%"; }
-            else if (key == "capstart" && p.threat == PB_THREAT_CAP && range(0, p.capStop - 1)) { p.capStart = uint8(number); shown = value + "%"; }
+            else if (key == "hidehealer" && p.hideAura && range(0, 30)) { p.hideHealerStacks = uint8(number); shown = number ? value + " stacks" : "never"; }
+            else if (key == "hidetank" && p.hideAura && range(1, 30)) { p.hideTankStacks = uint8(number); shown = value + " stacks"; }
+            else if (key == "hidemelee" && p.hideAura && range(1, 30)) { p.hideMeleeStacks = uint8(number); shown = value + " stacks"; }
+            else if (key == "hideranged" && p.hideAura && range(1, 30)) { p.hideRangedStacks = uint8(number); shown = value + " stacks"; }
+            else if (key == "rotate" && p.tanksOnSpot && range(0, 30)) { p.rotateStacks = uint8(number); shown = number ? value + " stacks" : "off"; }
+            else if (key == "capstop" && p.threat == PB_THREAT_CAP && range(10, 150))
+            {
+                // 2026-11-17: start = stop ("resume below") follows the stop; a start above the new stop is lowered to it.
+                if (p.capStart == p.capStop || p.capStart > uint8(number))
+                    p.capStart = uint8(number);
+                p.capStop = uint8(number);
+                shown = value + "% (start " + std::to_string(p.capStart) + "%)";
+            }
+            else if (key == "capstart" && p.threat == PB_THREAT_CAP && range(0, p.capStop)) { p.capStart = uint8(number); shown = value + "%"; }
             else if ((key == "aoe" || key == "pets" || key == "curses" || key == "camp") && onOff)
             {
                 bool const on = value == "on";
@@ -5650,6 +6066,38 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 shown = value;
             }
             else if (key == "maintank" && !value.empty()) { p.mainTank = value; shown = value; }
+            else if (key == "hidecastahead" && !p.extras.hideCastSpells.empty() && range(1, 10)) { p.extras.hideCastAhead = uint8(number); shown = value + " s"; }
+            else if ((key == "hidecasttank" || key == "hidecastmelee" || key == "hidecastranged" || key == "hidecasthealer") &&
+                !p.extras.hideCastSpells.empty() && onOff)
+            {
+                PartyBotPlanExtras& ex = p.extras;
+                (key == "hidecasttank" ? ex.hideCastTank : key == "hidecastmelee" ? ex.hideCastMelee :
+                    key == "hidecastranged" ? ex.hideCastRanged : ex.hideCastHealer) = value == "on";
+                shown = value;
+            }
+            else if (key == "shimmer" && !p.extras.shimmer.empty() && onOff) { p.extras.shimmerOn = value == "on"; shown = value; }
+            else if (key == "dpsdelay" && p.pull == PB_BOSS_PULL_TANK && p.pullOnSpot && range(0, 60)) { p.extras.dpsDelaySeconds = uint32(number); shown = value + " s"; }
+            else if (key == "lowhp" && range(0, 50)) { p.extras.lowHpPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
+            else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
+            {
+                p.extras.leverRogue = uint32(number);
+                shown = "rogue" + value;
+            }
+            else if (key.compare(0, 5, "sand_") == 0 && range(0, 20))
+            {
+                bool found = false;
+                for (auto& cure : p.extras.cures)
+                    for (auto& entry : cure.supplyFor)
+                        if ("sand_" + entry.first == key)
+                        {
+                            entry.second = uint8(number);
+                            found = true;
+                        }
+                if (found)
+                    shown = value;
+                else
+                    error = "no supply " + key.substr(5) + " in this plan";
+            }
             else if (error.empty())
                 error = "unknown setting " + key + " " + value + " for this plan";
         };
@@ -5767,9 +6215,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
     // 28 stage 2: quick save with the ground-click marker: the next aedm click saves the spot(s).
     if (action == "quick")
     {
-        std::string group, shape, phase;
+        std::string group, shape, phase, where;
         float yards = 0.0f;
-        in >> group >> shape >> yards >> phase;
+        in >> group >> shape >> yards >> phase >> where; // 2026-11-17 (user): where "me" = save at the leader's feet, no marker
         if (!inMap)
         {
             PlanReply(pPlayer, "Quick save: you are not in " + title + "'s map (" + std::to_string(mapId) + ").");
@@ -5781,10 +6229,16 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         quick.shape = shape;
         quick.yards = yards;
         quick.prepare = phase == "prepare";
+        bool const hidePhase = phase == "hide"; // 2026-11-17 (user): a target bot's own hide spot
         if (group == "melee" || group == "ranged" || group == "healer")
             quick.names = { group };
         else if (group == "rangedhealer")
             quick.names = { "ranged", "healer" };
+        // 2026-11-17 (user: "why can't I choose close, stack, spread myself with the class and role spot saves"): any spot of the
+        // plan (its button) or a class spot, saved with the shape chosen in the panel.
+        else if (group != "target" && (std::string(" warrior hunter mage warlock priest shaman druid rogue ").find(" " + group + " ") != std::string::npos ||
+            std::any_of(plan.planSpots.begin(), plan.planSpots.end(), [&group](PartyBotPlanSpot const& p) { return p.name == group; })))
+            quick.names = PartyBotAI::SplitSpotGroup(group);
         else if (group == "target")
         {
             Player* pTarget = GetSelectedPlayer();
@@ -5810,17 +6264,32 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             PlanReply(pPlayer, "Quick save: unknown group/shape/size (" + group + " " + shape + " " + std::to_string(yards) + ").");
             return true;
         }
+        if (hidePhase && !quick.single)
+        {
+            PlanReply(pPlayer, "Quick save Hide: only for a target bot (groups use their Hide buttons).");
+            return true;
+        }
         if (quick.prepare)
             for (auto& name : quick.names)
                 name = "pre_" + name;
+        if (hidePhase)
+            for (auto& name : quick.names)
+                name = "hide_" + name;
         quick.time = WorldTimer::getMSTime();
         auto const old = s_planQuickSaves.find(leaderGuid);
         if (old != s_planQuickSaves.end())
             PlanReply(pPlayer, "Quick save " + PartyBotAI::JoinSpotGroup(old->second.names) + " cancelled (not clicked), replaced by the new one.");
         s_planQuickSaves[leaderGuid] = quick;
+        // 2026-11-17 17:2x (user: "make place marker able to switch to me staying on the exact spot ... mark doesn't go accurate a
+        // lot of times"): the same save as a marker click, at the leader's own position.
+        if (where == "me")
+        {
+            HandlePlanQuickClick(pPlayer, pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ());
+            return true;
+        }
         PlanReply(pPlayer, "Quick save " + PartyBotAI::JoinSpotGroup(quick.names) + " (" + shape +
-            (shape == "stack" ? "" : " " + FormatYards(yards)) + (quick.prepare ? ", Prepare" : ", fight") +
-            "): click the ground with the marker now (60 s).");
+            (shape == "stack" ? "" : " " + FormatYards(yards)) + (quick.prepare ? ", Prepare" : hidePhase ? ", hide" : ", fight") +
+            "): click the ground with the marker now (60 s)." + (hidePhase ? " This bot hides there instead of its group's hide spot." : ""));
         return true;
     }
 
@@ -5885,8 +6354,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             if (action == "untarget" && pTargetAI->GetRole() == ROLE_TANK)
             {
-                PlanReply(pPlayer, "Not deleted: " + std::string(pTarget->GetName()) + " is tank " + spot +
-                    "; slot spots are saved with their spot buttons.");
+                // 2026-11-17: a tank's own hide spot (hide_ot1) is deleted; its slot spot stays (spot buttons).
+                bool const cleared = PartyBotAI::ClearSpot(pPlayer, "hide_" + spot, planName);
+                PlanReply(pPlayer, cleared ? title + ": hide_" + spot + " deleted; " + spot + " hides on the tanks' hide spot again." :
+                    "Not deleted: " + std::string(pTarget->GetName()) + " is tank " + spot + " (no own hide spot saved); slot spots are saved with their spot buttons.");
                 return true;
             }
         }
@@ -5894,10 +6365,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         {
             // 28 stage 3: its own fight spot and its own prepare spot (pre_<name>).
             std::string cleared;
-            for (std::string const& name : { spot, "pre_" + spot })
+            for (std::string const& name : { spot, "pre_" + spot, "hide_" + spot })
                 if (PartyBotAI::ClearSpot(pPlayer, name, planName))
                     cleared += (cleared.empty() ? "" : " and ") + name;
-            PlanReply(pPlayer, cleared.empty() ? title + ": " + spot + " has no own spot (fight or prepare)." :
+            PlanReply(pPlayer, cleared.empty() ? title + ": " + spot + " has no own spot (fight, prepare or hide)." :
                 title + ": " + cleared + " deleted; " + spot + " uses its role spots again.");
             return true;
         }
@@ -5911,7 +6382,44 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         return true;
     }
 
-    PlanReply(pPlayer, "Use .partybot plan sync | panic | check|save|show|action|target|untarget|class|unclass|spotgo <map> <name> ..");
+    // 2026-11-18 (user: "a Melee healer button: I target a healer, click, it is a melee healer; I still save where they stand
+    // and hide"): the targeted healer bot joins the plan's healgroup melee (by class number, priest2), or leaves it when it
+    // is in it already. Spots are not touched (Melee heal / Hide melee spot buttons).
+    if (action == "meleehealer")
+    {
+        Player* pTarget = GetSelectedPlayer();
+        PartyBotAI const* pTargetAI = pTarget && pTarget != pPlayer ? GetCommandedPartyBotAI(pTarget) : nullptr;
+        if (!pTargetAI || pTargetAI->GetRole() != ROLE_HEALER)
+        {
+            PlanReply(pPlayer, "Melee healer: not changed. Target one of your healer bots first.");
+            return true;
+        }
+        std::string const classNumber = pTargetAI->GetClassNumberName(), number = pTargetAI->GetNumberName();
+        PartyBotBossProfile active;
+        bool const isActive = PartyBotAI::GetActiveBossProfile(leaderGuid, active) && active.mapId == mapId && active.name == planName;
+        PartyBotBossProfile& target = isActive ? active : plan;
+        auto& list = target.healMelee;
+        size_t const before = list.size();
+        list.erase(std::remove_if(list.begin(), list.end(), [&](std::string const& n) { return n == classNumber || n == number; }), list.end());
+        bool const added = list.size() == before;
+        if (added)
+            list.push_back(classNumber);
+        if (!PartyBotAI::WriteBossProfile(target))
+        {
+            PlanReply(pPlayer, title + ": melee healers not changed, could not write the file.");
+            return true;
+        }
+        if (isActive)
+            PartyBotAI::SetActiveBossProfile(leaderGuid, &target);
+        PlanReply(pPlayer, title + ": " + pTarget->GetName() + " (" + classNumber + ") " + (added ?
+            "is a melee healer now: stands on Melee heal, heals the melee, hides on Hide melee." :
+            "is no melee healer any more: heals the raid from the Healer spot.") +
+            " Melee healers: " + std::to_string(list.size()) + ".");
+        SendPlanSettings(pPlayer, target, isActive);
+        return true;
+    }
+
+    PlanReply(pPlayer, "Use .partybot plan sync | panic | check|save|show|action|target|untarget|class|unclass|meleehealer|spotgo <map> <name> ..");
     return true;
 }
 

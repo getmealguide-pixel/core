@@ -206,6 +206,11 @@ enum PartyBotGearSwap : uint8
     PB_GEAR_SWAP_FR,                      // every slot: the owned piece with the most fire resistance
 };
 
+#define PB_CAST_HIDE_CASTING "breath cast" // 2026-11-17 CastHideDue: the boss casts a hidecast spell now
+#define PB_SPELL_SUMMON_FELHUNTER 691     // 2026-11-17 plan line dispel: warlocks bring the felhunter
+#define PB_NPC_FELHUNTER 417
+enum { PB_LEVER_JOB_NONE = 0, PB_LEVER_JOB_WALK = 1, PB_LEVER_JOB_WAIT = 2, PB_LEVER_JOB_RUN = 3, PB_LEVER_JOB_HIDE = 4 };
+
 // 28 Boss Planner: one spot button of a boss plan ("planspot" line). name = the spot, or for spread the
 // group of spots that share the points ("ranged+healer").
 struct PartyBotPlanSpot
@@ -214,6 +219,49 @@ struct PartyBotPlanSpot
     PartyBotSpotStyle style = PB_SPOT_STACKED;
     float yards = 0.0f;                   // spread only: distance between the points
     std::string label;                    // button text
+};
+
+// 2026-11-17 Chromaggus plan line "cure <item> <aura> .. [min <n>] [after <s>]": a bot with that item in its bags uses it
+// when it has at least <min> of the auras (default 1), the first of them for at least <after> seconds (default 0).
+struct PartyBotItemCure
+{
+    uint32 item = 0;
+    std::vector<uint32> auras;
+    uint8 minAuras = 1;
+    uint32 afterSeconds = 0;
+    uint8 supply = 0;                     // "supply <n>": out of a fight every bot is topped up to n of the item
+    std::vector<std::pair<std::string, uint8>> supplyFor; // "<mt|ot1|hunter1|healer3|hunter|healer|tank|dps> <n> ..": count per assignment
+};
+
+// 2026-11-17 Chromaggus: plan lines read by the bots each tick (one small copy instead of the whole plan).
+struct PartyBotPlanExtras
+{
+    // "hidecast <spell> .. first <s> every <s> ahead <s>": everyone except the tank on spot mt walks to its hide spot
+    // <ahead> s before the boss's next listed cast (first <s> after the pull, then <s> after each cast start) and on its cast
+    // start; back once it landed. Per group on/off (panel).
+    std::vector<uint32> hideCastSpells;
+    uint32 hideCastFirst = 0, hideCastEvery = 0;
+    uint8 hideCastAhead = 3;
+    bool hideCastTank = true, hideCastMelee = true, hideCastRanged = true, hideCastHealer = true;
+    uint32 leverEntry = 0;                // "lever <object>": the pulling tank uses it on spot pull; the others wait hidden
+    std::vector<uint32> resetDoors;       // "resetdoor <object> ..": closed again by .partybot boss reset
+    bool burstHot = false;                // "burst ... hot": the pre-heal healers also put a heal over time on the tank
+    std::vector<uint32> dispelOrder;      // "dispel <aura> .. [most <aura> ..]": strict order before "most", then whoever has most
+    uint8 dispelStrict = 1;               //     auras in strict order (default: the first)
+    std::vector<uint32> dispelHealerOnly; //     "<aura>h": strict only on healers
+    std::vector<std::pair<std::string, std::vector<std::string>>> healJobs; // "healjob <slot> <healers>": heal that tank first
+    uint32 leverRogue = 0;                // "leverrogue <n>": rogue number for the lever (0 = rogue1)
+    std::vector<uint32> healFocus;        // "healfocus <aura> ..": the boss, his target or the MT has one: healers on his target
+    uint32 healFirstAura = 0;             // "healfirst <aura> <pct>": members with it below pct healed first after the tanks
+    uint8 healFirstPct = 0;
+    uint32 mutationAura = 0;              // "mutation <aura>": never attacked; the fight report lists it as a dispel failure
+    std::vector<PartyBotItemCure> cures;  // "cure <item> <aura> .."
+    uint8 lowHpPct = 0;                   // "lowhp <pct>": below it every healer heals the boss's target first
+    uint32 dpsDelaySeconds = 0;           // "dpsdelay <s>": damage dealers start <s> after the boss is on the MT (onspot pull)
+    std::vector<std::pair<uint32, uint32>> shimmer; // "shimmer <aura> <school> ..": boss aura -> school he is weak to
+    bool shimmerOn = true;                // "shimmer off" / panel: damage dealers keep their normal spells
+    uint32 breathData = 0;                // "breaths <data> <spell> x5": instance data of the boss's 2 breaths (Boss info)
+    std::vector<uint32> breathSpells;
 };
 
 struct PartyBotBossProfile
@@ -229,6 +277,8 @@ struct PartyBotBossProfile
     PartyBotThreatMode threat = PB_THREAT_CAP;
     uint8 capStop = 80, capStart = 60;
     bool curses = true;                   // warlock boss curses (20b)
+    bool knockbackOff = false;            // 2026-11-17 (user Firemaw): "knockback off": the leader's bots are not knocked back
+                                          //     by the boss (Wing Buffet moved the tank, the boss followed and turned on the raid)
     bool camp = true;                     // sweep rogue camps the device that reaches a role spot (20b)
     PartyBotGearSwap gear = PB_GEAR_SWAP_NONE;
     std::vector<PartyBotSpot> spots;
@@ -244,10 +294,30 @@ struct PartyBotBossProfile
     uint32 hideAura = 0;                  // 27: "hide <aura> <stacks> healer <stacks>": at that many stacks a bot
     uint8 hideStacks = 0;                 //     walks to spot "hide" (out of the boss's sight) until the aura is gone
     uint8 hideHealerStacks = 0;
+    uint8 hideTankStacks = 0;             // 2026-11-17 (user panel): per group; 0 = hideStacks ("hide .. tank <n> melee <n> ranged <n>")
+    uint8 hideMeleeStacks = 0;
+    uint8 hideRangedStacks = 0;
+    uint8 rotateStacks = 0;               // 2026-11-17 (user Firemaw): "rotate <stacks>": tank rotation (tanks onspot), 0 = off
+    uint8 HideStacksFor(uint8 role) const // the hide value of a role (healers: 0 = never)
+    {
+        uint8 const own = role == ROLE_TANK ? hideTankStacks : role == ROLE_MELEE_DPS ? hideMeleeStacks :
+            role == ROLE_RANGE_DPS ? hideRangedStacks : role == ROLE_HEALER ? hideHealerStacks : hideStacks;
+        return role == ROLE_HEALER || own ? own : hideStacks;
+    }
     std::vector<uint32> burstSpells;      // 28 stage 4: "burst <spell> ..": the boss's big hit on the tank (cast start = prepare)
     uint32 tranqAura = 0;                 // "tranq <aura>": hunters remove this boss frenzy with Tranquilizing Shot in turn
     std::vector<uint32> swapSpells;       // 27: "tankswap <spell> ..": after one of the boss's spells lands on its tank
                                           //     the next tank taunts (MT, OT1, OT2, ...); Ebonroc: Wing Buffet + Shadow
+    uint32 swapEverySeconds = 0;          // 2026-11-17: "tankswap <spell> .. every <s>": the swap spell's fixed timer (first
+                                          //     <s> after the pull); a hiding front tank comes back before it (tanks onspot)
+    bool pullOnSpot = false;              // 2026-11-17 (user Firemaw): "pull tank onspot": everyone waits on its own spot (no
+                                          //     timer, no pull hiding); all start once the boss attacks the MT standing on spot mt
+    bool tanksOnSpot = false;             // 2026-11-17 (user Firemaw): "tanks onspot": tanks never leave their spot (no grab, no
+                                          //     spot exchange; backup takeover stays); the tank on spot mt takes the boss back
+                                          //     after a swap; it never hides; other tanks hide at the hide value and come back
+                                          //     for a taunt (next swap spell, boss on a non-tank)
+    bool capTopTank = false;              // 2026-11-17 (user Firemaw): "threat cap <stop> <start> toptank": reference = the
+                                          //     highest tank threat on the boss (default: the best tank he does not hit)
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
     std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
@@ -256,6 +326,7 @@ struct PartyBotBossProfile
                                           //     heal only the melee group, hide at hidemelee, wait the pull timer with melee)
     std::vector<std::string> steps;       // 28 stage 4: "step <button>": the panel's guided order (action label, Add Raid,
                                           //     Spots, Get in position)
+    PartyBotPlanExtras extras;            // 2026-11-17 Chromaggus lines
 };
 
 // 28 stage 2: fight switches of a leader's active plan (panel). Reset on Panic, wipe, kill, plan off.
@@ -366,6 +437,7 @@ public:
     // toRoleSpot: tank pull, walk to the role spot when over. armedBossGuid (22): the timer only starts
     // once that boss fights (user main tank, event boss); until then the bot waits.
     void StartPullWait(uint32 duration, bool toRoleSpot = false, ObjectGuid armedBossGuid = ObjectGuid());
+#define PB_ONSPOT_PULL_WAIT_MS 600000             // pull onspot: no timer (the duration only marks the wait as running)
     void EndPullWait(char const* why);
     bool IsPullWaiting() const { return m_pullWaitDuration != 0; }
     void UpdateArmedPullWait();                   // 22: armed wait: timer starts once the boss fights
@@ -438,6 +510,8 @@ public:
     // A mark given to any bot of the group with ccmark: no bot attacks it unless ordered to, or
     // unless every bot holding the mark released it (could not crowd-control that enemy).
     bool IsForbiddenTarget(Unit const* pTarget) const;
+    bool IsMutatedPlayer(Unit const* pUnit) const; // 2026-11-17 plan line mutation: has the aura (never attacked)
+    void RecordAfflictions(PartyBotFightRecord& rec, std::vector<Player*> const& members, uint32 t, PartyBotPlanExtras const& extras);
     // Automatic CC mark per CC-capable bot (one fixed mark per class). reset: all CC marks are
     // handed out fresh (.partybot mark); otherwise manual ccmark assignments are kept. Announced
     // in party chat and logged when the assignment changed (always on reset).
@@ -520,7 +594,13 @@ public:
     static bool HasBossBurst(ObjectGuid leaderGuid);
     static bool IsBossSwapSpell(ObjectGuid leaderGuid, uint32 spellId); // 27: plan line tankswap (rotation switch on)
     static bool HasBossSwap(ObjectGuid leaderGuid);
+    static void GetBossSpotRules(ObjectGuid leaderGuid, bool& pullOnSpot, bool& tanksOnSpot, uint32& swapEverySeconds); // 2026-11-17
+    static bool IsBossCapTopTank(ObjectGuid leaderGuid); // 2026-11-17: threat cap ... toptank
+    static uint8 GetBossHideStacksFor(ObjectGuid leaderGuid, uint8 role); // 2026-11-17: per-group hide value (0 = never/none)
+    static uint8 GetBossRotateStacks(ObjectGuid leaderGuid); // 2026-11-17: plan line rotate (0 = off)
     static uint32 GetBossTranqAura(ObjectGuid leaderGuid); // plan line tranq (0 = none)
+    static PartyBotPlanExtras GetBossExtras(ObjectGuid leaderGuid); // 2026-11-17 Chromaggus lines (empty: no plan)
+    static std::string GetBreathText(Map* pMap, PartyBotPlanExtras const& extras); // "breaths" line: the instance's 2 breaths
     static bool GetBossAoEOff(ObjectGuid leaderGuid);      // 25
     static bool GetBossPetsOn(ObjectGuid leaderGuid);      // 25
     static std::vector<uint32> GetBossKillOrder(ObjectGuid leaderGuid); // 25
@@ -528,6 +608,7 @@ public:
     mutable ObjectGuid m_killOrderGuid;                    // 25: cached kill-order target (500 ms)
     mutable uint32 m_killOrderTime = 0;
     static bool GetBossCurses(ObjectGuid leaderGuid);
+    static bool IgnoresKnockback(Unit* pTarget, WorldObject const* pCaster); // 2026-11-17: plan line knockback off (bots only)
     static bool GetBossCamp(ObjectGuid leaderGuid);
     static int32 GetBossOtWait(ObjectGuid leaderGuid);  // seconds, -1 = default (no active profile or no otwait line)
     // 23: .partybot boss dpswait|otwait: seconds into the active profile (-2 = leave as is); false = none / file error.
@@ -626,18 +707,46 @@ public:
     bool UpdateTauntSwap();                      // tank: taunts after the boss's swap spell landed on another tank
     bool HasTauntReady(Unit* pEnemy) const;
     bool UpdateBurstPrep();                       // 28 stage 4: boss starts a burst spell: tank cooldowns, shield, pre-heals
+    bool UpdateLowHpCooldowns();                  // 2026-11-18 plan line lowhp: boss at or below it: tank + healer cooldowns
+    bool SaveTankCooldowns() const;               // 2026-11-18: lowhp plan, boss above it: keep Shield Wall / Last Stand
+    bool HoldDpsCooldowns() const;                // 2026-11-18: lowhp plan, boss 50%..lowhp: DPS keep their cooldowns
+    bool HealHoldAtPull() const;                  // 2026-11-18: lever plans: no heals until the MT has 2000 threat
+    mutable bool m_pullHealHoldLogged = false;
+    mutable bool m_dpsCdHoldLogged = false;
     uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
     bool m_burstPotionDone = false, m_burstCooldownDone = false; // 28 stage 4: tank, this cast
     ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
     uint32 m_burstHealUntilMs = 0;
-    bool UpdateBossOnSpot();                      // 28 stage 4: the tank he hits keeps the boss on spot "boss"
     void UpdateBackupTakeover();                  // 2026-11-17: a backup tank takes a front tank spot no living tank holds
     uint32 m_backupCheckMs = 0;
-    uint32 m_bossSpotCheckMs = 0;                 // 28 stage 4: last check
-    bool m_bossSpotDrag = false;                  // 28 stage 4: dragging him back to spot "boss" (hold point moved)
-    bool m_bossSpotDragBack = false;              // 2026-11-17: reached spot boss, walking back to spot mt
     bool m_hiding = false;
     bool m_hideForPull = false;                  // 27: melee waiting out the pull timer on spot hide
+    bool m_hideForCast = false;                  // 2026-11-17 plan line hidecast: hiding from the boss's next breath
+    bool m_hideCastSeen = false;                 //     the breath's cast was seen while hiding (back once it is over)
+    char const* CastHideDue(Creature* pBoss, PartyBotPlanExtras const& extras) const; // why to hide now (nullptr: no)
+    bool IsCastHideGroupOn(PartyBotPlanExtras const& extras) const;
+    bool PrepareTankBeforeHide(PartyBotPlanExtras const& extras); // healer: shield / HoT on the tank, then hide
+    void UpdatePetHide(char const* castWhy);     // 2026-11-17: the pet hides with its owner (dismissed if it can't follow)
+    bool m_petDismissedForFight = false;         //     no pet summoned again until the fight is over
+    bool m_petHid = false;                       //     the pet hid with this bot: send it at the target again
+    uint32 m_castPrepMs = 0;                     //     last breath prepared for
+    bool UpdatePlanCures();                      // 2026-11-17 plan line cure: items on afflictions
+    std::map<uint32, uint32> m_cureAuraSinceMs;  //     aura -> first seen (ms)
+    bool CastShimmerSpell(Unit* pVictim);        // 2026-11-17 plan line shimmer: the spell of the school he is weak to
+    bool IsBossLowHpFocus() const;               // 2026-11-17 plan lines lowhp / healfocus: healers on the boss's target
+    bool UpdateHealFirst();                      // 2026-11-17 plan line healfirst
+    bool UpdateAssignedHeal();                   // 2026-11-17 plan line healjob
+    uint8 GetSupplyFor(std::vector<std::pair<std::string, uint8>> const& list) const; // 2026-11-17 cure .. supply per assignment
+    bool m_lowHpFocusLogged = false;
+    uint32 m_shimmerLoggedSchool = UINT32_MAX;   //     last school logged by CastShimmerSpell
+    bool UpdateFelhunterDispel(PartyBotPlanExtras const& extras); // 2026-11-17: felhunter Devour Magic on the plan's auras
+    bool CastPlanDispel(PartyBotPlanExtras const& extras);       // 2026-11-17: plan line dispel order
+    void StartLeverJob();                        // 2026-11-17: the lever hunter's job (lever, then its hide spot)
+    bool UpdateLeverJob();
+    uint8 m_leverJob = 0;                        //     PB_LEVER_JOB_*
+    uint32 m_leverJobMs = 0;
+    bool UpdateStunCover();                      // 2026-11-17: off-tank tanks on spot mt while the MT is stunned
+    bool m_stunCover = false;
     uint32 m_hideStartMs = 0;
     bool m_hideArrived = false;
     bool m_hideTankStayLogged = false;            // 28 stage 4: "stays, no other tank ready" logged
@@ -877,6 +986,52 @@ public:
     bool m_pullWaitWalked = false;               // 20b: walked to the role spot during the pull wait
     ObjectGuid m_tauntImmuneLoggedGuid;          // 20b: taunt-immune boss already logged
     bool m_threatCapped = false;                 // 20b: threat cap holds this damage dealer back
+    ObjectGuid m_threatLastBoss;                 // 2026-11-17: boss and threat of the last cap check (single-hit jump)
+    float m_threatLast = 0.0f;
+    float GetBossThreatReference(Creature* pBoss, std::string& refName) const; // the threat cap's reference tank threat
+    // 2026-11-17 (user rule, Firemaw): a priest shields the tank he hits 1 s before a swap or burst spell lands; after each
+    // taunt swap (a tank taunts him off another tank) healers cast no direct heal for PB_SWAP_HEAL_PAUSE_MS (HoTs only),
+    // except on a tank below PB_SWAP_HEAL_TANK_PCT.
+    bool UpdateSwapShield();
+    bool IsDirectHealPaused(Unit const* pTarget) const; // pTarget nullptr: any direct heal (group heals)
+    uint32 m_swapTauntMs = 0;                     // tank: it taunted the boss off another tank (heal pause start)
+    Spell const* m_swapShieldCast = nullptr;      // priest: swap cast already handled (identity only, never read)
+    // 2026-11-17 (user Firemaw, plan line "tanks onspot"):
+    bool UpdateMtRetaunt();                       // tank on spot mt: taunts the boss back off another tank once on its spot
+    bool UpdateSpotRescueTaunt();                 // boss on a non-tank: the first tank in reach (slot order) taunts from its spot
+    void StartSwapHealPause(Unit const* pBoss, Unit const* pFrom); // this tank taunted the boss off another tank
+    // 2026-11-17 13:4x (user Firemaw: "Firemaw got loose and no tank went to get him"): the boss is on a non-tank and no tank
+    // reaches him from where it stands: the MT (dead or Taunt on cooldown: the next tank in slot order) walks into taunt
+    // range, taunts, then walks straight back to its own spot (he follows).
+    bool UpdateSpotFetch();                       // true while walking out to the boss
+    bool IsTauntOffCooldown() const;              // a single-target taunt is off cooldown (range not checked)
+    // 2026-11-17 15:0x (Firemaw evade: backup OT4 taunted him from the doorway backup spot, he could not reach it): tanks onspot:
+    // only a tank on a front spot (mt, or an ot spot in the boss's melee reach of spot boss) taunts; true without tanks onspot.
+    bool IsOnFrontSpot() const;
+    bool IsStandingOnSpot() const;
+    // 2026-11-17 16:1x (user Firemaw): "OT1 taunts 3 s before Wing Buffet (time for the area taunt)"; "every tank who is tanking
+    // Firemaw when the MT is dead takes his spot".
+    bool UpdatePreSwapTaunt();                    // front ot tank: taunts PB_PRE_SWAP_TAUNT_S before the swap spell
+    uint32 m_preSwapTauntMs = 0;                  // first taunt of this pre-swap window (0 = none)
+    bool m_preSwapStepIn = false;                 // OT1 walked out of its spot into his reach for the pre-taunt
+    void UpdateTakeMtSpot();                      // MT dead: the tank he attacks takes spot mt                // tanks onspot: within PB_HOLD_SPOT_TOLERANCE of its own spot
+    ObjectGuid m_fetchBossGuid;                   // boss this tank walks out to (empty = none)
+    uint32 m_fetchStartMs = 0;
+    bool IsSwapTauntDue(Creature* pBoss, float leadSeconds) const; // next swap spell within leadSeconds or being cast
+    void TrackSwapTimer(Creature* pBoss) const;   // fight start and swap cast starts per boss (from the pull on)
+    bool IsBossOnMtSpot(Unit* pBoss) const;       // pull onspot: the boss attacks a tank standing on spot mt, in its reach
+    bool m_pullWaitUntilMtSpot = false;           // pull onspot: this wait ends on IsBossOnMtSpot (no timer)
+    bool m_pullWaitOnHide = false;                // pull onspot, melee/ranged: waits on its hide spot, walks to its role spot at the start
+    void StartOnSpotPullWait();                   // pull onspot: wait (no timer) on the own spot; melee on hidemelee, ranged on hideranged
+    bool WaitsForMtSpot() const                   // pull onspot: still waiting (pull wait, or an off-tank's attack wait)
+    {
+        return m_pullWaitUntilMtSpot && (IsPullWaiting() || (!m_otDelayBossGuid.IsEmpty() && !m_otAttackFree));
+    }
+    bool m_hideReturnLogged = false;              // tanks onspot: "stays for the taunt" logged
+    bool m_rotateHide = false;                    // 2026-11-17 tank rotation: hide now (any stacks), backup once clean
+    PartyBotSpot const* FindOwnHideSpot(std::vector<PartyBotSpot> const& spots) const; // hide_<number> (target bot), else the group's
+    bool UpdateTankRotation();                    // 2026-11-17 (user Firemaw, plan line rotate): see PartyBotAI.cpp
+    uint32 m_rotateCheckMs = 0;
     uint32 m_threatCapSince = 0;                 // 20b: hold start (ms)
     bool m_stealthOrder = false;                 // .partybot stealth: rogue stays stealthed, no attacks
     // 25: orb job (see StartOrbJob).

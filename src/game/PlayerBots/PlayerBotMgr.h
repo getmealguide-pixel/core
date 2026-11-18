@@ -101,6 +101,8 @@ class PlayerBotMgr
         void OnBotLogout(PlayerBotEntry *e);
         void OnBotLogin(PlayerBotEntry *e);
         void OnPlayerInWorld(Player* pPlayer);
+        void SaveRaidLayout(Player* pLeader);       // 2026-11-18: the leader moved a bot in the raid window
+        void NoteRaidJoin(ObjectGuid leaderGuid);  // 2026-11-18: a bot joined: layout restore once joins stop
         void AddTempBot(uint32 account, uint32 time);
         void RefreshTempBot(uint32 account);
 
