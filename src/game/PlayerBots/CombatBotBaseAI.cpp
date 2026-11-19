@@ -3092,7 +3092,7 @@ float CombatBotBaseAI::GetRoleGearScore(ItemPrototype const* pProto) const
 
 // Picks scored gear for every slot and replaces what the bot wears. Level 60 and up: the
 // class/role pre-raid BiS template when one exists (never the raid BiS one).
-// Gear level for new bots (user term: 1 = pre-raid, 2 = pre-BWL outfits). Saved in gearlevel.txt in
+// Gear level for new bots (user term: 1 = pre-raid, 2 = pre-BWL outfits, 3 = pre-AQ40 outfits). Saved in gearlevel.txt in
 // the server folder so it survives restarts.
 static uint8 s_defaultGearLevel = 0; // 0 = not loaded yet
 
@@ -3104,7 +3104,7 @@ uint8 CombatBotBaseAI::GetDefaultGearLevel()
         if (FILE* pFile = fopen("gearlevel.txt", "r"))
         {
             int level = 0;
-            if (fscanf(pFile, "%d", &level) == 1 && level >= 1 && level <= 2)
+            if (fscanf(pFile, "%d", &level) == 1 && level >= 1 && level <= 3)
                 s_defaultGearLevel = uint8(level);
             fclose(pFile);
         }
@@ -3215,8 +3215,17 @@ void CombatBotBaseAI::EquipRoleGear(uint8 gearLevel)
             return false;
         };
         // 24: any gear level N >= 2 uses the outfits named "glN" (GL3+ work as soon as their rows exist).
-        if (level >= 2 && applyOutfit(("gl" + std::to_string(level)).c_str()))
+        // 30: a class/role without an outfit at this gear level takes the next lower one (GL3 list covers
+        // 10 class/roles; druid tank/caster and caster shaman keep their gear level 2 outfit).
+        for (uint8 outfitLevel = level; outfitLevel >= 2; --outfitLevel)
+        {
+            if (!applyOutfit(("gl" + std::to_string(outfitLevel)).c_str()))
+                continue;
+            if (outfitLevel < level)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: no gear level %u outfit for this class/role, gear level %u outfit instead",
+                    me->GetName(), uint32(level), uint32(outfitLevel));
             return;
+        }
         if (level >= 2)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: no gear level %u outfit for this class/role, pre-raid set instead",
                 me->GetName(), uint32(level));

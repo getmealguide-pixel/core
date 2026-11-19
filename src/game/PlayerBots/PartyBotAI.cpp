@@ -9607,8 +9607,10 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                 profile.gear = PB_GEAR_SWAP_ONYXIA;
             else if (mode == "fr")
                 profile.gear = PB_GEAR_SWAP_FR;
+            else if (mode == "nr")
+                profile.gear = PB_GEAR_SWAP_NR; // 30: works like fr (gear level 3 nature resistance pieces)
             else
-                problem("gear needs none, onyxia or fr");
+                problem("gear needs none, onyxia, fr or nr");
         }
         else if (key == "spot")
         {
@@ -9777,7 +9779,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   (druids first); the other healers heal the raid (tanks only below 50%). Set at boss go.\n"
             "# threat cap <stop%> <start%> [toptank: of the highest tank threat] | offtank (hold only while he is off a tank) | off.\n"
             "# curses on|off (warlock boss curses). camp on|off (a sweep rogue camps the device near the role spots).\n"
-            "# gear none|onyxia|fr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
+            "# gear none|onyxia|fr|nr (put on at activation; back on boss death, .partybot boss off, .partybot gear normal).\n"
             "# spot <name> x y z: staging, pull, mt, ot1.., melee, ranged, healer (.partybot spot save <name>).\n"
             "#   after x y z: close (.partybot spot save <name> close) or spread <group> <yards> <count> + points\n"
             "#   (.partybot spot run <name>[+<name>..] <yards>): one bot per point.\n"
@@ -10074,7 +10076,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "threat " << (profile.threat == PB_THREAT_OFFTANK ? "offtank" : "off") << '\n';
     file << "curses " << (profile.curses ? "on" : "off") << '\n';
     file << "camp " << (profile.camp ? "on" : "off") << '\n';
-    file << "gear " << (profile.gear == PB_GEAR_SWAP_NONE ? "none" : profile.gear == PB_GEAR_SWAP_ONYXIA ? "onyxia" : "fr") << '\n';
+    file << "gear " << GetGearSwapName(profile.gear) << '\n';
     for (auto const& spot : profile.spots)
     {
         file << "spot " << spot.name << ' ' << spot.x << ' ' << spot.y << ' ' << spot.z;
@@ -11029,6 +11031,83 @@ static PartyBotSwapFill const s_shamanFireFill[] =
     PB_FILL_TIDAL_LOOP,                                         // 23 user: shoulders stay Tier 1 (was Fiery Chain Shoulders)
 };
 
+// 30 (user 2026-11-19, GL3 list approved in the Twins session): ".partybot gear nr" (works like fr) and "gear sr".
+// Gear level 3+ only (test pieces; real play uses owned items). Only these listed pieces are put on (no other owned
+// piece with that resistance). Enchant 0 = the piece takes the enchant of the item worn in that slot; a listed enchant
+// makes an extra copy of an owned item when no copy carries it (tank: a 2nd Pauldrons of Wrath with the Argent Dawn
+// +5 NR shoulder enchant). Nature: only tanks wear heavy NR; fury + healer shaman two pieces, rogue two leather;
+// everyone else none (range). Shadow: warlocks (Vek'lor tanks): 200 SR unbuffed with the worn Nemesis Skullcap 10.
+#define PB_ENCHANT_NR_SHOULDER 2486     // Nature Mantle of the Dawn: +5 nature resistance
+#define PB_ENCHANT_SR_CLOAK 804         // Enchant Cloak - Lesser Shadow Resistance: +10
+#define PB_FILL_SANDSTALKER_CHEST { 20478, EQUIPMENT_SLOT_CHEST, 0 }    // Sandstalker Breastplate 25 NR (craft)
+#define PB_FILL_SANDSTALKER_HANDS { 20477, EQUIPMENT_SLOT_HANDS, 0 }    // Sandstalker Gauntlets 20 NR (craft)
+static PartyBotSwapFill const s_tankNatureFill[] =               // warrior tanks: 120 NR
+{
+    PB_FILL_SANDSTALKER_CHEST,
+    PB_FILL_SANDSTALKER_HANDS,
+    { 20476, EQUIPMENT_SLOT_WRISTS,    0 },                     // Sandstalker Bracers 15 (craft)
+    { 20625, EQUIPMENT_SLOT_WAIST,     0 },                     // Belt of the Dark Bog 25 (Lethon; user named it)
+    { 20600, EQUIPMENT_SLOT_FINGER1,   0 },                     // Malfurion's Signet Ring 20 (Silithus quest)
+    { 17744, EQUIPMENT_SLOT_TRINKET1,  0 },                     // Heart of Noxxion 10 (Maraudon)
+    { 16961, EQUIPMENT_SLOT_SHOULDERS, PB_ENCHANT_NR_SHOULDER }, // Pauldrons of Wrath copy, +5 NR (Argent Dawn)
+};
+static PartyBotSwapFill const s_furyNatureFill[] =               // fury warriors, healer shamans: 45 NR
+{
+    PB_FILL_SANDSTALKER_CHEST,
+    PB_FILL_SANDSTALKER_HANDS,                                  // shaman: keeps Ten Storms 3 + Earthfury 3 (user)
+};
+static PartyBotSwapFill const s_rogueNatureFill[] =              // 41 NR
+{
+    { 20703, EQUIPMENT_SLOT_LEGS,      0 },                     // Cenarion Reservist's Leggings 25 (Silithus quest)
+    { 18344, EQUIPMENT_SLOT_HANDS,     0 },                     // Stonebark Gauntlets 16 (Dire Maul)
+};
+static PartyBotSwapFill const s_warlockShadowFill[] =            // 200 SR with the worn Nemesis Skullcap
+{
+    { 18340, EQUIPMENT_SLOT_NECK,      0 },                     // Eidolon Talisman 15 (Dire Maul)
+    { 16807, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Felheart Shoulder Pads 7 (MC)
+    { 18339, EQUIPMENT_SLOT_BACK,      PB_ENCHANT_SR_CLOAK },   // Eidolon Cloak 12 + 10 (Dire Maul)
+    { 12609, EQUIPMENT_SLOT_CHEST,     0 },                     // Polychromatic Visionwrap 20 (UBRS)
+    { 12626, EQUIPMENT_SLOT_WRISTS,    0 },                     // Funeral Cuffs 10 (LBRS)
+    { 13525, EQUIPMENT_SLOT_HANDS,     0 },                     // Darkbind Fingers 20 (Stratholme)
+    { 20539, EQUIPMENT_SLOT_WAIST,     0 },                     // Runed Stygian Belt 20 (tailoring)
+    { 20538, EQUIPMENT_SLOT_LEGS,      0 },                     // Runed Stygian Leggings 25 (tailoring)
+    { 20537, EQUIPMENT_SLOT_FEET,      0 },                     // Runed Stygian Boots 20 (tailoring)
+    { 18813, EQUIPMENT_SLOT_FINGER1,   0 },                     // Ring of Binding 10 (Onyxia)
+    { 17110, EQUIPMENT_SLOT_FINGER2,   0 },                     // Seal of the Archmagus 6 (MC)
+    { 12065, EQUIPMENT_SLOT_TRINKET1,  0 },                     // Ward of the Elements 8 (BRD quest)
+    { 11811, EQUIPMENT_SLOT_TRINKET2,  0 },                     // Smoking Heart of the Mountain 7 (craft)
+};
+
+static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+{
+    std::vector<PartyBotSwapFill> fill;
+    if (gearLevel < 3)
+        return fill;
+    auto add = [&fill](PartyBotSwapFill const* pFirst, size_t count) { fill.insert(fill.end(), pFirst, pFirst + count); };
+#define PB_ADD_LIST(list) add(list, sizeof(list) / sizeof(list[0]))
+    if (swap == PB_GEAR_SWAP_NR)
+    {
+        if (playerClass == CLASS_WARRIOR && role == ROLE_TANK)
+            PB_ADD_LIST(s_tankNatureFill);
+        else if ((playerClass == CLASS_WARRIOR && role == ROLE_MELEE_DPS) || (playerClass == CLASS_SHAMAN && role == ROLE_HEALER))
+            PB_ADD_LIST(s_furyNatureFill);
+        else if (playerClass == CLASS_ROGUE)
+            PB_ADD_LIST(s_rogueNatureFill);
+    }
+    else if (swap == PB_GEAR_SWAP_SR && playerClass == CLASS_WARLOCK)
+        PB_ADD_LIST(s_warlockShadowFill);
+#undef PB_ADD_LIST
+    return fill;
+}
+
+std::set<uint32> PartyBotAI::GetResistTestItems(PartyBotGearSwap swap, uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+{
+    std::set<uint32> items;
+    for (auto const& piece : GetResistFill(swap, playerClass, role, gearLevel))
+        items.insert(piece.itemId);
+    return items;
+}
+
 // The FR test set of a role/class at a gear level (3+ use the gear level 2 set, like the outfits).
 static std::vector<PartyBotSwapFill> GetFireFill(uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
 {
@@ -11097,10 +11176,19 @@ std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBot
 // level 1 bot never puts on gear level 2 test pieces (bots in real play never get test pieces).
 void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
 {
-    std::set<uint32> keep = GetFireTestItems(me->GetClass(), m_role, gearLevel);
+    // 30: the nature/shadow resistance test pieces (gear level 3) count too.
+    auto testItems = [this](uint8 level)
+    {
+        std::set<uint32> items = GetFireTestItems(me->GetClass(), m_role, level);
+        for (PartyBotGearSwap const swap : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
+            for (uint32 itemId : GetResistTestItems(swap, me->GetClass(), m_role, level))
+                items.insert(itemId);
+        return items;
+    };
+    std::set<uint32> keep = testItems(gearLevel);
     std::string removed;
-    for (uint8 level = 1; level <= 2; ++level)
-        for (uint32 itemId : GetFireTestItems(me->GetClass(), m_role, level))
+    for (uint8 level = 1; level <= 3; ++level)
+        for (uint32 itemId : testItems(level))
             if (!keep.count(itemId))
                 if (uint32 const count = me->GetItemCount(itemId))
                 {
@@ -11124,14 +11212,17 @@ static uint8 const s_fireSwapSlots[] =
     EQUIPMENT_SLOT_OFFHAND, // shields only: a worn shield for an owned shield with more fire resistance
 };
 
-static int32 GetItemFireResistance(Item const* pItem)
+// 30: any school (fire for fr, nature for nr, shadow for sr).
+static int32 GetItemResistance(Item const* pItem, SpellSchools school)
 {
-    int32 value = pItem->GetProto()->FireRes;
+    ItemPrototype const* pProto = pItem->GetProto();
+    int32 value = school == SPELL_SCHOOL_FIRE ? pProto->FireRes : school == SPELL_SCHOOL_NATURE ? pProto->NatureRes :
+        school == SPELL_SCHOOL_SHADOW ? pProto->ShadowRes : 0;
     for (uint32 e = 0; e < MAX_ENCHANTMENT_SLOT; ++e)
         if (SpellItemEnchantmentEntry const* pEnchant = sSpellItemEnchantmentStore.LookupEntry(pItem->GetEnchantmentId(EnchantmentSlot(e))))
             for (uint32 i = 0; i < 3; ++i)
             {
-                if (pEnchant->type[i] == ITEM_ENCHANTMENT_TYPE_RESISTANCE && pEnchant->spellid[i] == SPELL_SCHOOL_FIRE)
+                if (pEnchant->type[i] == ITEM_ENCHANTMENT_TYPE_RESISTANCE && pEnchant->spellid[i] == uint32(school))
                     value += int32(pEnchant->amount[i]);
                 // 21b: 1.12 resistance enchants (cloak +7 FR 2463, arcanum +20 FR 1505) are "equip spell" enchants:
                 // a hidden aura spell adds the resistance while the item is worn.
@@ -11139,7 +11230,7 @@ static int32 GetItemFireResistance(Item const* pItem)
                     if (SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(pEnchant->spellid[i]))
                         for (uint32 j = 0; j < MAX_EFFECT_INDEX; ++j)
                             if (pSpell->EffectApplyAuraName[j] == SPELL_AURA_MOD_RESISTANCE &&
-                                (pSpell->EffectMiscValue[j] & SPELL_SCHOOL_MASK_FIRE))
+                                (pSpell->EffectMiscValue[j] & (1 << school)))
                                 value += pSpell->CalculateSimpleValue(SpellEffectIndex(j));
             }
     return value;
@@ -11152,11 +11243,37 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         return "";
     std::string created, skipped;
 
-    // Test fill: create what the bot does not own yet.
+    bool const resistSwap = swap == PB_GEAR_SWAP_NR || swap == PB_GEAR_SWAP_SR;
+    SpellSchools const school = swap == PB_GEAR_SWAP_NR ? SPELL_SCHOOL_NATURE : swap == PB_GEAR_SWAP_SR ? SPELL_SCHOOL_SHADOW :
+        SPELL_SCHOOL_FIRE;
+    // 30: does the bot own (worn or in the bags) a copy of the item that carries this enchant?
+    auto ownsWithEnchant = [this](uint32 itemId, uint32 enchantId)
+    {
+        auto match = [itemId, enchantId](Item const* pItem)
+        {
+            return pItem && pItem->GetEntry() == itemId && pItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) == enchantId;
+        };
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < INVENTORY_SLOT_ITEM_END; ++slot) // worn + backpack
+            if (match(me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot)))
+                return true;
+        for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+            if (Bag const* pBag = dynamic_cast<Bag const*>(me->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                for (uint32 slot = 0; slot < pBag->GetBagSize(); ++slot)
+                    if (match(pBag->GetItemByPos(uint8(slot))))
+                        return true;
+        return false;
+    };
+
+    // Test fill: create what the bot does not own yet. 30 (nr/sr): a piece with a listed enchant is also created when
+    // only copies without that enchant are owned (tank: a 2nd Pauldrons of Wrath with the +5 NR shoulder enchant).
     auto fill = [&](uint32 itemId, uint8 slot, uint32 enchantId)
     {
         ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
-        if (!pProto || me->GetItemCount(itemId) > 0)
+        if (!pProto)
+            return;
+        uint32 const owned = me->GetItemCount(itemId);
+        bool const extraCopy = resistSwap && enchantId && owned > 0 && pProto->MaxCount != 1;
+        if (owned > 0 && (!extraCopy || ownsWithEnchant(itemId, enchantId)))
             return;
         InventoryResult const use = me->CanUseItem(pProto);
         if (use != EQUIP_ERR_OK)
@@ -11184,7 +11301,27 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
     if (testFill && swap == PB_GEAR_SWAP_FR && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
         for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
             fill(piece.itemId, piece.slot, piece.enchantId);
-    if (testFill && gearLevel >= 2 && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+    // 30: the nature/shadow set of the role (gear level 3+).
+    std::vector<PartyBotSwapFill> const resistFill = resistSwap ? GetResistFill(swap, me->GetClass(), m_role, gearLevel) :
+        std::vector<PartyBotSwapFill>();
+    if (testFill && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+        for (auto const& piece : resistFill)
+            fill(piece.itemId, piece.slot, piece.enchantId);
+    // 30: on nr/sr only the listed pieces go on; on fr the nature/shadow test pieces in the bags never do (e.g. the
+    // shadow set's Polychromatic Visionwrap has 20 fire resistance too).
+    std::set<uint32> allowed, notForFire;
+    for (auto const& piece : resistFill)
+        allowed.insert(piece.itemId);
+    if (swap == PB_GEAR_SWAP_FR)
+    {
+        uint8 const resistLevel = std::max<uint8>(gearLevel, 3);
+        for (PartyBotGearSwap const other : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
+            for (uint32 itemId : GetResistTestItems(other, me->GetClass(), m_role, resistLevel))
+                notForFire.insert(itemId);
+        for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
+            notForFire.erase(piece.itemId);
+    }
+    if (!resistSwap && testFill && gearLevel >= 2 && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
     {
         // user 2026-11-14: the Onyxia Scale Cloak always carries the +7 fire resistance enchant (test gear).
         fill(PB_ITEM_ONYXIA_SCALE_CLOAK, EQUIPMENT_SLOT_BACK, PB_ENCHANT_FR_CLOAK);
@@ -11226,14 +11363,14 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
     };
     std::vector<Item*> const owned = bagItems();
     // 21b: of a ring/trinket pair the slot whose worn item has less fire resistance is filled first, so a new
-    // FR piece replaces a non-FR one, not a worn FR piece (tie: the listed order, second slot first).
+    // FR piece replaces a non-FR one, not a worn FR piece (tie: the listed order, second slot first). 30: nr/sr: their school.
     std::vector<uint8> slots(std::begin(s_fireSwapSlots), std::end(s_fireSwapSlots));
     for (size_t i = 0; i + 1 < slots.size(); ++i)
         if ((slots[i] == EQUIPMENT_SLOT_FINGER2 || slots[i] == EQUIPMENT_SLOT_TRINKET2))
         {
             Item const* pFirst = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i]);
             Item const* pSecond = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i + 1]);
-            if ((pFirst ? GetItemFireResistance(pFirst) : 0) > (pSecond ? GetItemFireResistance(pSecond) : 0))
+            if ((pFirst ? GetItemResistance(pFirst, school) : 0) > (pSecond ? GetItemResistance(pSecond, school) : 0))
                 std::swap(slots[i], slots[i + 1]);
         }
     for (uint8 slot : slots)
@@ -11243,26 +11380,28 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         Item const* pWorn = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
         // 27 (Firemaw test 01:20: Shadow Flame 58k, killed 2 tanks): on "fr" too the back slot takes the owned Onyxia
         // Scale Cloak (Shadow Flame protection beats a few points of fire resistance).
-        bool const onyxiaBack = slot == EQUIPMENT_SLOT_BACK && (swap == PB_GEAR_SWAP_ONYXIA ||
+        // 30: not on nr/sr (their own listed pieces only).
+        bool const onyxiaBack = slot == EQUIPMENT_SLOT_BACK && !resistSwap && (swap == PB_GEAR_SWAP_ONYXIA ||
             std::any_of(owned.begin(), owned.end(), [](Item* pItem) { return pItem->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK; }));
         if (onyxiaBack && pWorn && pWorn->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK)
             continue;
         bool const shieldSlot = slot == EQUIPMENT_SLOT_OFFHAND;
         if (shieldSlot && (!pWorn || pWorn->GetProto()->InventoryType != INVTYPE_SHIELD))
             continue;
-        int32 best = pWorn ? GetItemFireResistance(pWorn) : 0;
+        int32 best = pWorn ? GetItemResistance(pWorn, school) : 0;
         Item* pBest = nullptr;
         for (Item* pItem : owned)
         {
             if (used.count(pItem) || (shieldSlot && pItem->GetProto()->InventoryType != INVTYPE_SHIELD) ||
-                (pExcluded && pExcluded->count(pItem->GetEntry())))
+                (pExcluded && pExcluded->count(pItem->GetEntry())) || (resistSwap && !allowed.count(pItem->GetEntry())) ||
+                notForFire.count(pItem->GetEntry()))
                 continue;
-            if (onyxiaBack ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemFireResistance(pItem) <= best)
+            if (onyxiaBack ? pItem->GetEntry() != PB_ITEM_ONYXIA_SCALE_CLOAK : GetItemResistance(pItem, school) <= best)
                 continue;
             uint16 dest = 0;
             if (me->CanEquipItem(slot, dest, pItem, true) != EQUIP_ERR_OK || dest != ((INVENTORY_SLOT_BAG_0 << 8) | slot))
                 continue;
-            best = GetItemFireResistance(pItem);
+            best = GetItemResistance(pItem, school);
             pBest = pItem;
         }
         if (pBest)
@@ -11297,14 +11436,15 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
     if (inCombat)
         me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
 
-    int32 fire = 0;
+    int32 resistance = 0;
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
         if (Item const* pItem = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
-            fire += GetItemFireResistance(pItem);
+            resistance += GetItemResistance(pItem, school);
     char line[1024];
-    snprintf(line, sizeof(line), "%s swap: put on %s%s%s%s%s%s%s; fire resistance from gear %d", swap == PB_GEAR_SWAP_FR ? "fr" : "onyxia",
+    snprintf(line, sizeof(line), "%s swap: put on %s%s%s%s%s%s%s; %s resistance from gear %d", GetGearSwapName(swap),
         worn.empty() ? "nothing" : worn.c_str(), created.empty() ? "" : "; test items created: ", created.c_str(),
-        skipped.empty() ? "" : "; skipped: ", skipped.c_str(), failed.empty() ? "" : "; FAILED to equip: ", failed.c_str(), fire);
+        skipped.empty() ? "" : "; skipped: ", skipped.c_str(), failed.empty() ? "" : "; FAILED to equip: ", failed.c_str(),
+        school == SPELL_SCHOOL_NATURE ? "nature" : school == SPELL_SCHOOL_SHADOW ? "shadow" : "fire", resistance);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s", me->GetName(), line);
     if (pDetail)
         *pDetail = line;

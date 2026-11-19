@@ -204,7 +204,20 @@ enum PartyBotGearSwap : uint8
     PB_GEAR_SWAP_NONE,
     PB_GEAR_SWAP_ONYXIA,                  // Onyxia Scale Cloak only
     PB_GEAR_SWAP_FR,                      // every slot: the owned piece with the most fire resistance
+    PB_GEAR_SWAP_NR,                      // 30 GL3: the role's nature resistance pieces (tanks heavy, a few for melee/shaman)
+    PB_GEAR_SWAP_SR,                      // 30 GL3: warlocks' shadow resistance set (Twins Vek'lor tanks)
 };
+inline char const* GetGearSwapName(PartyBotGearSwap swap)
+{
+    switch (swap)
+    {
+        case PB_GEAR_SWAP_ONYXIA: return "onyxia";
+        case PB_GEAR_SWAP_FR:     return "fr";
+        case PB_GEAR_SWAP_NR:     return "nr";
+        case PB_GEAR_SWAP_SR:     return "sr";
+        default:                  return "none";
+    }
+}
 
 #define PB_CAST_HIDE_CASTING "breath cast" // 2026-11-17 CastHideDue: the boss casts a hidecast spell now
 #define PB_SPELL_SUMMON_FELHUNTER 691     // 2026-11-17 plan line dispel: warlocks bring the felhunter
@@ -652,6 +665,8 @@ public:
     // 24d: FR/Onyxia test pieces of a gear level for a role; items of the other gear levels (outfits + test pieces)
     // that this level does not use; bots dropping other levels' test pieces (".partybot gear N").
     static std::set<uint32> GetFireTestItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
+    // 30: nature (nr) / shadow (sr) resistance test pieces of a role at a gear level (gear level 3+ only).
+    static std::set<uint32> GetResistTestItems(PartyBotGearSwap swap, uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
     static std::set<uint32> GetOtherGearLevelItems(uint8 playerClass, CombatBotRoles role, uint8 gearLevel);
     void RemoveOtherLevelFireTestItems(uint8 gearLevel);
     std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);

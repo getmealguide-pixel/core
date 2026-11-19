@@ -2018,19 +2018,27 @@ bool ChatHandler::HandlePartyBotCloakCommand(char* args)
 // 22: .partybot gear normal [all] puts back the exact items a boss profile gear swap took off.
 // 21b: .partybot gear fr|onyxia [all] makes the same swap as a boss profile's "gear fr|onyxia" (test pieces
 // created at gear level 2+, like the profile); "normal" undoes it.
+// 30 (GL3, user 2026-11-19): gear 3 = pre-AQ40 outfit; gear nr = nature resistance pieces of the role (tanks heavy,
+// fury/healer shaman/rogue two pieces, others none); gear sr = warlocks' shadow resistance set. Both work like fr
+// (test pieces created at gear level 3, "normal" puts the exact items back).
 bool ChatHandler::HandlePartyBotGearCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
     uint32 level = 0;
     std::string const first = args ? std::string(args) : std::string();
     bool const normal = first.compare(0, 6, "normal") == 0;
-    bool const fr = first.compare(0, 2, "fr") == 0;
-    bool const onyxia = first.compare(0, 6, "onyxia") == 0;
-    if (normal || fr || onyxia)
-        ExtractArg(&args);
-    if (!normal && !fr && !onyxia && (!ExtractUInt32(&args, level) || level < 1 || level > 2))
+    PartyBotGearSwap swap = PB_GEAR_SWAP_NONE;
+    for (PartyBotGearSwap const candidate : { PB_GEAR_SWAP_FR, PB_GEAR_SWAP_ONYXIA, PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
     {
-        SendSysMessage("Usage: .partybot gear 1|2|fr|onyxia|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, fr/onyxia = boss gear swap, normal = undo it). Select a bot, or add 'all'.");
+        std::string const name = GetGearSwapName(candidate);
+        if (first.compare(0, name.size(), name) == 0 && (first.size() == name.size() || first[name.size()] == ' '))
+            swap = candidate;
+    }
+    if (normal || swap != PB_GEAR_SWAP_NONE)
+        ExtractArg(&args);
+    if (!normal && swap == PB_GEAR_SWAP_NONE && (!ExtractUInt32(&args, level) || level < 1 || level > 3))
+    {
+        SendSysMessage("Usage: .partybot gear 1|2|3|fr|onyxia|nr|sr|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, 3 = pre-AQ40 outfit, fr/onyxia/nr/sr = gear swap (nr/sr: gear level 3), normal = undo it). Select a bot, or add 'all'.");
         SetSentErrorMessage(true);
         return false;
     }
@@ -2071,7 +2079,7 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         return true;
     }
 
-    if (fr || onyxia)
+    if (swap != PB_GEAR_SWAP_NONE)
     {
         uint8 const gearLevel = CombatBotBaseAI::GetDefaultGearLevel();
         uint32 changed = 0, nothing = 0;
@@ -2085,16 +2093,16 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
             }
             PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pBot->AI());
             pAI->m_gearSwapFromProfile = false; // manual: stays on until .partybot gear normal
-            std::string const result = pAI->ApplyGearSwap(fr ? PB_GEAR_SWAP_FR : PB_GEAR_SWAP_ONYXIA, gearLevel >= 2, gearLevel);
+            std::string const result = pAI->ApplyGearSwap(swap, gearLevel >= 2, gearLevel);
             if (result == "ok")
                 ++changed;
             else
                 ++nothing;
         }
         PSendSysMessage("Gear %s: %u bot(s) swapped, %u with nothing to put on or a failed piece (see PlayerBots.log)%s%s. '.partybot gear normal' puts their items back.",
-            fr ? "fr" : "onyxia", changed, nothing, dead.empty() ? "" : "; dead, skipped: ", dead.c_str());
+            GetGearSwapName(swap), changed, nothing, dead.empty() ? "" : "; dead, skipped: ", dead.c_str());
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: gear %s for %s (gear level %u): %u swapped, %u nothing/failed%s%s",
-            pPlayer->GetName(), fr ? "fr" : "onyxia", all ? "all" : "selected bot", uint32(gearLevel), changed, nothing,
+            pPlayer->GetName(), GetGearSwapName(swap), all ? "all" : "selected bot", uint32(gearLevel), changed, nothing,
             dead.empty() ? "" : ", dead: ", dead.c_str());
         return true;
     }
@@ -4012,7 +4020,7 @@ static std::string ThreatText(PartyBotBossProfile const& profile)
 
 static char const* GearText(PartyBotGearSwap gear)
 {
-    return gear == PB_GEAR_SWAP_NONE ? "none" : gear == PB_GEAR_SWAP_ONYXIA ? "onyxia" : "fr";
+    return GetGearSwapName(gear);
 }
 
 // Gear swap for the leader's living bots that did not get it in this activation yet.
