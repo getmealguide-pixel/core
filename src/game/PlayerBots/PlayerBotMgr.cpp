@@ -3647,6 +3647,20 @@ struct BossProfileState
     std::set<std::pair<ObjectGuid, uint32>> pauseCallAuras; // call auras already on members when the pause began
     std::set<ObjectGuid> pauseCallAdds;     // call adds already up when the pause began
     uint32 pauseCallBroken = 0;             // broken hunter ranged weapons when the pause began
+    // 2026-11-19 Twin Emperors (plan line twins): boss go waits for the buffs, then pulls; fight report.
+    uint32 twinsBuffStart = 0;              // boss go: waiting for Shadow Protection / Demon Armor since (0 = no)
+    uint32 twinsFightStart = 0;             // the emperors fight since (0 = not fighting)
+    int8 twinsMeleeSide = -1;               // side of Vek'nilash last seen (a change = teleport)
+    uint32 twinsTeleports = 0;
+    uint32 twinsTeleportMs = 0;             // last teleport
+    bool twinsTakeover = true;              // a warlock tank has Vek'lor since the last teleport
+    std::string twinsHolder;                // the warrior Vek'lor attacked after the last teleport
+    float twinsHolderMinHp = 100.0f;        // its lowest health until the takeover
+    float twinsWorstHp = 100.0f;            // lowest of the whole fight
+    uint32 twinsTakeoverSum = 0, twinsTakeoverMax = 0, twinsTakeoverCount = 0, twinsNoTakeover = 0;
+    bool twinsNear = false;                 // emperors within Heal Brother range now
+    uint32 twinsNearCount = 0;
+    std::set<ObjectGuid> twinsDead;
 };
 static std::map<ObjectGuid, BossProfileState> s_bossStates;   // leader -> active profile
 #define PB_WIPE_QUIET_MS 5000               // 28: boss and group this long out of combat after a fight = wipe/reset
@@ -4035,6 +4049,9 @@ static std::string ApplyProfileGear(Player* pLeader, BossProfileState& state)
     {
         if (state.gearDone.count(bot.first->GetObjectGuid()))
             continue;
+        // 2026-11-19 Twin Emperors (user: "warlock tanks wear gear sr"): sr only on the warlock seats.
+        if (state.gear == PB_GEAR_SWAP_SR && (bot.first->GetClass() != CLASS_WARLOCK || !bot.second->m_twinsSlotSet))
+            continue;
         if (!bot.first->IsAlive())
         {
             dead += (dead.empty() ? "" : ", ") + std::string(bot.first->GetName());
@@ -4068,6 +4085,450 @@ static uint32 RestoreProfileGear(Player* pLeader, char const* why)
     return restored;
 }
 
+// =====================================================================================================================
+// 2026-11-19 Twin Emperors (plan line twins, user brief approved 2026-11-19).
+// =====================================================================================================================
+#define PB_TWINS_BUFF_WAIT_MS 20000          // boss go waits at most this long for Shadow Protection / Demon Armor
+#define PB_TWINS_TAKEOVER_LIMIT_MS 30000     // fight report: no warlock tank on Vek'lor this long after a teleport
+
+static char const* const s_twinsSeatNames[6] = { "Warrior A", "Warrior B", "Warlock A", "Warlock B", "Backup warrior", "Backup warlock" };
+
+// Seats = tank slots mt, ot1, ot2, ot3, ot4, ot5: warrior tank bots (warriors A, B, backup) and warlock bots (warlocks A, B,
+// backup), each by class number; a slot the leader chose for himself (.partybot slot) stays his.
+static std::string AssignTwinsSlots(Player* pLeader)
+{
+    Group* pGroup = pLeader->GetGroup();
+    if (!pGroup)
+        return "Twins seats: no group.";
+    uint8 leaderSlot = PB_TANK_SLOT_NONE;
+    if (!PartyBotAI::GetPlayerTankSlotChoice(pLeader->GetObjectGuid(), leaderSlot))
+        leaderSlot = PB_TANK_SLOT_NONE;
+    std::vector<std::pair<uint32, std::pair<Player*, PartyBotAI*>>> warriors, warlocks;
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (bot.first->GetClass() == CLASS_WARRIOR && bot.second->GetRole() == ROLE_TANK)
+            warriors.push_back({ bot.second->GetClassNumber(), bot });
+        else if (bot.first->GetClass() == CLASS_WARLOCK)
+            warlocks.push_back({ bot.second->GetClassNumber(), bot });
+    }
+    auto const byNumber = [](auto const& a, auto const& b) { return a.first < b.first; };
+    std::sort(warriors.begin(), warriors.end(), byNumber);
+    std::sort(warlocks.begin(), warlocks.end(), byNumber);
+    std::string text;
+    auto const seat = [&](std::vector<std::pair<uint32, std::pair<Player*, PartyBotAI*>>> const& list, std::vector<uint8> const& slots)
+    {
+        size_t next = 0;
+        for (uint8 slot : slots)
+        {
+            std::string const name = s_twinsSeatNames[slot - PB_TANK_SLOT_MT];
+            if (slot == leaderSlot)
+            {
+                text += name + " (" + PartyBotAI::GetTankSlotName(slot) + "): you; ";
+                continue;
+            }
+            if (next >= list.size())
+            {
+                text += name + " (" + PartyBotAI::GetTankSlotName(slot) + "): NOBODY; ";
+                continue;
+            }
+            auto const& bot = list[next++].second;
+            PartyBotAI::ClearManualTankSlot(pGroup, slot);
+            bot.second->m_tankSlotManual = true;
+            bot.second->m_tankSlotChoice = slot;
+            bot.second->m_twinsSlotSet = true;
+            text += name + " (" + PartyBotAI::GetTankSlotName(slot) + "): " + bot.first->GetName() + "; ";
+        }
+    };
+    seat(warriors, { uint8(PB_TANK_SLOT_MT), uint8(PB_TANK_SLOT_OT1), uint8(PB_TANK_SLOT_OT1 + 3) });
+    seat(warlocks, { uint8(PB_TANK_SLOT_OT1 + 1), uint8(PB_TANK_SLOT_OT1 + 2), uint8(PB_TANK_SLOT_OT1 + 4) });
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: seats: %s", pLeader->GetName(), text.c_str());
+    return "Twins seats: " + text;
+}
+
+// The twins seats end with the plan (the warlocks are no tanks elsewhere).
+static void ClearTwinsSlots(Player* pLeader)
+{
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        bot.second->m_twinsPullJob = false;
+        if (!bot.second->m_twinsSlotSet)
+            continue;
+        bot.second->m_twinsSlotSet = false;
+        bot.second->m_tankSlotManual = false;
+        bot.second->m_tankSlotChoice = PB_TANK_SLOT_NONE;
+    }
+}
+
+static PartyBotSpot const* FindTwinsSpot(std::vector<PartyBotSpot> const& spots, std::string const& name)
+{
+    for (auto const& spot : spots)
+        if (spot.name == name)
+            return &spot;
+    return nullptr;
+}
+
+static int8 TwinsSideOf(std::vector<PartyBotSpot> const& spots, WorldObject const* pObj)
+{
+    PartyBotSpot const* pA = FindTwinsSpot(spots, "boss_a");
+    PartyBotSpot const* pB = FindTwinsSpot(spots, "boss_b");
+    if (!pA || !pB || !pObj)
+        return -1;
+    return pObj->GetDistance(pA->x, pA->y, pA->z, SizeFactor::None) <= pObj->GetDistance(pB->x, pB->y, pB->z, SizeFactor::None) ? 0 : 1;
+}
+
+// Spot rules from the server's numbers (Heal Brother 60 yd, Arcane Burst 10 yd, spells 30 yd, heals 40 yd, pull 50 yd); "" = fine.
+static std::string TwinsSpotProblems(PartyBotPlanExtras const& ex, std::vector<PartyBotSpot> const& spots, Player* pPlayer)
+{
+    char const* const names[] = { "boss_a", "boss_b", "war_wait_a", "war_wait_b", "wl_a", "wl_b", "melee_a", "melee_b",
+        "caster_a", "caster_b", "center" };
+    for (char const* name : names)
+        if (!FindTwinsSpot(spots, name))
+            return "";
+    auto const dist = [&](char const* a, char const* b)
+    {
+        PartyBotSpot const* pA = FindTwinsSpot(spots, a);
+        PartyBotSpot const* pB = FindTwinsSpot(spots, b);
+        return std::sqrt((pA->x - pB->x) * (pA->x - pB->x) + (pA->y - pB->y) * (pA->y - pB->y) + (pA->z - pB->z) * (pA->z - pB->z));
+    };
+    std::string text;
+    char line[256];
+    auto const add = [&](char const* format, char const* side, float value)
+    {
+        snprintf(line, sizeof(line), format, side, value);
+        text += (text.empty() ? "" : " ") + std::string(line);
+    };
+    float const apart = dist("boss_a", "boss_b");
+    if (apart <= 65.0f)
+        add("Boss A and Boss B%s are too close (%.0f yd; the emperors heal each other within 60 yd): save one farther away.", "", apart);
+    for (int side = 0; side < 2; ++side)
+    {
+        std::string const s = side ? "b" : "a";
+        char const* const S = side ? "B" : "A";
+        float const war = dist(("war_wait_" + s).c_str(), ("boss_" + s).c_str());
+        float const wl = dist(("wl_" + s).c_str(), ("boss_" + s).c_str());
+        float const melee = dist(("melee_" + s).c_str(), ("boss_" + s).c_str());
+        float const caster = dist(("caster_" + s).c_str(), ("boss_" + s).c_str());
+        float const center = dist("center", ("boss_" + s).c_str());
+        if (war <= 11.0f)
+            add("War wait %s is inside Arcane Burst range of its boss spot (%.0f yd): save it a few steps farther out.", S, war);
+        if (wl <= war || wl <= 11.0f)
+            add("Warlock %s must be farther from its boss spot than War wait (now %.0f yd).", S, wl);
+        if (wl > 28.0f)
+            add("Warlock %s is too far from its boss spot for Searing Pain (%.0f yd).", S, wl);
+        if (melee <= war)
+            add("Melee %s must be farther from its boss spot than War wait (now %.0f yd).", S, melee);
+        if (caster <= war || caster <= 11.0f)
+            add("Caster %s must be farther from its boss spot than War wait (now %.0f yd).", S, caster);
+        if (caster > 28.0f)
+            add("Caster %s is too far from its boss spot for spells (%.0f yd).", S, caster);
+        if (center > 38.0f)
+            add("Center is too far from Boss %s for heals (%.0f yd).", S, center);
+        float const centerWar = dist("center", ("war_wait_" + s).c_str());
+        float const centerWl = dist("center", ("wl_" + s).c_str());
+        if (centerWar > 38.0f)
+            add("Center is too far from War wait %s for heals (%.0f yd).", S, centerWar);
+        if (centerWl > 38.0f)
+            add("Center is too far from Warlock %s for heals (%.0f yd).", S, centerWl);
+        if (center <= war)
+            add("Center must be farther from Boss %s than War wait (now %.0f yd).", S, center);
+    }
+    if (pPlayer && pPlayer->IsInWorld())
+        if (PartyBotSpot const* pCenter = FindTwinsSpot(spots, "center"))
+            for (uint32 entry : { ex.twinsMelee, ex.twinsCaster })
+                if (Creature* pEmperor = pPlayer->FindNearestCreature(entry, 300.0f, true))
+                    if (!pEmperor->IsInCombat() && pEmperor->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None) <= 52.0f)
+                    {
+                        snprintf(line, sizeof(line), "Center is within 50 yd of %s (%.0f yd): he would attack before the pull.",
+                            pEmperor->GetName(), pEmperor->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None));
+                        text += (text.empty() ? "" : " ") + std::string(line);
+                    }
+    return text;
+}
+
+// Plan line clear: kills the listed creatures near the leader and near the plan boss (B-Teleport, boss go). Returns the count.
+static uint32 ClearPlanCreatures(Player* pLeader, PartyBotBossProfile const& profile)
+{
+    uint32 killed = 0;
+    std::vector<WorldObject*> centres = { pLeader };
+    if (Creature* pBoss = pLeader->FindNearestCreature(profile.entry, 300.0f, true))
+        centres.push_back(pBoss);
+    for (uint32 entry : profile.extras.clearEntries)
+        for (WorldObject* pCentre : centres)
+        {
+            std::list<Creature*> found;
+            pCentre->GetCreatureListWithEntryInGrid(found, entry, 800.0f);
+            for (Creature* pCreature : found)
+                if (pCreature->IsAlive() && pCreature->IsInMap(pLeader))
+                {
+                    pLeader->DealDamage(pCreature, pCreature->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+                    ++killed;
+                }
+        }
+    if (killed)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: clear: %u creature(s) killed", pLeader->GetName(), killed);
+    return killed;
+}
+
+// Boss go step 1: everyone has Shadow Protection (a priest bot knows Prayer of Shadow Protection), the warlock tanks Demon Armor.
+static std::string TwinsMissingBuffs(Player* pLeader)
+{
+    bool priest = false;
+    for (auto const& bot : GetLeaderBots(pLeader))
+        if (bot.first->IsAlive() && bot.first->GetClass() == CLASS_PRIEST && bot.first->HasSpell(27683)) // Prayer of Shadow Protection
+            priest = true;
+    auto const hasAura = [](Player* pPlayer, char const* name)
+    {
+        for (auto const& holder : pPlayer->GetSpellAuraHolderMap())
+            if (holder.second->GetSpellProto()->SpellName[0].find(name) != std::string::npos)
+                return true;
+        return false;
+    };
+    uint32 noShadow = 0;
+    std::string noArmor;
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (!bot.first->IsAlive() || !bot.first->IsInMap(pLeader))
+            continue;
+        if (priest && !hasAura(bot.first, "Shadow Protection"))
+            ++noShadow;
+        if (bot.second->m_twinsSlotSet && bot.first->GetClass() == CLASS_WARLOCK && !hasAura(bot.first, "Demon Armor"))
+            noArmor += (noArmor.empty() ? "" : ", ") + std::string(bot.first->GetName());
+    }
+    std::string text;
+    if (noShadow)
+        text = std::to_string(noShadow) + " without Shadow Protection";
+    if (!noArmor.empty())
+        text += (text.empty() ? "" : "; ") + std::string("no Demon Armor: ") + noArmor;
+    return text;
+}
+
+// Boss go step 2 (user brief): the warrior seat on Vek'nilash's side walks to its boss spot (he attacks it), the warlock seat
+// on the other side walks to its warlock spot and Searing Pains Vek'lor; both start together. The other seats wait on spot
+// center (then war_wait / wl, by the side rules); damage dealers and healers wait the pull timer, which starts when the
+// emperors fight (melee on their side's melee spot, the others on spot center); no heals before it.
+static bool StartTwinsPull(Player* pLeader, PartyBotBossProfile const& profile, std::string& reply)
+{
+    PartyBotPlanExtras const& ex = profile.extras;
+    Creature* pMelee = pLeader->FindNearestCreature(ex.twinsMelee, 300.0f, true);
+    Creature* pCaster = pLeader->FindNearestCreature(ex.twinsCaster, 300.0f, true);
+    if (!pMelee || !pCaster)
+    {
+        reply = "Both emperors must be alive and near you (press B-Respawn).";
+        return false;
+    }
+    if (pMelee->IsInCombat() || pCaster->IsInCombat())
+    {
+        reply = "The emperors are already fighting: no pull.";
+        return false;
+    }
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    std::string missing;
+    for (char const* name : { "boss_a", "boss_b", "war_wait_a", "war_wait_b", "wl_a", "wl_b", "melee_a", "melee_b", "caster_a",
+        "caster_b", "center" })
+        if (!FindTwinsSpot(spots, name))
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+    {
+        reply = "Spots not saved: " + missing + ". No pull.";
+        return false;
+    }
+    int8 const meleeSide = TwinsSideOf(spots, pMelee);
+    int8 const casterSide = 1 - meleeSide;
+    uint8 const warriorSeat = meleeSide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT;
+    uint8 const warlockSeat = casterSide ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 1;
+    Group* pGroup = pLeader->GetGroup();
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    if (!pGroup || bots.empty())
+    {
+        reply = "No bots in your group.";
+        return false;
+    }
+    PartyBotTankSlotMap slots;
+    PartyBotAI::ResolveTankSlots(pGroup, slots);
+    Player* pWarrior = nullptr;
+    Player* pWarlock = nullptr;
+    for (auto const& slot : slots)
+        if (Player* pMember = ObjectAccessor::FindPlayer(slot.first))
+            if (pMember->IsAlive())
+            {
+                if (slot.second == warriorSeat)
+                    pWarrior = pMember;
+                else if (slot.second == warlockSeat)
+                    pWarlock = pMember;
+            }
+    if (!pWarrior || !pWarlock)
+    {
+        reply = std::string("No living ") + (!pWarrior ? s_twinsSeatNames[warriorSeat - PB_TANK_SLOT_MT] : s_twinsSeatNames[warlockSeat - PB_TANK_SLOT_MT]) +
+            " (seat " + PartyBotAI::GetTankSlotName(!pWarrior ? warriorSeat : warlockSeat) + "): no pull.";
+        return false;
+    }
+    uint32 const duration = profile.pullSeconds * IN_MILLISECONDS;
+    uint32 waiting = 0;
+    for (auto const& bot : bots)
+    {
+        PartyBotAI* pAI = bot.second;
+        if (!bot.first->IsAlive())
+            continue;
+        if (bot.first == pWarrior || bot.first == pWarlock)
+        {
+            pAI->EndPullWait("twins pull");
+            pAI->m_twinsPullJob = true;
+            pAI->GoToRoleSpot();
+        }
+        else if (PartyBotAI::GetSlotOf(slots, bot.first) != PB_TANK_SLOT_NONE)
+        {
+            pAI->EndPullWait("twins seat");
+            pAI->m_twinsPullJob = false;
+            pAI->GoToRoleSpot(); // spot center until the emperors fight
+        }
+        else if (pAI->GetRole() == ROLE_MELEE_DPS || pAI->GetRole() == ROLE_RANGE_DPS || pAI->GetRole() == ROLE_HEALER)
+        {
+            pAI->m_twinsPullJob = false;
+            pAI->StartPullWait(duration, true, pMelee->GetObjectGuid());
+            pAI->GoToRoleSpot(); // a move order keeps the wait
+            ++waiting;
+        }
+    }
+    char text[400];
+    snprintf(text, sizeof(text), "%s pulls %s to spot boss_%c, %s Searing Pains %s from spot wl_%c (both start now). %u bot(s) wait %u s "
+        "from the moment the emperors fight; no heals before.", pWarrior == pLeader ? "You" : pWarrior->GetName(), pMelee->GetName(),
+        meleeSide ? 'b' : 'a', pWarlock == pLeader ? "you" : pWarlock->GetName(), pCaster->GetName(), casterSide ? 'b' : 'a',
+        waiting, profile.pullSeconds);
+    reply = text;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: %s", pLeader->GetName(), text);
+    return true;
+}
+
+static void TwinsFightSummary(Player* pLeader, BossProfileState& state, char const* why)
+{
+    if (!state.twinsFightStart)
+        return;
+    char text[512];
+    snprintf(text, sizeof(text), "Twins fight report (%s, %.0f s): %u teleport(s); warlock takeover average %.1f s, slowest %.1f s, %u without "
+        "takeover in %u s; lowest health of a warrior holding Vek'lor %.0f%%; emperors within 60 yd (Heal Brother) %u time(s); %u dead.",
+        why, WorldTimer::getMSTimeDiffToNow(state.twinsFightStart) / 1000.0f, state.twinsTeleports,
+        state.twinsTakeoverCount ? state.twinsTakeoverSum / 1000.0f / state.twinsTakeoverCount : 0.0f, state.twinsTakeoverMax / 1000.0f,
+        state.twinsNoTakeover, PB_TWINS_TAKEOVER_LIMIT_MS / IN_MILLISECONDS, state.twinsWorstHp, state.twinsNearCount,
+        uint32(state.twinsDead.size()));
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: %s", pLeader->GetName(), text);
+    BossMessage(pLeader, text);
+    state.twinsFightStart = 0;
+    state.twinsMeleeSide = -1;
+    state.twinsTeleports = state.twinsTakeoverSum = state.twinsTakeoverMax = state.twinsTakeoverCount = state.twinsNoTakeover = 0;
+    state.twinsNearCount = 0;
+    state.twinsNear = false;
+    state.twinsTakeover = true;
+    state.twinsWorstHp = state.twinsHolderMinHp = 100.0f;
+    state.twinsDead.clear();
+}
+
+// Fight report (log + summary at the end): teleports (Vek'nilash changes sides), the warrior Vek'lor attacks after each one and its
+// lowest health until a warlock seat has him (takeover time), emperors within Heal Brother range, deaths.
+static void UpdateTwinsMonitor(Player* pLeader, BossProfileState& state, PartyBotPlanExtras const& ex)
+{
+    Creature* pMelee = pLeader->FindNearestCreature(ex.twinsMelee, 300.0f, true);
+    Creature* pCaster = pLeader->FindNearestCreature(ex.twinsCaster, 300.0f, true);
+    bool const fight = (pMelee && pMelee->IsInCombat()) || (pCaster && pCaster->IsInCombat());
+    if (!fight)
+    {
+        TwinsFightSummary(pLeader, state, pMelee || pCaster ? "reset" : "both dead");
+        return;
+    }
+    uint32 const now = WorldTimer::getMSTime();
+    if (!state.twinsFightStart)
+    {
+        state.twinsFightStart = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: the emperors fight", pLeader->GetName());
+    }
+    float const since = WorldTimer::getMSTimeDiff(state.twinsFightStart, now) / 1000.0f;
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    // Same side rule as the bots: Vek'nilash changes sides only within 25 yd of the other boss spot (teleport).
+    int8 side = state.twinsMeleeSide;
+    if (side < 0)
+        side = TwinsSideOf(spots, pMelee);
+    else if (pMelee)
+        if (PartyBotSpot const* pOther = FindTwinsSpot(spots, side ? "boss_a" : "boss_b"))
+            if (pMelee->GetDistance(pOther->x, pOther->y, pOther->z, SizeFactor::None) <= 25.0f)
+                side = 1 - side;
+    if (state.twinsMeleeSide >= 0 && side >= 0 && side != state.twinsMeleeSide)
+    {
+        if (!state.twinsTakeover)
+            ++state.twinsNoTakeover;
+        ++state.twinsTeleports;
+        state.twinsTeleportMs = now ? now : 1;
+        state.twinsTakeover = false;
+        state.twinsHolder.clear();
+        state.twinsHolderMinHp = 100.0f;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: teleport %u (+%.0f s): %s now on side %c (on %s), %s on side %c (on %s)",
+            pLeader->GetName(), state.twinsTeleports, since, pMelee->GetName(), side ? 'b' : 'a',
+            pMelee->GetVictim() ? pMelee->GetVictim()->GetName() : "nobody yet", pCaster ? pCaster->GetName() : "Vek'lor", side ? 'a' : 'b',
+            pCaster && pCaster->GetVictim() ? pCaster->GetVictim()->GetName() : "nobody yet");
+    }
+    if (side >= 0)
+        state.twinsMeleeSide = side;
+    if (!state.twinsTakeover && state.twinsTeleportMs && pCaster)
+    {
+        uint32 const elapsed = WorldTimer::getMSTimeDiff(state.twinsTeleportMs, now);
+        Player* pVictim = pCaster->GetVictim() ? pCaster->GetVictim()->ToPlayer() : nullptr;
+        PartyBotTankSlotMap slots;
+        if (Group* pGroup = pLeader->GetGroup())
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        uint8 const slot = pVictim ? PartyBotAI::GetSlotOf(slots, pVictim) : uint8(PB_TANK_SLOT_NONE);
+        bool const warlock = slot == PB_TANK_SLOT_OT1 + 1 || slot == PB_TANK_SLOT_OT1 + 2 || slot == PB_TANK_SLOT_OT1 + 4;
+        if (pVictim && warlock)
+        {
+            state.twinsTakeover = true;
+            state.twinsTakeoverSum += elapsed;
+            state.twinsTakeoverMax = std::max(state.twinsTakeoverMax, elapsed);
+            ++state.twinsTakeoverCount;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: teleport %u: warlock %s has %s after %.1f s (warrior %s lowest %.0f%%)",
+                pLeader->GetName(), state.twinsTeleports, pVictim->GetName(), pCaster->GetName(), elapsed / 1000.0f,
+                state.twinsHolder.empty() ? "-" : state.twinsHolder.c_str(), state.twinsHolderMinHp);
+        }
+        else if (pVictim)
+        {
+            if (state.twinsHolder != pVictim->GetName())
+            {
+                state.twinsHolder = pVictim->GetName();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: teleport %u: %s attacks %s (%s, %.0f threat)", pLeader->GetName(),
+                    state.twinsTeleports, pCaster->GetName(), pVictim->GetName(), slot != PB_TANK_SLOT_NONE ?
+                    PartyBotAI::GetTankSlotName(slot).c_str() : "NOT A TANK", pCaster->GetThreatManager().getThreat(pVictim));
+            }
+            state.twinsHolderMinHp = std::min(state.twinsHolderMinHp, pVictim->GetHealthPercent());
+            state.twinsWorstHp = std::min(state.twinsWorstHp, pVictim->GetHealthPercent());
+        }
+        if (!state.twinsTakeover && elapsed > PB_TWINS_TAKEOVER_LIMIT_MS)
+        {
+            state.twinsTakeover = true;
+            ++state.twinsNoTakeover;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: teleport %u: NO warlock tank on %s after %u s (he attacks %s)",
+                pLeader->GetName(), state.twinsTeleports, pCaster->GetName(), PB_TWINS_TAKEOVER_LIMIT_MS / IN_MILLISECONDS,
+                pVictim ? pVictim->GetName() : "nobody");
+        }
+    }
+    if (pMelee && pCaster)
+    {
+        bool const inRange = pMelee->IsWithinDist(pCaster, 60.0f);
+        if (inRange && !state.twinsNear)
+        {
+            ++state.twinsNearCount;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: EMPERORS WITHIN 60 yd (Heal Brother) at +%.0f s: %.1f yd (%s on %s, %s on %s)",
+                pLeader->GetName(), since, pMelee->GetDistance(pCaster, SizeFactor::None), pMelee->GetName(),
+                pMelee->GetVictim() ? pMelee->GetVictim()->GetName() : "nobody", pCaster->GetName(),
+                pCaster->GetVictim() ? pCaster->GetVictim()->GetName() : "nobody");
+        }
+        state.twinsNear = inRange;
+    }
+    if (Group* pGroup = pLeader->GetGroup())
+        for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+            if (Player* pMember = ref->getSource())
+                if (pMember->IsInMap(pLeader) && !pMember->IsAlive() && !state.twinsDead.count(pMember->GetObjectGuid()))
+                {
+                    state.twinsDead.insert(pMember->GetObjectGuid());
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: %s died at +%.0f s", pLeader->GetName(), pMember->GetName(), since);
+                }
+}
+
 // Ends the leader's active profile: own gear back (dead bots: once alive), a waiting opening is
 // cancelled; follow = the bots follow again (boss death: role spots, camps and waits end).
 static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
@@ -4078,7 +4539,9 @@ static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
     std::string const name = itr->second.name;
     uint32 const mapId = itr->second.mapId;
     bool const hadGear = itr->second.gear != PB_GEAR_SWAP_NONE;
+    TwinsFightSummary(pLeader, itr->second, why); // 2026-11-19 Twin Emperors fight report (kill)
     s_bossStates.erase(itr);
+    ClearTwinsSlots(pLeader); // 2026-11-19: twins seats end with the plan
     PartyBotAI::SetPlanSwitches(pLeader->GetObjectGuid(), PartyBotPlanSwitches()); // 28: fight switches end
     SendPlanPhase(pLeader, mapId, name, "off");
     PartyBotAI::SetActiveBossProfile(pLeader->GetObjectGuid(), nullptr);
@@ -4123,6 +4586,8 @@ static void ActivateBossProfile(Player* pLeader, PartyBotBossProfile const& prof
     BossMessage(pLeader, text);
     if (!problems.empty())
         BossMessage(pLeader, "Profile lines ignored (fix the file): " + problems);
+    if (profile.extras.twinsMelee)
+        BossMessage(pLeader, AssignTwinsSlots(pLeader)); // 2026-11-19: seats before the gear (sr on the warlock seats)
     std::string const gear = ApplyProfileGear(pLeader, state);
     if (!gear.empty())
         BossMessage(pLeader, gear);
@@ -4144,6 +4609,8 @@ static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile
         reply = std::string(pBoss->GetName()) + " is already fighting: no pull.";
         return false;
     }
+    if (profile.extras.twinsMelee) // 2026-11-19 Twin Emperors: two pullers at once
+        return StartTwinsPull(pLeader, profile, reply);
     switch (profile.pull)
     {
         case PB_BOSS_PULL_NONE:
@@ -4390,6 +4857,34 @@ static void UpdateBossProfiles(uint32 diff)
             }
             if (pBoss && state.fought)
                 UpdatePauseCall(pLeader, state);
+            // 2026-11-19 Twin Emperors: fight report; boss go's buff wait, then the pull.
+            {
+                PartyBotPlanExtras const twinsEx = PartyBotAI::GetBossExtras(leaderGuid);
+                if (twinsEx.twinsMelee)
+                {
+                    UpdateTwinsMonitor(pLeader, state, twinsEx);
+                    if (state.twinsBuffStart)
+                    {
+                        std::string const missing = TwinsMissingBuffs(pLeader);
+                        bool const late = WorldTimer::getMSTimeDiffToNow(state.twinsBuffStart) >= PB_TWINS_BUFF_WAIT_MS;
+                        if (pBoss && pBoss->IsInCombat())
+                        {
+                            state.twinsBuffStart = 0;
+                            BossMessage(pLeader, "The emperors started fighting during the buffs: no planned pull.");
+                        }
+                        else if (missing.empty() || late)
+                        {
+                            state.twinsBuffStart = 0;
+                            PartyBotBossProfile twinsProfile;
+                            PartyBotAI::GetActiveBossProfile(leaderGuid, twinsProfile);
+                            std::string reply;
+                            StartProfilePull(pLeader, twinsProfile, pBoss, reply);
+                            BossMessage(pLeader, (missing.empty() ? std::string("Buffs done. ") : "Buffs still missing after 20 s (" + missing +
+                                "), pulling anyway. ") + reply);
+                        }
+                    }
+                }
+            }
             if (state.goSweep)
             {
                 PartyBotBossProfile profile;
@@ -4547,6 +5042,41 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         return true;
     }
 
+    // 2026-11-19 Twin Emperors (panel B-Teleport / B-Evade): clear = the plan's clear creatures die; evade = the plan boss (and the
+    // twin) reset to their home.
+    if (word == "clear")
+    {
+        if (!active || profile.extras.clearEntries.empty())
+        {
+            SendSysMessage(!active ? "No boss profile is active." : "This plan has no clear line.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        uint32 const killed = ClearPlanCreatures(pPlayer, profile);
+        PSendSysMessage("Clear: %u creature(s) killed (none left alive near you or the boss).", killed);
+        return true;
+    }
+    if (word == "evade")
+    {
+        if (!active)
+        {
+            SendSysMessage("No boss profile is active.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        std::string names;
+        for (uint32 entry : { profile.entry, profile.extras.twinsCaster })
+            if (entry)
+                if (Creature* pCreature = pPlayer->FindNearestCreature(entry, 300.0f, true))
+                    if (pCreature->AI())
+                    {
+                        pCreature->AI()->EnterEvadeMode();
+                        names += (names.empty() ? "" : ", ") + std::string(pCreature->GetName());
+                    }
+        PSendSysMessage("Evade: %s.", names.empty() ? "no boss alive near you" : names.c_str());
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: evade: %s", pPlayer->GetName(), names.empty() ? "nobody" : names.c_str());
+        return true;
+    }
     if (word == "info")
     {
         if (!active)
@@ -4740,6 +5270,21 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             pMap->Add(pNew);
             how = "loaded again";
         }
+        // 2026-11-19 Twin Emperors: the twin (plan line twins) respawns too.
+        if (uint32 const twin = resetProfile.extras.twinsCaster)
+        {
+            ObjectGuid const twinGuid = sObjectMgr.GetOneCreatureByEntry(twin);
+            if (Creature* pTwin = twinGuid.IsEmpty() ? nullptr : pMap->GetCreature(twinGuid))
+            {
+                pTwin->ResetHomePosition();
+                if (pTwin->IsAlive())
+                    pTwin->ForcedDespawn(0, 1);
+                else
+                    pTwin->Respawn();
+            }
+            else if (!twinGuid.IsEmpty())
+                pMap->GetPersistentState()->SaveCreatureRespawnTime(twinGuid.GetCounter(), 0);
+        }
         std::string dataText;
         for (auto const& data : resetProfile.resetData)
             dataText += (dataText.empty() ? "" : ", ") + std::to_string(data.first) + "=" + std::to_string(data.second);
@@ -4894,6 +5439,22 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         {
             PSendSysMessage("Boss go: %sthe pull (%s) follows once the sweep is done.", done.c_str(), PullText(profile));
             return true;
+        }
+        // 2026-11-19 Twin Emperors: the plan's clear creatures die first (Anubisath Defenders would join the fight); step 1 = buffs
+        // (Shadow Protection on all, Demon Armor on the warlock tanks), the pull follows by itself (leader update).
+        if (!profile.extras.clearEntries.empty())
+            if (uint32 const killed = ClearPlanCreatures(pPlayer, profile))
+                done += std::to_string(killed) + " creature(s) of the clear line killed; ";
+        if (profile.extras.twinsMelee)
+        {
+            std::string const missing = TwinsMissingBuffs(pPlayer);
+            if (!missing.empty())
+            {
+                pState->twinsBuffStart = WorldTimer::getMSTime();
+                PSendSysMessage("Boss go: %sstep 1 buffs (%s); the pull starts by itself when they are done (at most 20 s).", done.c_str(),
+                    missing.c_str());
+                return true;
+            }
         }
         std::string reply;
         bool const ok = StartProfilePull(pPlayer, profile, pBoss, reply);
@@ -5975,6 +6536,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
         if (!onHide.empty())
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
+        if (plan.extras.twinsMelee) // 2026-11-19 Twin Emperors spot rules
+        {
+            std::string const twinsProblems = TwinsSpotProblems(plan.extras, spots, inMap ? pPlayer : nullptr);
+            PlanReply(pPlayer, "Check " + title + ": twins spots: " + (twinsProblems.empty() ? std::string("OK") : twinsProblems));
+        }
         PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
             PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": reach: " + PlanSpotReach(spots, inMap ? pPlayer->GetMap() : nullptr,
@@ -6306,7 +6872,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
         }
         else if (kind == "raid")
-            commands.push_back("partybot raid");
+            commands.push_back(plan.extras.roster.empty() ? "partybot raid" : "partybot raid " + plan.extras.roster); // 2026-11-19 roster line
         else if (kind == "prepare")
             commands.push_back("partybot plan prepare " + std::to_string(mapId) + " " + planName);
         else if (kind == "spots")
@@ -6317,8 +6883,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 if (!IsPlanSpotSaved(planSpot, spots, nullptr))
                     missing += (missing.empty() ? "" : ", ") + planSpot.label;
             std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
+            std::string const twinsProblems = plan.extras.twinsMelee ? TwinsSpotProblems(plan.extras, spots, inMap ? pPlayer : nullptr) : "";
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
+            else if (!twinsProblems.empty()) // 2026-11-19 Twin Emperors spot rules
+                answer(false, twinsProblems);
             // 2026-11-17 (user Chromaggus: "remove all of this red text"): placement remarks never block the Spots step of a
             // breath-hiding plan (Check still lists them).
             else if (!onHide.empty() && plan.extras.hideCastSpells.empty())

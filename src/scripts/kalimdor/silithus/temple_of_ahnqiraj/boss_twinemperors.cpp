@@ -677,6 +677,15 @@ struct boss_veklorAI : public boss_twinemperorsAI
         }
     }
 
+    // 2026-11-19 (party bots, Twin Emperors plan): read-only, the time until the next teleport in ms (0 = not fighting).
+    // Bots use it like a boss-timer addon; the boss behaves the same.
+    uint32 GetData(uint32 type) override
+    {
+        if (type != 77002 || !m_creature->IsInCombat())
+            return 0;
+        return teleportTimer ? teleportTimer : 1;
+    }
+
     void JustReachedHome() override
     {
         DoScriptText(SAY_VEKLOR_SPECIAL, m_creature);

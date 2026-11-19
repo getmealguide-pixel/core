@@ -303,6 +303,11 @@ struct PartyBotPlanExtras
     uint8 mtHealers = 0;                  // "mthealers <n>": when the phase 2 boss appears n healers go with the MT, heal it first
     uint8 manaRunePct = 0;                // "manarune <pct>": mana users use a Demonic Rune at or below pct mana (health 50%+)
     std::vector<uint32> noDispelAuras;    // "nodispel <aura> ..": never dispelled (Brood Power debuffs come back at once)
+    // 2026-11-19 Twin Emperors (user brief, plan approved 2026-11-19):
+    uint32 twinsMelee = 0, twinsCaster = 0; // "twins <melee emperor> <caster emperor> [ahead <s>]": two emperors, sides a/b
+    uint8 twinsAhead = 5;                 //     melee and casters change sides <s> before the teleport (server timer)
+    std::vector<uint32> clearEntries;     // "clear <entry> ..": .partybot boss clear kills these (B-Teleport)
+    std::string roster;                   // "roster <name>": the Add Raid step adds raid_<name>.txt
 };
 
 struct PartyBotBossProfile
@@ -849,6 +854,46 @@ public:
     uint8 m_bowOffPhase = 0;                      // bowoff: 0 bow on, 1 off waiting for the call, 2 call came (back on soon)
     uint32 m_bowOffEntry = 0, m_bowOffMs = 0, m_bowOffCallMs = 0, m_bowOffLastLeft = 0, m_bowOffFdMs = 0;
     bool m_bowOffTrapDone = false;
+    // 2026-11-19 Twin Emperors (plan line twins): seats = tank slots mt warrior A, ot1 warrior B, ot2 warlock A, ot3 warlock B,
+    // ot4 backup warrior, ot5 backup warlock; side a/b = the plan spots boss_a / boss_b.
+    struct TwinsView
+    {
+        Creature* pMelee = nullptr;       // Vek'nilash (spell immune, melee)
+        Creature* pCaster = nullptr;      // Vek'lor (physical immune, caster)
+        int8 meleeSide = -1, casterSide = -1;
+        uint32 teleportLeftMs = 0;        // server timer, 0 = not fighting
+        bool fight = false;               // an emperor fights
+        bool preTeleport = false;         // the teleport comes within the plan's ahead seconds
+        uint8 ahead = 5;
+    };
+    bool IsTwinsPlan() const;
+    bool GetTwinsView(TwinsView& view) const;
+    int8 GetTwinsSideOf(WorldObject const* pObj) const; // nearer to spot boss_a (0) or boss_b (1); -1 = spots missing
+    uint8 GetTwinsSeat(Player const* pPlayer) const;    // effective seat (a backup covers a dead seat), PB_TANK_SLOT_NONE = none
+    Player* GetTwinsSeatHolder(uint8 seat) const;       // living player acting in that seat
+    static bool IsTwinsWarriorSeat(uint8 seat) { return seat == PB_TANK_SLOT_MT || seat == PB_TANK_SLOT_OT1; }
+    static bool IsTwinsWarlockSeat(uint8 seat) { return seat == PB_TANK_SLOT_OT1 + 1 || seat == PB_TANK_SLOT_OT1 + 2; }
+    static int8 GetTwinsSeatSide(uint8 seat) { return seat == PB_TANK_SLOT_MT || seat == PB_TANK_SLOT_OT1 + 1 ? 0 :
+        seat == PB_TANK_SLOT_OT1 || seat == PB_TANK_SLOT_OT1 + 2 ? 1 : -1; }
+    std::string GetTwinsSpotName() const;
+    bool IsTwinsForbidden(Unit const* pTarget) const;   // twins target rules (sides, immunities, gates, normal bugs)
+    char const* GetTwinsForbidReason(Unit const* pTarget) const;
+    Unit* GetTwinsPriorityTarget(char const*& reason) const; // hunters/mages: Explode bug, then Mutated bug
+    bool IsTwinsEmperorHeld(TwinsView const& view, Creature const* pEmperor) const; // on its tank (DPS may attack)
+    bool UpdateTwins();                                  // seats, healers, spots, pets; true = tick used
+    bool UpdateTwinsWarrior(TwinsView const& view, uint8 seat);
+    bool UpdateTwinsWarlock(TwinsView const& view, uint8 seat);
+    bool UpdateTwinsHeal(TwinsView const& view);
+    int8 GetTwinsHealSide() const;                       // healer numbers: odd side a, even side b
+    void AddTwinsDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Explode bugs (15 yd, 3 s)
+    bool m_twinsPullJob = false;                         // twins pull: walks to its pull spot (boss_x / wl_x)
+    bool m_twinsSlotSet = false;                         // its tank slot was set by the twins seat assignment
+    bool m_twinsDrag = false;                            // warrior: brings Vek'nilash back (he is on someone else)
+    mutable uint32 m_twinsViewMs = 0;
+    mutable int8 m_twinsMeleeSide = -1;                  // Vek'nilash's side (changes on a teleport only)
+    mutable ObjectGuid m_twinsMeleeGuid, m_twinsCasterGuid;
+    uint32 m_twinsSpotLogMs = 0;
+    std::string m_twinsJobLogged;                        // last logged job (log on change)
     float m_nefLandX = 0.0f, m_nefLandY = 0.0f;   // where the phase 2 boss landed (facing reference)
     uint32 m_nefFaceMoveMs = 0;                   // MT facing correction: last step
     bool m_nefFaceMissingLogged = false;

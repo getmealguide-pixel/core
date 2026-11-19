@@ -575,6 +575,10 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
             return false;
     }
 
+    // 2026-11-19 Twin Emperors (user brief "Never: AoE (room bugs)"): no harmful area or chain spell while the twins plan is on.
+    if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) && IsTwinsPlan())
+        return false;
+
     // 20b: no damaging area spells on or beside a boss unless "aoe on" (forced): Arcane Explosion and
     // co. on whelps next to Broodlord pulled him off the tanks. Tanks keep their shouts; heals stay.
     if (m_aoeMode != PB_AOE_FORCED && m_role != ROLE_TANK && pSpellEntry->IsAreaOfEffectSpell() &&
@@ -1798,6 +1802,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 2026-11-18 Nefarian plan lines: phase spots, class calls, mind-control polymorph, fear prep, gather.
     if (UpdateNefarian())
         return;
+    // 2026-11-19 Twin Emperors plan (line twins): seats (warrior / warlock tanks), healers, side spots, hunter pets.
+    if (UpdateTwins())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2247,9 +2254,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             {
                 // Never hit a CC mark or a kited boss unless ordered to, never Razorgore while eggs stand.
                 Player const* pKiter = GetKiterOf(pVictim);
+                char const* const twinsWhy = GetTwinsForbidReason(pVictim);
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Mark] %s: leaves %s (%s%s)", me->GetName(), GetLogName(pVictim).c_str(),
                     IsUntouchableRazorgore(pVictim) ? "Razorgore while eggs stand" : IsMutatedPlayer(pVictim) ? "mutated player, never attacked" :
-                    pKiter ? "kited by " : "CC mark",
+                    twinsWhy ? twinsWhy : pKiter ? "kited by " : "CC mark",
                     pKiter && !IsUntouchableRazorgore(pVictim) ? pKiter->GetName() : "");
                 me->AttackStop(true);
                 pVictim = nullptr;
@@ -3914,6 +3922,7 @@ void PartyBotAI::CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers
         dangers.push_back({ pCast->m_targets.m_destX, pCast->m_targets.m_destY, pCast->m_targets.m_destZ, radius,
             pCast->GetCastedTime(), pCast->m_spellInfo->SpellName[0], true });
     }
+    AddTwinsDangers(dangers); // 2026-11-19 Twin Emperors: Explode bugs (15 yd, 3 s)
 }
 
 PartyBotGroundDanger const* PartyBotAI::GetGroundDangerAt(std::vector<PartyBotGroundDanger> const& dangers,
@@ -3954,7 +3963,11 @@ bool PartyBotAI::UpdateGroundFire()
 {
     // Melee damage dealers stay on the boss (the tank walks it out of the fire). The kiter is left out
     // while taking the boss, running out, waiting and feigning (not on the way back).
-    if (!me->IsAlive() || m_role == ROLE_MELEE_DPS || HasActiveBossProfile(m_leaderGuid) || // 2026-11-17: only saved spots
+    // 2026-11-19 Twin Emperors (user approved D): bots step out of Blizzard and Explode bugs and go back to the same spot; melee
+    // too while not in reach of their target.
+    bool const twins = IsTwinsPlan();
+    bool const meleeStays = m_role == ROLE_MELEE_DPS && (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
+    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -6478,7 +6491,7 @@ bool PartyBotAI::CastInnervate()
 // dead tank (MT first, then OT1, OT2, ..) within 30 yd and in sight; one druid per dead tank (claim PB_REBIRTH_CLAIM_MS). The dead
 // bot accepts the resurrection (UpdateAI, dead branch).
 #define PB_REBIRTH_RANGE 30.0f
-#define PB_REBIRTH_CLAIM_MS 10000
+#define PB_REBIRTH_CLAIM_MS 10000
 #define PB_REBIRTH_TANK_DYING_PCT 40.0f
 static std::mutex s_rebirthMutex;
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_rebirthClaims; // dead tank -> druid, claim time
@@ -6811,6 +6824,9 @@ Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
 
     if (Unit* pMark = GetFocusMarkTarget(reason))
         return pMark;
+    if (m_role != ROLE_TANK) // 2026-11-19 Twin Emperors: hunters / mages take an Explode bug, then a Mutated bug first
+        if (Unit* pBug = GetTwinsPriorityTarget(reason))
+            return pBug;
     if (m_role != ROLE_TANK) // 2026-11-19 (user D): corrupted totems first, spread (free off-tanks: UpdateTankDuty)
         if (Unit* pTotem = GetNefTotemTarget(reason))
             return pTotem;
@@ -6872,6 +6888,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     if (IsPlanIgnored(pTarget) || IsPhase2DpsHeld(pTarget) || IsPhase2Flying(pTarget) || IsPhase2AddsFirst(pTarget))
         return true;
     if (pTarget->IsPlayer() && m_planCache.mcAura && pTarget->HasAura(m_planCache.mcAura))
+        return true;
+    // 2026-11-19 Twin Emperors: sides by role, immunities, normal bugs, attack only once the emperor is on his tank.
+    if (IsTwinsForbidden(pTarget))
         return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
@@ -8645,6 +8664,10 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
         return;
     // Raids: the pet is sent only at a world boss that is on a tank (never at whelps / trash); 25: the boss
     // profile's "pets on" sends it at the master's target (adds).
+    // 2026-11-19 Twin Emperors (user brief: "pets passive; hunter pets only on a Mutated bug").
+    if (IsTwinsPlan() && !(me->GetClass() == CLASS_HUNTER && pVictim->HasAura(802 /* Mutate Bug */) &&
+        pVictim->GetTypeId() == TYPEID_UNIT && (pVictim->GetEntry() == 15316 || pVictim->GetEntry() == 15317)))
+        return;
     if (me->GetMap()->IsRaid() && !GetBossPetsOn(m_leaderGuid))
     {
         Creature const* pBoss = pVictim->ToCreature();
@@ -9412,6 +9435,40 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (profile.extras.noDispelAuras.empty())
                 problem("nodispel needs aura numbers");
         }
+        else if (key == "twins")
+        {
+            // 2026-11-19 Twin Emperors: twins <melee emperor> <caster emperor> [ahead <s>]
+            PartyBotPlanExtras& ex = profile.extras;
+            if (!(in >> ex.twinsMelee >> ex.twinsCaster) || !ex.twinsMelee || !ex.twinsCaster)
+            {
+                ex.twinsMelee = ex.twinsCaster = 0;
+                problem("twins needs the melee emperor and the caster emperor creature numbers");
+            }
+            std::string word;
+            uint32 seconds = 0;
+            if (in >> word)
+            {
+                if (ToLower(word) == "ahead" && in >> seconds && seconds >= 1 && seconds <= 15)
+                    ex.twinsAhead = uint8(seconds);
+                else
+                    problem("twins: after the numbers only ahead <1-15 s> (kept " + std::to_string(ex.twinsAhead) + ")");
+            }
+        }
+        else if (key == "clear")
+        {
+            for (uint32 entry; in >> entry;)
+                profile.extras.clearEntries.push_back(entry);
+            if (profile.extras.clearEntries.empty())
+                problem("clear needs creature numbers");
+        }
+        else if (key == "roster")
+        {
+            std::string name;
+            if (in >> name && std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum(uint8(c)) || c == '_'; }))
+                profile.extras.roster = ToLower(name);
+            else
+                problem("roster needs a roster name (raid_<name>.txt, letters and digits)");
+        }
         else if (key == "pausecall")
         {
             PartyBotPlanExtras& ex = profile.extras;
@@ -9609,8 +9666,10 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                 profile.gear = PB_GEAR_SWAP_FR;
             else if (mode == "nr")
                 profile.gear = PB_GEAR_SWAP_NR; // 30: works like fr (gear level 3 nature resistance pieces)
+            else if (mode == "sr")
+                profile.gear = PB_GEAR_SWAP_SR; // 2026-11-19 Twins: the warlock tanks' shadow resistance set (twins seats only)
             else
-                problem("gear needs none, onyxia, fr or nr");
+                problem("gear needs none, onyxia, fr, nr or sr");
         }
         else if (key == "spot")
         {
@@ -9830,7 +9889,11 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   keep a Frost Trap on spot trapa / trapb (Feign Death first in a fight); panel Nef traps.\n"
             "# mthealers <n>: when the phase 2 boss appears n healers (healer1..n) go to their phase 2 spot and heal the MT first.\n"
             "#   manarune <pct>: mana users use a Demonic Rune at or below pct mana (no fire protection potion for them).\n"
-            "# nodispel <aura> ..: never dispelled.\n";
+            "# nodispel <aura> ..: never dispelled.\n"
+            "# twins <melee emperor> <caster emperor> [ahead <s>]: Twin Emperors. Seats: mt warrior A, ot1 warrior B, ot2 warlock A,\n"
+            "#   ot3 warlock B, ot4 backup warrior, ot5 backup warlock; sides by spots boss_a / boss_b. Melee and casters change\n"
+            "#   sides <s> before the teleport (server timer). gear sr: only the warlock seats.\n"
+            "# clear <entry> ..: .partybot boss clear kills these creatures (Anubisath Defenders). roster <name>: Add Raid uses raid_<name>.txt.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -10057,6 +10120,17 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             file << ' ' << aura;
         file << '\n';
     }
+    if (ex.twinsMelee)
+        file << "twins " << ex.twinsMelee << ' ' << ex.twinsCaster << " ahead " << uint32(ex.twinsAhead) << '\n';
+    if (!ex.clearEntries.empty())
+    {
+        file << "clear";
+        for (uint32 entry : ex.clearEntries)
+            file << ' ' << entry;
+        file << '\n';
+    }
+    if (!ex.roster.empty())
+        file << "roster " << ex.roster << '\n';
     if (profile.healWaitSeconds > 0)
         file << "healwait " << profile.healWaitSeconds << '\n';
     if (!profile.killOrder.empty())
@@ -12609,6 +12683,8 @@ void PartyBotAI::CancelBossOpening(char const* why)
 void PartyBotAI::ResetBossOrders(char const* why)
 {
     m_prepareHold = false;
+    m_twinsPullJob = false; // 2026-11-19 Twin Emperors: a wipe ends the pull walk (no new pull before boss go)
+    m_twinsDrag = false;
     EndSpotPull(why, true);
     ReleaseOffTankHold(why);
     EndSpotGrab(why, false);
@@ -12721,6 +12797,9 @@ std::string PartyBotAI::GetRoleSpotName() const
     if (HasActiveBossProfile(m_leaderGuid))
     {
         RefreshPlanCache();
+        // 2026-11-19 Twin Emperors: spots by seat, side and the server's teleport timer.
+        if (m_planCache.twinsMelee)
+            return GetTwinsSpotName();
         // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
         // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
         // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
@@ -12760,6 +12839,33 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
         {
             add("mtleft");
             add("mtright");
+        }
+        // 2026-11-19 Twin Emperors: every spot of its seat / role on both sides.
+        if (m_planCache.twinsMelee)
+        {
+            uint8 const base = GetSlotOf(GetTankSlots(), me);
+            add("center");
+            for (char const* side : { "a", "b" })
+            {
+                std::string const s = side;
+                if (base == PB_TANK_SLOT_MT || base == PB_TANK_SLOT_OT1 || base == PB_TANK_SLOT_OT1 + 3)
+                {
+                    if (base == PB_TANK_SLOT_OT1 + 3 || (base == PB_TANK_SLOT_MT) == (s == "a"))
+                    {
+                        add("boss_" + s);
+                        add("war_wait_" + s);
+                    }
+                }
+                else if (base == PB_TANK_SLOT_OT1 + 1 || base == PB_TANK_SLOT_OT1 + 2 || base == PB_TANK_SLOT_OT1 + 4)
+                {
+                    if (base == PB_TANK_SLOT_OT1 + 4 || (base == PB_TANK_SLOT_OT1 + 1) == (s == "a"))
+                        add("wl_" + s);
+                }
+                else if (m_role == ROLE_MELEE_DPS)
+                    add("melee_" + s);
+                else if (m_role == ROLE_RANGE_DPS && me->GetClass() != CLASS_HUNTER)
+                    add("caster_" + s);
+            }
         }
     }
     return names;
@@ -13688,6 +13794,11 @@ SpellEntry const* PartyBotAI::GetAssignedBossCurse() const
     // 22: a boss profile may switch the boss curses off (the warlocks then keep their own curses).
     if (me->GetClass() != CLASS_WARLOCK || !me->GetGroup() || !GetBossCurses(m_leaderGuid))
         return nullptr;
+    // 2026-11-19 Twin Emperors (user: "one warlock DPS keeps Curse of the Elements on Vek'lor at all times"): the warlock tanks
+    // curse nothing; of the other warlocks the first keeps Curse of the Elements (more Searing Pain threat), the second Shadow.
+    bool const twins = IsTwinsPlan();
+    if (twins && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE)
+        return nullptr;
     uint32 index = 0;
     for (GroupReference* itr = me->GetGroup()->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
@@ -13696,8 +13807,12 @@ SpellEntry const* PartyBotAI::GetAssignedBossCurse() const
             continue;
         if (pMember == me)
             break;
+        if (twins && GetSlotOf(GetTankSlots(), pMember) != PB_TANK_SLOT_NONE)
+            continue;
         ++index;
     }
+    if (twins)
+        return index == 0 ? m_spells.warlock.pCurseoftheElements : index == 1 ? m_spells.warlock.pCurseofShadow : nullptr;
     if (index == 0)
         return m_spells.warlock.pCurseofShadow;
     if (index == 1)
@@ -13717,6 +13832,10 @@ bool PartyBotAI::UpdateBossCurse()
     if (!pCurse)
         return false;
     Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    // 2026-11-19 Twin Emperors: the curses go on Vek'lor (the caster emperor), wherever he stands.
+    TwinsView twinsView;
+    if (GetTwinsView(twinsView))
+        pBoss = twinsView.pCaster;
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->GetVictim() || !IsValidHostileTarget(pBoss))
         return false;
     if (SpellAuraHolder const* pHolder = pBoss->GetSpellAuraHolder(pCurse->Id))
@@ -13870,6 +13989,11 @@ bool PartyBotAI::UpdateThreatCap()
         return false;
     }
     Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    // 2026-11-19 Twin Emperors: the cap is on the emperor this bot attacks (casters below the warlock tank on Vek'lor).
+    if (IsTwinsPlan())
+        if (Creature* pVictim = me->GetVictim() ? me->GetVictim()->ToCreature() : nullptr)
+            if (pVictim->IsAlive() && (pVictim->GetEntry() == m_planCache.twinsMelee || pVictim->GetEntry() == m_planCache.twinsCaster))
+                pBoss = pVictim;
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
     {
         m_aggroRunToMt = false;
@@ -21870,4 +21994,631 @@ bool PartyBotAI::UpdateGatherAdds()
             me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
     }
     return true;
+}
+
+// =====================================================================================================================
+// 2026-11-19 Twin Emperors (AQ40), plan line "twins <melee emperor> <caster emperor> [ahead <s>]" (user brief + plan approved
+// 2026-11-19). Server facts (boss_twinemperors.cpp): every 30-40 s the emperors swap places, 2 s frozen, both forget all
+// threat, the nearest player to each gets 3000 threat; Heal Brother within 60 yd; Vek'nilash immune to spells, Vek'lor to
+// physical; both taunt-immune; Arcane Burst within 10 yd of Vek'lor; bugs mutate (Vek'nilash) or explode 3 s later
+// (Vek'lor, 15 yd). Seats = tank slots: mt warrior A, ot1 warrior B, ot2 warlock A, ot3 warlock B, ot4 backup warrior,
+// ot5 backup warlock; side a / b = nearer to spot boss_a / boss_b.
+// =====================================================================================================================
+#define PB_TWINS_DATA_TELEPORT_MS 77002       // boss_veklorAI::GetData: ms until the next teleport (0 = not fighting)
+#define PB_TWINS_MUTATE_BUG 802               // Vek'nilash's Mutate Bug (aura on the bug)
+#define PB_TWINS_EXPLODE_BUG 804              // Vek'lor's Explode Bug (aura; the bug explodes after 3 s)
+#define PB_TWINS_BUG_SCARAB 15316
+#define PB_TWINS_BUG_SCORPION 15317
+#define PB_TWINS_EXPLODE_RADIUS 15.0f         // Explode (26059) radius
+#define PB_TWINS_EXPLODE_DELAY_MS 3000        // Explode Bug's first periodic tick
+#define PB_TWINS_SEARCH 250.0f                // emperors looked for within this
+#define PB_TWINS_VIEW_MS 1000                 // emperor search cached this long
+#define PB_TWINS_HELD_MS 3000                 // melee in: Vek'nilash on a warrior seat this long ..
+#define PB_TWINS_HELD_THREAT 1.5f             // .. or that warrior has 1.5x the next threat on him
+#define PB_TWINS_FOCUS_HEALERS 3              // healers per side that focus the warrior holding Vek'lor after a teleport
+#define PB_TWINS_FOCUS_THREAT_STOP 3300.0f    // a focus healer with this much threat on Vek'lor hands over (he switches at 3900)
+#define PB_TWINS_PRETOP_MS 3000               // before the teleport: the focus healers top up the warrior on Vek'nilash
+#define PB_TWINS_BUG_REACH 36.0f              // hunters / mages take bugs within this
+#define PB_TWINS_SIDE_SWITCH 25.0f            // Vek'nilash this close to the other boss spot = he teleported there
+static std::mutex s_twinsHeldMutex;
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_twinsHeld; // emperor -> (victim, since)
+
+static bool IsTwinsBugEntry(uint32 entry)
+{
+    return entry == PB_TWINS_BUG_SCARAB || entry == PB_TWINS_BUG_SCORPION;
+}
+
+bool PartyBotAI::IsTwinsPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.twinsMelee != 0;
+}
+
+// Side of a point: nearer to spot boss_a (0) or boss_b (1); -1 = one of them not saved.
+static int8 TwinsSideOfPoint(std::vector<PartyBotSpot> const& spots, float x, float y)
+{
+    PartyBotSpot const* pA = FindSpot(spots, "boss_a");
+    PartyBotSpot const* pB = FindSpot(spots, "boss_b");
+    if (!pA || !pB)
+        return -1;
+    float const da = (pA->x - x) * (pA->x - x) + (pA->y - y) * (pA->y - y);
+    float const db = (pB->x - x) * (pB->x - x) + (pB->y - y) * (pB->y - y);
+    return da <= db ? 0 : 1;
+}
+
+int8 PartyBotAI::GetTwinsSideOf(WorldObject const* pObj) const
+{
+    if (!pObj)
+        return -1;
+    return TwinsSideOfPoint(GetSpots(m_leaderGuid, me->GetMapId()), pObj->GetPositionX(), pObj->GetPositionY());
+}
+
+bool PartyBotAI::GetTwinsView(TwinsView& view) const
+{
+    if (!IsTwinsPlan() || !me->IsInWorld())
+        return false;
+    PartyBotPlanExtras const& ex = m_planCache;
+    uint32 const now = WorldTimer::getMSTime();
+    if (!m_twinsViewMs || WorldTimer::getMSTimeDiff(m_twinsViewMs, now) >= PB_TWINS_VIEW_MS)
+    {
+        m_twinsViewMs = now ? now : 1;
+        Creature* pMelee = me->FindNearestCreature(ex.twinsMelee, PB_TWINS_SEARCH, true);
+        Creature* pCaster = me->FindNearestCreature(ex.twinsCaster, PB_TWINS_SEARCH, true);
+        m_twinsMeleeGuid = pMelee ? pMelee->GetObjectGuid() : ObjectGuid();
+        m_twinsCasterGuid = pCaster ? pCaster->GetObjectGuid() : ObjectGuid();
+    }
+    Creature* pMelee = m_twinsMeleeGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_twinsMeleeGuid);
+    Creature* pCaster = m_twinsCasterGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_twinsCasterGuid);
+    view.pMelee = pMelee && pMelee->IsAlive() ? pMelee : nullptr;
+    view.pCaster = pCaster && pCaster->IsAlive() ? pCaster : nullptr;
+    if (!view.pMelee && !view.pCaster)
+        return false;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpotA = FindSpot(spots, "boss_a");
+    PartyBotSpot const* pSpotB = FindSpot(spots, "boss_b");
+    if (!pSpotA || !pSpotB)
+        return false; // spots boss_a / boss_b not saved
+    view.fight = (view.pMelee && view.pMelee->IsInCombat()) || (view.pCaster && view.pCaster->IsInCombat());
+    // Sides: they always swap, so Vek'lor is on the other side of Vek'nilash. Vek'nilash changes sides only when he stands within
+    // PB_TWINS_SIDE_SWITCH of the other boss spot (a teleport lands him there); walking across the middle (pull, a drag) does not.
+    if (!view.fight || m_twinsMeleeSide < 0)
+    {
+        if (view.pMelee)
+            m_twinsMeleeSide = TwinsSideOfPoint(spots, view.pMelee->GetPositionX(), view.pMelee->GetPositionY());
+        else
+            m_twinsMeleeSide = 1 - TwinsSideOfPoint(spots, view.pCaster->GetPositionX(), view.pCaster->GetPositionY());
+    }
+    else if (view.pMelee)
+    {
+        PartyBotSpot const* pOther = m_twinsMeleeSide ? pSpotA : pSpotB;
+        if (view.pMelee->GetDistance(pOther->x, pOther->y, pOther->z, SizeFactor::None) <= PB_TWINS_SIDE_SWITCH)
+            m_twinsMeleeSide = 1 - m_twinsMeleeSide;
+    }
+    view.meleeSide = m_twinsMeleeSide;
+    view.casterSide = int8(1 - m_twinsMeleeSide);
+    view.teleportLeftMs = view.pCaster && view.pCaster->IsInCombat() && view.pCaster->AI() ?
+        view.pCaster->AI()->GetData(PB_TWINS_DATA_TELEPORT_MS) : 0;
+    view.ahead = ex.twinsAhead;
+    view.preTeleport = view.fight && view.teleportLeftMs && view.teleportLeftMs <= uint32(ex.twinsAhead) * IN_MILLISECONDS;
+    return true;
+}
+
+uint8 PartyBotAI::GetTwinsSeat(Player const* pPlayer) const
+{
+    if (!pPlayer)
+        return PB_TANK_SLOT_NONE;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    uint8 const base = GetSlotOf(slots, pPlayer);
+    auto const seatAlive = [&](uint8 seat)
+    {
+        for (auto const& slot : slots)
+            if (slot.second == seat)
+                if (Player const* pHolder = ObjectAccessor::FindPlayer(slot.first))
+                    return pHolder->IsAlive() && pHolder->IsInMap(me);
+        return false;
+    };
+    // A backup covers the first dead seat of its kind at once (warrior A, then B; warlock A, then B).
+    if (base == PB_TANK_SLOT_OT1 + 3)
+    {
+        if (!seatAlive(PB_TANK_SLOT_MT))
+            return PB_TANK_SLOT_MT;
+        if (!seatAlive(PB_TANK_SLOT_OT1))
+            return PB_TANK_SLOT_OT1;
+    }
+    else if (base == PB_TANK_SLOT_OT1 + 4)
+    {
+        if (!seatAlive(PB_TANK_SLOT_OT1 + 1))
+            return PB_TANK_SLOT_OT1 + 1;
+        if (!seatAlive(PB_TANK_SLOT_OT1 + 2))
+            return PB_TANK_SLOT_OT1 + 2;
+    }
+    return base;
+}
+
+Player* PartyBotAI::GetTwinsSeatHolder(uint8 seat) const
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup || seat == PB_TANK_SLOT_NONE)
+        return nullptr;
+    Player* pBase = nullptr;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (pMember->IsAlive() && pMember->IsInMap(me) && GetTwinsSeat(pMember) == seat)
+            {
+                if (GetSlotOf(GetTankSlots(), pMember) == seat)
+                    return pMember; // the seat's own holder first
+                pBase = pMember;    // a backup covering it
+            }
+    return pBase;
+}
+
+int8 PartyBotAI::GetTwinsHealSide() const
+{
+    uint32 const number = GetRoleNumber();
+    return number ? int8((number - 1) % 2) : -1;
+}
+
+std::string PartyBotAI::GetTwinsSpotName() const
+{
+    TwinsView view;
+    if (!GetTwinsView(view))
+        return "center";
+    char const ab[2] = { 'a', 'b' };
+    auto const spot = [&ab](char const* name, int8 side) { return side < 0 ? std::string("center") : std::string(name) + ab[side]; };
+    uint8 const seat = GetTwinsSeat(me);
+    int8 const seatSide = GetTwinsSeatSide(seat);
+    if (!view.fight)
+    {
+        // Before the pull everyone waits on spot center; the two pullers walk to their pull spot.
+        if (m_twinsPullJob && IsTwinsWarriorSeat(seat))
+            return spot("boss_", seatSide);
+        if (m_twinsPullJob && IsTwinsWarlockSeat(seat))
+            return spot("wl_", seatSide);
+        return "center";
+    }
+    if (IsTwinsWarriorSeat(seat))
+        return spot(view.meleeSide == seatSide ? "boss_" : "war_wait_", seatSide);
+    if (IsTwinsWarlockSeat(seat))
+        return spot("wl_", seatSide);
+    if (seat != PB_TANK_SLOT_NONE || m_role == ROLE_TANK || m_role == ROLE_HEALER || me->GetClass() == CLASS_HUNTER)
+        return "center"; // backups, spare tanks, healers, hunters
+    if (m_role == ROLE_MELEE_DPS)
+        return spot("melee_", view.preTeleport ? view.casterSide : view.meleeSide); // before the teleport: where Vek'nilash lands
+    if (m_role == ROLE_RANGE_DPS)
+    {
+        if (IsPullWaiting())
+            return "center";
+        return spot("caster_", view.preTeleport ? view.meleeSide : view.casterSide); // before the teleport: where Vek'lor lands
+    }
+    return "center";
+}
+
+// The emperor is on its tank: Vek'nilash on a warrior seat for PB_TWINS_HELD_MS or with 1.5x the next threat, Vek'lor on a
+// warlock seat. Damage dealers attack only then (user brief: "melee in", "DPS stop until he is on his tank").
+bool PartyBotAI::IsTwinsEmperorHeld(TwinsView const& view, Creature const* pEmperor) const
+{
+    if (!pEmperor || !pEmperor->IsInCombat())
+        return false;
+    Unit const* pVictim = pEmperor->GetVictim();
+    Player const* pHolder = pVictim ? pVictim->ToPlayer() : nullptr;
+    uint8 const seat = pHolder ? GetTwinsSeat(pHolder) : uint8(PB_TANK_SLOT_NONE);
+    uint32 const now = WorldTimer::getMSTime();
+    uint32 since = now;
+    {
+        std::lock_guard<std::mutex> lock(s_twinsHeldMutex);
+        auto& held = s_twinsHeld[pEmperor->GetObjectGuid()];
+        ObjectGuid const victimGuid = pVictim ? pVictim->GetObjectGuid() : ObjectGuid();
+        if (held.first != victimGuid || !held.second)
+            held = { victimGuid, now ? now : 1 };
+        since = held.second;
+    }
+    if (pEmperor == view.pCaster)
+        return IsTwinsWarlockSeat(seat);
+    if (!IsTwinsWarriorSeat(seat))
+        return false;
+    if (WorldTimer::getMSTimeDiff(since, now) >= PB_TWINS_HELD_MS)
+        return true;
+    float const holderThreat = const_cast<Creature*>(pEmperor)->GetThreatManager().getThreat(const_cast<Player*>(pHolder));
+    float next = 0.0f;
+    for (auto const* pRef : const_cast<Creature*>(pEmperor)->GetThreatManager().getThreatList())
+        if (pRef->getUnitGuid() != pHolder->GetObjectGuid())
+            next = std::max(next, pRef->getThreat());
+    return holderThreat > 0.0f && holderThreat >= PB_TWINS_HELD_THREAT * next;
+}
+
+char const* PartyBotAI::GetTwinsForbidReason(Unit const* pTarget) const
+{
+    Creature const* pCreature = pTarget ? pTarget->ToCreature() : nullptr;
+    if (!pCreature || !IsTwinsPlan())
+        return nullptr;
+    PartyBotPlanExtras const& ex = m_planCache;
+    uint32 const entry = pCreature->GetEntry();
+    bool const hunter = me->GetClass() == CLASS_HUNTER;
+    bool const caster = m_role == ROLE_RANGE_DPS && !hunter;
+    if (IsTwinsBugEntry(entry))
+    {
+        if (!pCreature->HasAura(PB_TWINS_EXPLODE_BUG) && !pCreature->HasAura(PB_TWINS_MUTATE_BUG))
+            return "normal bug, never attacked";
+        if (hunter || me->GetClass() == CLASS_MAGE)
+            return nullptr;
+        return "bugs are the hunters' and mages' job";
+    }
+    if (entry != ex.twinsMelee && entry != ex.twinsCaster)
+        return nullptr;
+    uint8 const seat = GetTwinsSeat(me);
+    TwinsView view;
+    GetTwinsView(view);
+    if (entry == ex.twinsCaster)
+    {
+        if (IsTwinsWarlockSeat(seat))
+            return nullptr;
+        if (!caster)
+            return "Vek'lor: casters and warlock tanks only";
+        if (view.preTeleport)
+            return "teleport soon: casters change sides";
+        return IsTwinsEmperorHeld(view, pCreature) ? nullptr : "Vek'lor not on a warlock tank yet";
+    }
+    if (IsTwinsWarriorSeat(seat))
+        return nullptr;
+    if (m_role != ROLE_MELEE_DPS && !hunter)
+        return "Vek'nilash: melee, hunters and warrior tanks only";
+    if (m_role == ROLE_MELEE_DPS && view.preTeleport)
+        return "teleport soon: melee change sides";
+    return IsTwinsEmperorHeld(view, pCreature) ? nullptr : "Vek'nilash not held by a warrior tank yet";
+}
+
+bool PartyBotAI::IsTwinsForbidden(Unit const* pTarget) const
+{
+    return GetTwinsForbidReason(pTarget) != nullptr;
+}
+
+// Hunters and mages: an Explode bug first (killed within its 3 s it does not explode), then a Mutated bug (user brief).
+Unit* PartyBotAI::GetTwinsPriorityTarget(char const*& reason) const
+{
+    if (me->GetClass() != CLASS_HUNTER && me->GetClass() != CLASS_MAGE)
+        return nullptr;
+    if (!IsTwinsPlan())
+        return nullptr;
+    Unit* pBest = nullptr;
+    bool bestExplode = false;
+    float bestDist = 0.0f;
+    for (uint32 entry : { uint32(PB_TWINS_BUG_SCARAB), uint32(PB_TWINS_BUG_SCORPION) })
+    {
+        std::list<Creature*> bugs;
+        me->GetCreatureListWithEntryInGrid(bugs, entry, PB_TWINS_BUG_REACH);
+        for (Creature* pBug : bugs)
+        {
+            if (!pBug->IsAlive())
+                continue;
+            bool const explode = pBug->HasAura(PB_TWINS_EXPLODE_BUG);
+            if (!explode && !(pBug->HasAura(PB_TWINS_MUTATE_BUG) && pBug->IsInCombat()))
+                continue;
+            if (!IsValidHostileTarget(pBug) || !me->IsWithinLOSInMap(pBug))
+                continue;
+            float const dist = me->GetDistance(pBug, SizeFactor::None);
+            if (!pBest || (explode && !bestExplode) || (explode == bestExplode && dist < bestDist))
+            {
+                pBest = pBug;
+                bestExplode = explode;
+                bestDist = dist;
+            }
+        }
+    }
+    if (pBest)
+        reason = bestExplode ? "Explode bug (kill within 3 s)" : "Mutated bug";
+    return pBest;
+}
+
+// Explode bugs as ground danger: everyone steps out of their 15 yd and back to the same spot (user approved D).
+void PartyBotAI::AddTwinsDangers(std::vector<PartyBotGroundDanger>& dangers) const
+{
+    if (!IsTwinsPlan())
+        return;
+    for (uint32 entry : { uint32(PB_TWINS_BUG_SCARAB), uint32(PB_TWINS_BUG_SCORPION) })
+    {
+        std::list<Creature*> bugs;
+        me->GetCreatureListWithEntryInGrid(bugs, entry, PB_FIRE_SEARCH_RANGE);
+        for (Creature* pBug : bugs)
+            if (pBug->IsAlive())
+                if (SpellAuraHolder const* pHolder = pBug->GetSpellAuraHolder(PB_TWINS_EXPLODE_BUG))
+                {
+                    int32 const elapsed = pHolder->GetAuraMaxDuration() - pHolder->GetAuraDuration();
+                    int32 const left = std::max(0, int32(PB_TWINS_EXPLODE_DELAY_MS) - elapsed);
+                    dangers.push_back({ pBug->GetPositionX(), pBug->GetPositionY(), pBug->GetPositionZ(),
+                        PB_TWINS_EXPLODE_RADIUS + pBug->GetObjectBoundingRadius(), uint32(left), "Explode Bug", true });
+                }
+    }
+}
+
+// Warrior seat: Vek'nilash on its side = tank him on spot boss_x (brought back when he is on someone else; white hits only in
+// the last <ahead> s before the teleport); otherwise wait on spot war_wait_x and never touch Vek'lor (a bug hitting it: fought).
+bool PartyBotAI::UpdateTwinsWarrior(TwinsView const& view, uint8 seat)
+{
+    int8 const side = GetTwinsSeatSide(seat);
+    Creature* pNil = view.pMelee;
+    if (me->GetVictim() && me->GetVictim() == view.pCaster)
+        me->AttackStop(true);
+    bool const mine = pNil && pNil->IsInCombat() && view.meleeSide == side;
+    if (mine)
+    {
+        if (me->GetVictim() != pNil)
+            me->Attack(pNil, true);
+        Unit const* pHis = pNil->GetVictim();
+        if (pHis && pHis != me)
+        {
+            if (!m_twinsDrag)
+            {
+                m_twinsDrag = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): %s is on %s, goes to get him back (%.1f yd)", me->GetName(),
+                    side ? 'B' : 'A', pNil->GetName(), pHis->GetName(), me->GetDistance(pNil, SizeFactor::None));
+            }
+            if (!me->CanReachWithMeleeAutoAttack(pNil) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                me->GetMotionMaster()->MoveChase(pNil, 1.0f, 0.0f);
+            if (!me->IsNonMeleeSpellCasted(false))
+                UpdateInCombatAI_Warrior();
+            return true;
+        }
+        if (m_twinsDrag && pHis == me)
+        {
+            m_twinsDrag = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): has %s again, back to spot boss_%c", me->GetName(),
+                side ? 'B' : 'A', pNil->GetName(), side ? 'b' : 'a');
+            GoToRoleSpot();
+        }
+        if (m_holdPosition && !me->IsMoving())
+            ReturnToHoldSpot();
+        if (view.preTeleport)
+            return true; // user brief step 5: no threat abilities, keep tanking (white hits)
+        if (!me->IsNonMeleeSpellCasted(false))
+            UpdateInCombatAI_Warrior();
+        return true;
+    }
+    m_twinsDrag = false;
+    if (me->GetVictim() && me->GetVictim() == pNil)
+        me->AttackStop(true);
+    Unit* pBug = nullptr;
+    for (Unit* pAttacker : me->GetAttackers())
+        if (pAttacker->IsAlive() && pAttacker->GetTypeId() == TYPEID_UNIT && IsTwinsBugEntry(pAttacker->GetEntry()))
+            pBug = pAttacker;
+    if (pBug)
+    {
+        if (me->GetVictim() != pBug)
+            me->Attack(pBug, true);
+        if (!me->IsNonMeleeSpellCasted(false))
+            UpdateInCombatAI_Warrior();
+    }
+    else if (me->GetVictim())
+        me->AttackStop(true);
+    if (m_holdPosition && !me->IsMoving())
+        ReturnToHoldSpot();
+    return true;
+}
+
+// Warlock seat: Vek'lor on its side = Searing Pain on him from spot wl_x (Shadow Ward when it is ready, Life Tap at low mana);
+// off duty: full mana for the next teleport. Never Vek'nilash.
+bool PartyBotAI::UpdateTwinsWarlock(TwinsView const& view, uint8 seat)
+{
+    int8 const side = GetTwinsSeatSide(seat);
+    if (me->IsNonMeleeSpellCasted(false))
+        return true;
+    if (me->GetVictim() && me->GetVictim() == view.pMelee)
+        me->AttackStop(true);
+    SpellEntry const* pWard = m_spells.warlock.pShadowWard;
+    if (pWard && !me->HasAura(pWard->Id) && CanTryToCastSpell(me, pWard) && DoCastSpell(me, pWard) == SPELL_CAST_OK)
+        return true;
+    Creature* pLor = view.pCaster;
+    bool const mine = pLor && pLor->IsInCombat() && view.casterSide == side;
+    SpellEntry const* pTap = m_spells.warlock.pLifeTap;
+    float const mana = me->GetPowerPercent(POWER_MANA);
+    float const health = me->GetHealthPercent();
+    if (mine)
+    {
+        if (pTap && mana < 10.0f && health > 50.0f && CanTryToCastSpell(me, pTap) && DoCastSpell(me, pTap) == SPELL_CAST_OK)
+            return true;
+        SpellEntry const* pPain = m_spells.warlock.pSearingPain;
+        if (pPain && CanTryToCastSpell(pLor, pPain))
+        {
+            if (me->GetVictim() != pLor)
+                me->SetTargetGuid(pLor->GetObjectGuid());
+            if (DoCastSpell(pLor, pPain) == SPELL_CAST_OK)
+            {
+                if (m_twinsJobLogged != "pain")
+                {
+                    m_twinsJobLogged = "pain";
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %c): Searing Pain on %s (%.1f yd, he attacks %s, my threat %.0f)",
+                        me->GetName(), side ? 'B' : 'A', pLor->GetName(), me->GetDistance(pLor, SizeFactor::None),
+                        pLor->GetVictim() ? pLor->GetVictim()->GetName() : "nobody", pLor->GetThreatManager().getThreat(me));
+                }
+                return true;
+            }
+        }
+        else if (pPain && m_twinsJobLogged != "noreach")
+        {
+            m_twinsJobLogged = "noreach";
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %c): no Searing Pain on %s from its spot (%.1f yd, sight %s, mana %.0f%%)",
+                me->GetName(), side ? 'B' : 'A', pLor->GetName(), me->GetDistance(pLor, SizeFactor::None),
+                me->IsWithinLOSInMap(pLor) ? "yes" : "no", mana);
+        }
+    }
+    else
+    {
+        m_twinsJobLogged.clear();
+        if (pTap && mana < 95.0f && health > 60.0f && CanTryToCastSpell(me, pTap) && DoCastSpell(me, pTap) == SPELL_CAST_OK)
+            return true;
+    }
+    if (m_holdPosition && !me->IsMoving())
+        ReturnToHoldSpot();
+    return true;
+}
+
+// Healers (user brief + 2026-11-19 fix for the teleport threat): after a teleport the warrior Vek'lor attacks gets a Power Word:
+// Shield and PB_TWINS_FOCUS_HEALERS healers of that side (priests first) until a warlock tank has him; the warlock tank of that
+// side gets a shield too; before the teleport they top up the warrior on Vek'nilash (he gets Vek'lor). A focus healer with
+// PB_TWINS_FOCUS_THREAT_STOP threat on Vek'lor hands over. Otherwise the own side's tanks first; a side without living healers
+// is covered by the other side.
+bool PartyBotAI::UpdateTwinsHeal(TwinsView const& view)
+{
+    if (!view.fight || !me->IsInCombat() || IsPullWaiting() || HealHoldAtPull() || me->IsNonMeleeSpellCasted(false))
+        return false;
+    int8 const mySide = GetTwinsHealSide();
+    if (mySide < 0)
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    Creature* pLor = view.pCaster;
+    auto const reaches = [this](Unit const* pTarget)
+    {
+        return pTarget && pTarget->IsAlive() && me->IsWithinDist(pTarget, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pTarget);
+    };
+    // The warrior Vek'lor attacks (takeover not done yet), or before the teleport the warrior on Vek'nilash.
+    Player* pHolder = nullptr;
+    bool afterTeleport = false;
+    if (pLor && pLor->GetVictim() && pLor->GetVictim()->IsPlayer() && IsTwinsWarriorSeat(GetTwinsSeat(pLor->GetVictim()->ToPlayer())))
+    {
+        pHolder = pLor->GetVictim()->ToPlayer();
+        afterTeleport = true;
+    }
+    else if (view.teleportLeftMs && view.teleportLeftMs <= PB_TWINS_PRETOP_MS && view.meleeSide >= 0)
+        pHolder = GetTwinsSeatHolder(view.meleeSide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT);
+    int8 const holderSide = pHolder ? GetTwinsSeatSide(GetTwinsSeat(pHolder)) : int8(-1);
+
+    // Shield: a priest of Vek'lor's side shields the warrior he attacks and that side's warlock tank (no Weakened Soul).
+    if (afterTeleport && me->GetClass() == CLASS_PRIEST && m_spells.priest.pPowerWordShield && mySide == view.casterSide)
+    {
+        Player* pWarlock = GetTwinsSeatHolder(view.casterSide ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 1);
+        for (Player* pTarget : { pHolder, pWarlock })
+            if (reaches(pTarget) && !pTarget->HasAura(6788) /* Weakened Soul */ &&
+                CanTryToCastSpell(pTarget, m_spells.priest.pPowerWordShield) &&
+                DoCastSpell(pTarget, m_spells.priest.pPowerWordShield) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: Power Word: Shield on %s (%s after the teleport)", me->GetName(),
+                    pTarget->GetName(), pTarget == pHolder ? "warrior Vek'lor attacks" : "warlock tank");
+                return true;
+            }
+    }
+
+    // Focus healers of the holder's side: priests first, then by healer number; skipped: dead, out of reach, too much threat.
+    if (pHolder && holderSide == mySide && pHolder->GetHealthPercent() < 100.0f)
+    {
+        std::vector<std::pair<uint32, Player*>> healers;
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pAI->m_role == ROLE_HEALER && pMember->IsAlive() && pAI->GetTwinsHealSide() == mySide &&
+                        pMember->IsWithinDist(pHolder, HEAL_TARGET_RANGE) &&
+                        (!pLor || pLor->GetThreatManager().getThreat(pMember) < PB_TWINS_FOCUS_THREAT_STOP))
+                        healers.push_back({ (pMember->GetClass() == CLASS_PRIEST ? 0 : 100) + pAI->GetRoleNumber(), pMember });
+        std::sort(healers.begin(), healers.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        for (size_t i = 0; i < healers.size() && i < PB_TWINS_FOCUS_HEALERS; ++i)
+            if (healers[i].second == me && reaches(pHolder))
+            {
+                if (CastMainHeal(pHolder, GetHealNeed(pHolder)))
+                {
+                    if (m_twinsJobLogged != "focus")
+                    {
+                        m_twinsJobLogged = "focus";
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: focus heals %s (%s, %.0f%% health, my threat on Vek'lor %.0f)",
+                            me->GetName(), pHolder->GetName(), afterTeleport ? "Vek'lor on him" : "before the teleport",
+                            pHolder->GetHealthPercent(), pLor ? pLor->GetThreatManager().getThreat(me) : 0.0f);
+                    }
+                    return true;
+                }
+                break;
+            }
+    }
+    if (m_twinsJobLogged == "focus")
+        m_twinsJobLogged.clear();
+
+    // Own side's tanks first (warrior and warlock seat), lowest health below 95%; a side without living healers is covered.
+    bool otherSideHealer = false;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !otherSideHealer; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                otherSideHealer = pAI->m_role == ROLE_HEALER && pMember->IsAlive() && pAI->GetTwinsHealSide() == 1 - mySide;
+    std::vector<uint8> seats = { uint8(mySide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT), uint8(PB_TANK_SLOT_OT1 + 1 + mySide) };
+    if (!otherSideHealer)
+    {
+        seats.push_back(mySide ? PB_TANK_SLOT_MT : PB_TANK_SLOT_OT1);
+        seats.push_back(PB_TANK_SLOT_OT1 + 2 - mySide);
+    }
+    Player* pLowest = nullptr;
+    for (uint8 seat : seats)
+        if (Player* pTank = GetTwinsSeatHolder(seat))
+            if (reaches(pTank) && pTank->GetHealthPercent() < 95.0f &&
+               (!pLowest || pTank->GetHealthPercent() < pLowest->GetHealthPercent()))
+                pLowest = pTank;
+    return pLowest && CastMainHeal(pLowest, GetHealNeed(pLowest));
+}
+
+bool PartyBotAI::UpdateTwins()
+{
+    TwinsView view;
+    if (!me->IsAlive() || !GetTwinsView(view))
+    {
+        m_twinsDrag = false;
+        return false;
+    }
+    if (view.fight && m_twinsPullJob)
+    {
+        m_twinsPullJob = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: the emperors fight, pull walk over", me->GetName());
+    }
+    uint8 const seat = GetTwinsSeat(me);
+
+    // Spots: on every change of side / phase the bot walks to its new spot (also during the pull wait: melee to their side).
+    if (!m_prepareHold && !m_fireDodging && !m_twinsDrag && (view.fight || m_twinsPullJob || !m_roleSpotName.empty()))
+    {
+        std::string const want = GetRoleSpotName();
+        if (!want.empty() && want != m_roleSpotName && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), want.c_str()))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: spot %s -> %s (Vek'nilash side %c, Vek'lor side %c, teleport in %.1f s)",
+                me->GetName(), m_roleSpotName.empty() ? "none" : m_roleSpotName.c_str(), want.c_str(),
+                view.meleeSide == 1 ? 'b' : 'a', view.casterSide == 1 ? 'b' : 'a', view.teleportLeftMs / 1000.0f);
+            GoToRoleSpot();
+        }
+    }
+
+    // Hunter pets: only on a Mutated bug (user brief), otherwise back to the hunter.
+    if (me->GetClass() == CLASS_HUNTER)
+        if (Pet* pPet = me->GetPet())
+            if (pPet->IsAlive() && pPet->GetVictim() && !(pPet->GetVictim()->HasAura(PB_TWINS_MUTATE_BUG) &&
+                pPet->GetVictim()->GetTypeId() == TYPEID_UNIT && IsTwinsBugEntry(pPet->GetVictim()->GetEntry())))
+            {
+                pPet->AttackStop();
+                pPet->InterruptNonMeleeSpells(false);
+                if (CharmInfo* pCharm = pPet->GetCharmInfo())
+                {
+                    pCharm->SetIsCommandAttack(false);
+                    pCharm->SetCommandState(COMMAND_FOLLOW);
+                }
+            }
+
+    if (!view.fight || !me->IsInCombat())
+    {
+        // Before the pull: the warlock tanks keep Shadow Ward up once the pull walk starts (Demon Armor: their own buffs).
+        if (IsTwinsWarlockSeat(seat) && m_twinsPullJob && !me->IsNonMeleeSpellCasted(false))
+            if (SpellEntry const* pWard = m_spells.warlock.pShadowWard)
+                if (!me->HasAura(pWard->Id) && CanTryToCastSpell(me, pWard) && DoCastSpell(me, pWard) == SPELL_CAST_OK)
+                    return true;
+        return false;
+    }
+    if (IsTwinsWarriorSeat(seat) && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE && m_role == ROLE_TANK)
+        return UpdateTwinsWarrior(view, seat);
+    if (IsTwinsWarlockSeat(seat) && me->GetClass() == CLASS_WARLOCK)
+        return UpdateTwinsWarlock(view, seat);
+    if (seat != PB_TANK_SLOT_NONE && (m_role == ROLE_TANK || me->GetClass() == CLASS_WARLOCK))
+    {
+        // Backup on spot center: nothing until it covers a dead seat.
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (m_holdPosition && !me->IsMoving())
+            ReturnToHoldSpot();
+        return true;
+    }
+    if (m_role == ROLE_HEALER)
+        return UpdateTwinsHeal(view);
+    return false;
 }
