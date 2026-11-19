@@ -23,6 +23,7 @@
 #include "MotionMaster.h"
 #include "ObjectMgr.h"
 #include "PlayerBotMgr.h"
+#include "Totem.h"
 #include "Opcodes.h"
 #include "World.h"
 #include "WorldPacket.h"
@@ -158,6 +159,9 @@ static uint32 GetBestSupplyRank(PartyBotSupplyRank const (&ranks)[N], uint32 val
 static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_FIRST_AID_RANK_SKILL 75
 #define PB_SPELL_RECENTLY_BANDAGED 11196
+#define PB_SPELL_WILL_OF_THE_FORSAKEN 7744   // 2026-11-18 Nefarian (plan line fearcast): Undead break the boss's fear
+#define PB_SPELL_TREMOR_TOTEM 8143           // 2026-11-18 Nefarian (plan line fearcast): one per party
+#define PB_SPELL_EARTHBIND_TOTEM 2484        // 2026-11-19 Nefarian (plan line fearcast): the same shaman in phase 1
 #define PB_ITEM_BOTTOMLESS_BAG 14156          // 18 slots (no 32-slot bag in 1.12)
 #define PB_ITEM_HEALTHSTONE 19013            // 23: Major Healthstone (Improved Healthstone 2/2, the bot warlocks' talents)
 #define PB_ITEM_FIRE_PROTECTION 13457        // 23: Greater Fire Protection Potion
@@ -232,6 +236,48 @@ enum PartyBotSpells
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
+#define PB_NEF_MT_FETCH_LEASH 140.0f // sides plan phase 1: a free side tank fetches a drake on the MT (spot mt) this far
+#define PB_NEF_FRONT_HALF (70.0f * M_PI_F / 180.0f)  // fearcast plans: his front (Cleave, Shadow Flame 120 deg + margin)
+// 2026-11-19 (kill 12:30: 4 melee took 84 Tail Lashes standing at 120-125 deg; Tail Lash = rear cone 120 deg wide, so it hits from
+// 120 deg off his nose: the margin must be below 120, it was above).
+#define PB_NEF_REAR_FROM (112.0f * M_PI_F / 180.0f)  // fearcast plans: his tail (Tail Lash from 120 deg, 8 deg margin)
+#define PB_NEF_SIDE_LIMIT_MARGIN (2.0f * M_PI_F / 180.0f) // a bot in his front / tail steps to this far inside the limit
+// 2026-11-19 (user D: "casters spam AoE on the totems (useless); no AoE on totems; tanks just auto-attack a totem (no threat
+// logic); melee each a different totem at once; casters wand a different one each"): Nefarian's shaman call totems (boss_nefarian.cpp
+// npc_corrupted_totem: rooted, 200-2000 health, Avoidance 23198 = immune to area damage; Healing Stream heals him and his adds).
+#define PB_NEF_TOTEM_REACH_MELEE 40.0f   // free off-tanks: totems this close to their spot (their leash on a totem)
+// 2026-11-19 16:3x (user: "people running back between Nefarian and the totems"; 14:12 log: Fire Nova totems (14662, they delete
+// themselves at once) changed the totem list every 500 ms, each melee's place-in-group totem changed with it): melee take only
+// totems this close to their spot (the far ones are for casters, hunters, free off-tanks); Fire Nova totems are no totems here.
+#define PB_NEF_TOTEM_REACH_MELEE_NEAR 10.0f
+#define PB_NEF_TOTEM_REACH_CASTER 29.0f  // casters: totems this close (wand range 30)
+#define PB_NEF_TOTEM_REACH_HUNTER 35.0f  // hunters: totems this close
+static bool IsNefTotem(Unit const* pUnit)
+{
+    if (!pUnit || pUnit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    switch (pUnit->GetEntry())
+    {
+        case 14663: // Corrupted Stoneskin Totem VI
+        case 14664: // Corrupted Healing Stream Totem V
+        case 14666: // Corrupted Windfury Totem III
+            return true;
+        default:
+            return false;
+    }
+}
+static bool HasChainTargets(SpellEntry const* pSpellEntry)
+{
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+        if (pSpellEntry->Effect[i] && pSpellEntry->EffectChainTarget[i] > 1)
+            return true;
+    return false;
+}
+#define PB_NEF_SIDE_TANK_STAY 12.0f  // sides plan phase 1: a side tank with its drake on it stays this close to its spot (no walk back)
+#define PB_NEF_MELEE_SIDE_LEASH 30.0f // sides plan phase 1: melee step out at most this far from their side spot
+#define PB_NEF_MELEE_HEAL_REACH 35.0f // sides plan phase 1: ... and only to a drake this close to their side's raid spot (heal reach)
+#define PB_NEF_MELEE_LEASH 110.0f    // sides plan: phase 1 / 3 melee step out this far from their spot (the other side, constructs)
+#define PB_NEF_SIDE_TANK_LEASH 80.0f // sides plan phase 1: a tank nothing hits fetches loose adds this close to its spot (the room)
 #define PB_HIDE_REACHED 0.6f         // 2026-11-18: a hider stands this close to its hide point (stacked on it; path end tolerance)
 #define PB_STUN_COVER_THREAT_PCT 0.9f // 2026-11-18: the Time Lapse cover tank hits only below this share of the MT's threat
 #define PB_LEVER_MT_WAIT_MS 60000           // 2026-11-17: the lever rogue waits this long for the MT on spot mtpull / a tank to take him
@@ -490,10 +536,44 @@ bool PartyBotAI::ShouldAutoRevive() const
 
 static Creature* FindWorldBossNear(WorldObject const* pObj, float range);
 
+#define PB_SCORCH_FINISH_HP 1500     // mage Scorch only on a target with less health (finishing hit)
+#define PB_CORRUPTION_MIN_HP 8000    // warlock instant Corruption on targets with this much health or more
+#define PB_EVISCERATE_EARLY_HP 8000  // rogue Eviscerate from 3 points on non-boss targets under this health
+#define PB_RESIST_SKIP 300 // mages skip a school the creature resists this much (Nefarian drakonids: 400 in their colour)
+
 bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpellEntry) const
 {
     if (!CombatBotBaseAI::CanTryToCastSpell(pTarget, pSpellEntry))
         return false;
+
+    // 2026-11-18 20:xx (user, try 11: Berserker Rage at his fear cast start): the tank with that job starts no other global-cooldown
+    // spell during the 1.5 s cast (IsFearGcdHeld).
+    if (IsFearGcdHeld(pSpellEntry))
+        return false;
+
+    // 2026-11-19 10:31 (bowoff plans: a hunter in a 3 s Aimed Shot does not think until the cast ends and missed the bow-off
+    // window; its Rhok'delar broke): no cast-time or channeled hunter spell within PB_BOWOFF_NO_CAST_MS of his class call.
+    if (me->GetClass() == CLASS_HUNTER && (pSpellEntry->GetCastTime(me) > 0 || pSpellEntry->IsChanneledSpell()) && !m_phase2Guid.IsEmpty() &&
+        HasActiveBossProfile(m_leaderGuid))
+    {
+        uint32 const before = GetBossExtras(m_leaderGuid).bowOffBeforeMs;
+        if (before)
+            if (Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid))
+                if (pBoss->IsAlive() && pBoss->AI())
+                    if (uint32 const left = pBoss->AI()->GetData(77001)) // PB_NEF_DATA_CLASS_CALL_MS
+                        if (left - 1 <= before + 3500)
+                            return false;
+    }
+
+    // 2026-11-18 18:1x (user, Nefarian try 6: "side B mages cast fire/arcane on Blue drakes (frost resist)"; Blue resists frost,
+    // Bronze arcane, 400 each): a mage casts no damaging spell of a school the creature resists PB_RESIST_SKIP or more; the
+    // rotation goes on to the next spell (Fireball).
+    if (me->GetClass() == CLASS_MAGE && pTarget && pTarget != me && pTarget->GetTypeId() == TYPEID_UNIT && !pSpellEntry->IsPositiveSpell())
+    {
+        SpellSchoolMask const mask = pSpellEntry->GetSpellSchoolMask();
+        if (mask != SPELL_SCHOOL_MASK_NORMAL && pTarget->GetResistance(GetFirstSchoolInMask(mask)) >= PB_RESIST_SKIP)
+            return false;
+    }
 
     // 20b: no damaging area spells on or beside a boss unless "aoe on" (forced): Arcane Explosion and
     // co. on whelps next to Broodlord pulled him off the tanks. Tanks keep their shouts; heals stay.
@@ -518,6 +598,12 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
 
     // B7 hunter stepping back: only instant spells (a cast would stop the walk).
     if ((pSpellEntry->IsChanneledSpell() || pSpellEntry->GetCastTime(me) > 0) && IsSteppingBack())
+        return false;
+
+    // 2026-11-19 (user D): no area or chain spell aimed at one of Nefarian's corrupted totems (immune to area damage). Self-centred
+    // spells (Whirlwind, Arcane Explosion, Consecration) count as aimed at the caster's target.
+    if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) &&
+        IsNefTotem(pTarget && pTarget != me ? pTarget : me->GetVictim()))
         return false;
 
     if (pSpellEntry->IsAreaOfEffectSpell() && !pSpellEntry->IsPositiveSpell() && !IsInDuel())
@@ -586,6 +672,16 @@ bool PartyBotAI::CanUseCrowdControl(SpellEntry const* pSpellEntry, Unit* pTarget
 {
     if (IsInDuel())
         return true;
+
+    // 2026-11-18 19:0x (Nefarian try 9: mages' stock auto-Polymorph on drakes made the melee leave their drake mid-kill, 5 times a
+    // minute per melee): no crowd control on side adds or gather adds of a sides plan (they are killed in the kill order).
+    if (pTarget->GetTypeId() == TYPEID_UNIT && HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        Creature const* pAdd = static_cast<Creature const*>(pTarget);
+        if (m_planCache.sidesOn && (IsSideSpawned(pAdd) || pAdd->GetEntry() == m_planCache.gatherEntry))
+            return false;
+    }
 
     if (pSpellEntry->HasAuraInterruptFlag(AURA_INTERRUPT_DAMAGE_CANCELS) &&
         AreOthersOnSameTarget(pTarget->GetObjectGuid()))
@@ -819,7 +915,7 @@ bool PartyBotAI::WalkIntoRange(Unit* pTarget, float range, char const* tag, char
     }
     if (me->GetStandState() != UNIT_STAND_STATE_STAND)
         me->SetStandState(UNIT_STAND_STATE_STAND);
-    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
     return true;
 }
 
@@ -827,6 +923,14 @@ SpellEntry const* PartyBotAI::GetRangedWeaponSpell()
 {
     if (me->GetClass() == CLASS_HUNTER) // Auto Shot
         return nullptr;
+    // 2026-11-18 (user, Nefarian try 4: "tanks still shoot drakes at melee range"): plan line noshoot = tanks never shoot, no
+    // ranged pull either (every shot and pull path asks for this spell).
+    if (m_role == ROLE_TANK && HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        if (m_planCache.tankNoShoot)
+            return nullptr;
+    }
 
     Item* pWeapon = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
     ItemPrototype const* pProto = pWeapon ? pWeapon->GetProto() : nullptr;
@@ -1549,14 +1653,17 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // stands up after PB_THREAT_FEIGN_MS and fights on (10:32 test: they lay there for the whole fight).
     // 25 (user 2026-11-15): the Feign Death loop's Frost Trap goes down while the hunter is out of combat
     // (feigned): traps cannot be laid in combat.
-    if (m_feignTrapPending && me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && me->GetClass() == CLASS_HUNTER)
+    // 2026-11-18 19:1x (Nefarian try 9: 6 of 18 traps cast while still in combat, result 0 = affecting combat; Feign Death
+    // resisted): the trap goes down only once Feign Death dropped the combat; still in combat = keep waiting while feigned.
+    if (m_feignTrapPending && me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && me->GetClass() == CLASS_HUNTER && !me->IsInCombat())
     {
         m_feignTrapPending = false;
         SpellCastResult const result = m_spells.hunter.pFrostTrap ? me->CastSpell(me, m_spells.hunter.pFrostTrap, false) :
             SPELL_FAILED_UNKNOWN;
         if (result == SPELL_CAST_OK)
             CountFightCast(m_spells.hunter.pFrostTrap->Id);
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Hunter] %s: Frost Trap while feigned: %s (result %u)", me->GetName(),
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, m_nefTrapJob ? "[Trap] %s: Frost Trap while feigned: %s (result %u)" :
+            "[Hunter] %s: Frost Trap while feigned: %s (result %u)", me->GetName(),
             result == SPELL_CAST_OK ? "laid" : "failed", uint32(result));
     }
     if (m_threatFeignTime && WorldTimer::getMSTimeDiffToNow(m_threatFeignTime) >= PB_THREAT_FEIGN_MS)
@@ -1571,6 +1678,22 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     if (me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
+        // 2026-11-18 Nefarian (user D3, plan lines fearcast / calliceblock): feared: Undead use Will of the Forsaken, nothing
+        // else breaks the fear (no trinket); mages keep Ice Block for the mage call in every crowd control.
+        if (HasActiveBossProfile(m_leaderGuid))
+        {
+            RefreshPlanCache();
+            if (m_planCache.fearSpell && me->HasUnitState(UNIT_STATE_FLEEING))
+            {
+                if (SpellEntry const* pWill = me->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN) ?
+                    sSpellMgr.GetSpellEntry(PB_SPELL_WILL_OF_THE_FORSAKEN) : nullptr)
+                    if (me->IsSpellReady(pWill) && me->CastSpell(me, pWill, false) == SPELL_CAST_OK)
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Will of the Forsaken", me->GetName());
+                return;
+            }
+            if (m_planCache.callIceBlockAura && me->GetClass() == CLASS_MAGE)
+                return;
+        }
         BreakCrowdControlEffects();
         return;
     }
@@ -1591,6 +1714,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         }
         else
         {
+            // 2026-11-19 19:2x: a combat resurrection (Rebirth) is accepted at once.
+            if (me->IsRessurectRequested())
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: accepts the resurrection", me->GetName());
+                me->ResurrectUsingRequestData();
+                return;
+            }
             if (ShouldAutoRevive())
             {
                 me->ResurrectPlayer(0.5f);
@@ -1664,6 +1794,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
     UpdateBombWalk();
+
+    // 2026-11-18 Nefarian plan lines: phase spots, class calls, mind-control polymorph, fear prep, gather.
+    if (UpdateNefarian())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -1929,7 +2063,24 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     bool spotPullOnSpot = false, spotTanksOnSpot = false;
     uint32 spotSwapEvery = 0;
     GetBossSpotRules(m_leaderGuid, spotPullOnSpot, spotTanksOnSpot, spotSwapEvery);
-    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" && !spotTanksOnSpot)
+    // 2026-11-18 20:4x (user, Nefarian 20:39 try: "tank facing nefarian towards nowhere instead of balcony"; at his landing OT1 Pin
+    // had his aggro, took spot mt and sent the MT to Pin's phase 1 spot sideb_tank 110 yd away, the MT got stuck 37 yd off spot mt
+    // and he faced away from the balcony; the same swap would hit every Roar that OT1 covers): on plans with sides (Nefarian:
+    // taunt immune, the MT gets him back by threat, OT1 holds back at 90% of the MT) the tank on spot mt keeps it while it lives;
+    // only a dead MT's spot is taken over.
+    bool keepMtSpot = false;
+    if (m_role == ROLE_TANK && HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        if (m_planCache.sidesOn)
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* gitr = pGroup->GetFirstMember(); gitr != nullptr; gitr = gitr->next())
+                    if (Player* pOther = gitr->getSource())
+                        if (PartyBotAI const* pOtherAI = dynamic_cast<PartyBotAI const*>(pOther->AI()))
+                            if (pOther != me && pOther->IsAlive() && pOtherAI->m_role == ROLE_TANK && pOtherAI->m_roleSpotName == "mt")
+                                keepMtSpot = true;
+    }
+    if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" && !spotTanksOnSpot && !keepMtSpot)
         for (auto const pAttacker : me->GetAttackers())
             if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
             {
@@ -1959,6 +2110,20 @@ void PartyBotAI::UpdateAI(uint32 const diff)
 
     UpdateHomeSpot(false);
 
+    // 2026-11-18 18:4x (Nefarian try 8: melee walked 25-35 s each back to their spot after every kill before taking the next
+    // drake): melee on a long-leash spot (sides plan, phase 1 / 3) take the next add before the walk back.
+    if (m_holdPosition && m_role == ROLE_MELEE_DPS && m_roleSpotLeash && me->IsInCombat() &&
+       (!me->GetVictim() || !me->GetVictim()->IsAlive()) && HasActiveBossProfile(m_leaderGuid) && (IsSidePhase() || IsGatherPhase()))
+    {
+        char const* why = "";
+        if (Unit* pNext = GetNefAddTarget(why))
+            if (pNext->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= (IsSidePhase() ? PB_NEF_MELEE_SIDE_LEASH : PB_NEF_MELEE_LEASH))
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Target] %s: next %s (%s), no walk back to its spot", me->GetName(),
+                    GetLogName(pNext).c_str(), why);
+                AttackStart(pNext);
+            }
+    }
     // Holding position: getting back to the spot comes before role duty. 26: a fighting tank keeps its instant
     // attacks and taunts while it walks its enemies back (they follow it in melee reach).
     if (m_holdPosition && ReturnToHoldSpot() && !(m_role == ROLE_TANK && me->IsInCombat()))
@@ -2562,6 +2727,7 @@ struct PartyBotFightRecord
     uint32 lastEvalMs = 0;
     ObjectGuid bossGuid;                         // first world boss seen fighting
     std::string bossName;
+    bool bossStandIn = false;                    // bossGuid is a plan "ignore" creature until a real boss fights
     std::vector<PartyBotFightLine> removedLines; // bots removed during the fight
     std::map<std::string, uint64> removedTaken;
     uint64 removedDamage = 0;
@@ -2578,6 +2744,10 @@ struct PartyBotFightRecord
     // 2026-11-17 (user Chromaggus: a mutation = dispel failure in the report): the plan's afflictions per member (aura -> since t)
     std::map<ObjectGuid, std::map<uint32, uint32>> recAfflict;
     std::set<ObjectGuid> recMutated;
+    // 2026-11-19 (user E): Nefarian out of his place toward the edge or to the side (UpdateNefPlace)
+    bool nefPlaceSeen = false;
+    uint32 nefPlaceLeft = 0, nefPlaceOffMs = 0;
+    float nefPlaceMaxYd = 0.0f;
 };
 
 static std::mutex s_fightMutex;
@@ -3146,13 +3316,30 @@ void PartyBotAI::EvaluateFight(PartyBotFightRecord& rec, uint32 now)
         return;
     }
 
-    if (rec.bossGuid.IsEmpty())
+    if (rec.bossGuid.IsEmpty() || rec.bossStandIn)
         if (Creature* pBoss = FindWorldBossNear(me, 100.0f))
             if (pBoss->IsInCombat())
             {
                 rec.bossGuid = pBoss->GetObjectGuid();
                 rec.bossName = pBoss->GetName();
+                rec.bossStandIn = false;
             }
+    // 2026-11-18 15:4x (Nefarian try 3: phase 1 has no fightable boss, nothing was recorded): a plan's ignored creature in combat
+    // (Nefarius) stands in as the recorded boss until a real one fights (Nefarian).
+    if (rec.bossGuid.IsEmpty())
+    {
+        PartyBotBossProfile profile;
+        if (GetActiveBossProfile(m_leaderGuid, profile))
+            for (uint32 entry : profile.extras.ignoreEntries)
+                if (Creature* pStandIn = me->FindNearestCreature(entry, 150.0f, true))
+                    if (pStandIn->IsInCombat())
+                    {
+                        rec.bossGuid = pStandIn->GetObjectGuid();
+                        rec.bossName = pStandIn->GetName();
+                        rec.bossStandIn = true;
+                        break;
+                    }
+    }
 
     if (fighting)
     {
@@ -3217,6 +3404,9 @@ void PartyBotAI::WriteFightReport(PartyBotFightRecord& rec, char const* why, uin
         sourceText += (i ? ", " : "") + sources[i].second + ' ' + FormatFightAmount(sources[i].first);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u damage taken %s: %s", rec.id, FormatFightAmount(takenTotal).c_str(),
         sourceText.empty() ? "none" : sourceText.c_str());
+    if (rec.nefPlaceSeen)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u Nefarian's place (his landing point): left it %ux (toward the edge or to the side, max %.1f yd "
+            "off, %u s off in all)", rec.id, rec.nefPlaceLeft, rec.nefPlaceMaxYd, rec.nefPlaceOffMs / IN_MILLISECONDS);
     for (PartyBotFightLine const& line : lines)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u %s", rec.id, line.text.c_str());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fight] #%u end of report", rec.id);
@@ -3877,7 +4067,7 @@ bool PartyBotAI::UpdateGroundFire()
         bestX, bestY, m_holdPosition ? ", leaves its spot" : "",
         roleKept ? "" : (m_role == ROLE_HEALER ? ", no spot with all tanks in heal range" :
                          m_role == ROLE_RANGE_DPS ? ", no spot in range of its target" : ""));
-    me->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    me->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, PathMoveFlags(bestX, bestY, bestZ));
     m_fireDodging = true;
     m_fireDodgeTime = WorldTimer::getMSTime();
     return true;
@@ -3885,6 +4075,31 @@ bool PartyBotAI::UpdateGroundFire()
 
 // Ranged damage dealers and healers do not chase (move to range or sight) while enemy ground fire
 // is within PB_FIRE_NO_CHASE_RANGE: a chase walked them back into the fire they had just left.
+// 2026-11-18 (Nefarian): a world boss immune to every school (Nefarius behind his Barrier in phase 1) or invisible (Nefarius in
+// phase 2) is no boss to fight: burst, threat cap, low HP and the other boss rules look at the boss that fights.
+static bool IsUnfightableBoss(Creature const* pCreature)
+{
+    if (pCreature->GetVisibility() == VISIBILITY_OFF)
+        return true;
+    for (Aura const* pAura : pCreature->GetAurasByType(SPELL_AURA_SCHOOL_IMMUNITY))
+        if ((pAura->GetMiscValue() & SPELL_SCHOOL_MASK_ALL) == SPELL_SCHOOL_MASK_ALL)
+            return true;
+    return false;
+}
+
+// 2026-11-18 (plan line nodispel): a harmful aura of the mask's dispel types on pTarget that is not in the skip list.
+bool PartyBotAI::HasDispellableAuraBesides(Unit const* pTarget, uint32 mask, std::vector<uint32> const& skip)
+{
+    for (auto const& aura : pTarget->GetSpellAuraHolderMap())
+    {
+        SpellAuraHolder const* pHolder = aura.second;
+        if (!pHolder->IsPositive() && ((1 << pHolder->GetSpellProto()->Dispel) & mask) &&
+            std::find(skip.begin(), skip.end(), pHolder->GetId()) == skip.end())
+            return true;
+    }
+    return false;
+}
+
 // Nearest live world boss (rank 3) within range of pObj, or nullptr.
 static Creature* FindWorldBossNear(WorldObject const* pObj, float range)
 {
@@ -3895,7 +4110,7 @@ static Creature* FindWorldBossNear(WorldObject const* pObj, float range)
     Creature* pBest = nullptr;
     for (Unit* pUnit : units)
         if (Creature* pCreature = pUnit->ToCreature())
-            if (pCreature->IsAlive() && pCreature->IsWorldBoss() &&
+            if (pCreature->IsAlive() && pCreature->IsWorldBoss() && !IsUnfightableBoss(pCreature) &&
                 (!pBest || pObj->GetDistance(pCreature, SizeFactor::None) < pObj->GetDistance(pBest, SizeFactor::None)))
                 pBest = pCreature;
     return pBest;
@@ -4323,7 +4538,15 @@ bool PartyBotAI::UpdateSurvival()
 
     // 23: Greater Fire Protection Potion in a boss fight when the consumables are on (its shield gone).
     // 28 stage 4: with a burst line, tanks keep it for the burst (UpdateBurstPrep; Flame Buffet ate it in seconds).
-    if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) &&
+    // 2026-11-18 18:3x (pass 1: potions share one 2 min cooldown; the pull's fire protection potion blocked the mana potion the
+    // user wants at 40% in phase 1): on plans with manarune, mana users drink no fire protection potion.
+    bool manaKeepsPotion = false;
+    if (me->GetPowerType() == POWER_MANA && HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        manaKeepsPotion = m_planCache.manaRunePct != 0;
+    }
+    if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && !manaKeepsPotion &&
         HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
         UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
@@ -4333,7 +4556,7 @@ bool PartyBotAI::UpdateSurvival()
     // Mana users: the mage's own gem first, then a mana potion. Not in Bear/Cat Form (rage/energy:
     // mana is useless there and the potion cooldown would block a healing potion).
     if (me->GetPowerType() == POWER_MANA &&
-       ((me->GetClass() == CLASS_MAGE && UseManaGem()) || UseManaPotion()))
+       ((me->GetClass() == CLASS_MAGE && UseManaGem()) || UseManaPotion() || UseManaRune()))
     {
         return true;
     }
@@ -4494,6 +4717,31 @@ uint8 PartyBotAI::GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId)
 
 // Flask (Titans: tanks + melee; Distilled Wisdom: hunters, casters, healers), used by UpdateConsumes; a buff
 // already on is skipped. User rules 2026-11-16: no elixirs (stat buffs); flasks and patch 1.6 potions only.
+// 2026-11-19 19:4x (user: "they use ONLY flask, no other elixirs or other stuff ... consumes that exist in 1.6 and before"): by
+// role also the elixirs and food below (item_template patch 0-1 = 1.2-1.3; Mageblood Potion 1.7 and Elixir of Greater Firepower
+// 1.10 left out). Food only out of combat, standing (UpdateConsumes).
+static std::vector<uint32> GetRoleElixirs(uint8 role, uint8 cls)
+{
+    if (role == ROLE_TANK)    // Mongoose, Superior Defense, Fortitude, Giants, Winterfall Firewater, Grilled Squid
+        return { 13452, 13445, 3825, 9206, 12820, 13928 };
+    if (role == ROLE_MELEE_DPS) // Mongoose, Giants, Winterfall Firewater, Grilled Squid
+        return { 13452, 9206, 12820, 13928 };
+    if (role == ROLE_HEALER)  // Fortitude, Nightfin Soup
+        return { 3825, 13931 };
+    if (cls == CLASS_HUNTER)  // Mongoose, Grilled Squid
+        return { 13452, 13928 };
+    if (cls == CLASS_MAGE)    // Greater Arcane Elixir, Elixir of Frost Power, Runn Tum Tuber Surprise
+        return { 13454, 17708, 18254 };
+    if (cls == CLASS_WARLOCK) // Greater Arcane Elixir, Elixir of Shadow Power, Runn Tum Tuber Surprise
+        return { 13454, 9264, 18254 };
+    return { 13454, 18254 };
+}
+
+static bool IsFoodItem(ItemPrototype const* pProto)
+{
+    return pProto && (pProto->Spells[0].SpellCategory == 11 || pProto->Spells[0].SpellCategory == 59);
+}
+
 void PartyBotAI::QueueConsumes(char const* why)
 {
     uint8 const mode = GetConsumeMode(m_leaderGuid, me->GetMapId());
@@ -4503,6 +4751,9 @@ void PartyBotAI::QueueConsumes(char const* why)
     bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS;
     if (mode == PB_CONSUMES_FULL)
         m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : PB_ITEM_FLASK_WISDOM);
+    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass()))
+        if (sObjectMgr.GetItemPrototype(itemId))
+            m_consumeQueue.push_back(itemId);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -4511,9 +4762,13 @@ void PartyBotAI::QueueConsumes(char const* why)
 void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
-    for (uint32 itemId : { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FIRE_PROTECTION, PB_ITEM_SHADOW_PROTECTION })
+    std::vector<uint32> items = { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FIRE_PROTECTION, PB_ITEM_SHADOW_PROTECTION };
+    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass()))
+        items.push_back(itemId);
+    for (uint32 itemId : items)
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
-            me->RemoveAurasDueToSpell(pProto->Spells[0].SpellId);
+            if (!IsFoodItem(pProto))
+                me->RemoveAurasDueToSpell(pProto->Spells[0].SpellId);
 }
 
 // One queued consumable per update (not while casting); true when one was used.
@@ -4523,11 +4778,14 @@ bool PartyBotAI::UpdateConsumes()
         return false;
     uint32 const itemId = m_consumeQueue.front();
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
-    if (!pProto || me->HasAura(pProto->Spells[0].SpellId))
+    if (!pProto || me->HasAura(pProto->Spells[0].SpellId) || (IsFoodItem(pProto) && me->IsInCombat()))
     {
         m_consumeQueue.erase(m_consumeQueue.begin());
         return false;
     }
+    // Food: eaten standing still (moving cancels it); the rest of the queue waits meanwhile.
+    if (IsFoodItem(pProto) && (me->IsMoving() || me->HasAuraType(SPELL_AURA_MOD_REGEN)))
+        return false;
     if (!UseSupplyItem(itemId, "raid consumables"))
         return false; // shared cooldown: next update
     m_consumeQueue.erase(m_consumeQueue.begin());
@@ -4553,6 +4811,46 @@ bool PartyBotAI::UseManaPotion()
         return false;
 
     return UseSupplyItem(itemId, "mana");
+}
+
+// 2026-11-18 17:2x (user, Nefarian try 4: "mana potion + rune on cooldown when below 40% mana"): plan line manarune <pct>: in a
+// fight at or below pct mana a Demonic Rune (own 3 min cooldown, not the potions'), only with PB_MANA_RUNE_HEALTH_PCT+ health
+// (it costs 600-1000 health).
+#define PB_ITEM_DEMONIC_RUNE 12662
+#define PB_MANA_RUNE_HEALTH_PCT 50.0f
+#define PB_NEF_BREATH_MIN_GAP_MS 18000      // manarune: his breath (Shadow Flame) comes 18-25 s after the last (boss_nefarian.cpp)
+#define PB_NEF_RUNE_GUARD_MS 5000           // manarune: no Demonic Rune in the 5 s before his earliest breath or fear (user)
+#define PB_NEF_RUNE_HEALTH_PCT 70.0f        // manarune after he landed: only above this health (user)
+bool PartyBotAI::UseManaRune()
+{
+    if (!me->IsInCombat() || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    uint8 const pct = m_planCache.manaRunePct;
+    if (!pct || me->GetPowerPercent(POWER_MANA) > float(pct) || me->GetHealthPercent() < PB_MANA_RUNE_HEALTH_PCT)
+        return false;
+    // 2026-11-18 20:xx (user, try 11: "Demonic Rune only right after a Shadow Flame and above 70% HP, never in the 5 s before a breath
+    // or Roar"): once the phase 2 boss landed, only after his last breath (plan burst spell) landed and up to 5 s before his earliest
+    // next one, with more than 70% health, and not from 5 s before his earliest fear (fearcast first/every) until he casts it.
+    // Before he lands (phase 1): unchanged.
+    if (m_nefLandMs && !m_phase2Guid.IsEmpty())
+    {
+        uint32 const now = WorldTimer::getMSTime();
+        if (me->GetHealthPercent() <= PB_NEF_RUNE_HEALTH_PCT || !m_nefFlameStartMs ||
+            int32(now - m_nefFlameEndMs) < 0 || WorldTimer::getMSTimeDiff(m_nefFlameStartMs, now) + PB_NEF_RUNE_GUARD_MS >= PB_NEF_BREATH_MIN_GAP_MS)
+            return false;
+        if (m_planCache.fearSpell)
+        {
+            uint32 const last = m_nefFearCastMs ? m_nefFearCastMs : m_nefLandMs;
+            uint32 const wait = (m_nefFearCastMs ? m_planCache.fearEvery : m_planCache.fearFirst) * IN_MILLISECONDS;
+            if (WorldTimer::getMSTimeDiff(last, now) + PB_NEF_RUNE_GUARD_MS >= wait)
+                return false;
+        }
+        char why[64];
+        snprintf(why, sizeof(why), "mana rune, %.1f s after his breath", WorldTimer::getMSTimeDiff(m_nefFlameStartMs, now) / 1000.0f);
+        return UseSupplyItem(PB_ITEM_DEMONIC_RUNE, why);
+    }
+    return UseSupplyItem(PB_ITEM_DEMONIC_RUNE, "mana rune");
 }
 
 // Bandage rules (in combat, checked by UpdateSurvival): nobody attacks the bot, no Recently
@@ -4772,6 +5070,45 @@ void PartyBotAI::SetHoldSpotHere()
 }
 
 // Returns true while the bot is walking back to its held spot.
+#define PB_HOLD_RETRY_MS 5000      // boss plans: after no progress to a saved spot, walk again after this
+#define PB_DISPEL_WALK_YD 24.0f     // plan dispel walk: stops this far from the tank (Dispel Magic 30 yd)
+#define PB_DISPEL_WALK_MS 10000     // plan dispel walk: spot return paused this long at most
+// 2026-11-19 16:3x (user: "fix zig zag ... everyone trying to get to the entrance of the side A room zig-zags"): bot walks used the
+// core's smooth path (short steps along the navigation mesh, PathFinder findSmoothPath), which bends back and forth through
+// doorways. While a boss plan is on (raid floors) bots walk the straight path (corner to corner, each corner's height checked,
+// findStraightPath). Other walks (open world, slopes) unchanged.
+uint32 PartyBotAI::PathMoveFlags() const
+{
+    return MOVE_PATHFINDING | MOVE_RUN_MODE | (HasActiveBossProfile(m_leaderGuid) ? MOVE_STRAIGHT_PATH : 0);
+}
+
+// 2026-11-19 19:4x (user: "the zig zag in side A ... there is stuff hidden they have to go around"; 19:17 fight: side A melee walked
+// 65 yd for the 26 yd walk from their raid spot to their tank spot, first east around something between the spots, then back
+// west): while a boss plan is on, a walk of up to PB_STRAIGHT_WALK_MAX yd with clear sight (vmaps, game objects) and floor under
+// the line every 2 yd goes straight (no path finding); otherwise the path as before.
+#define PB_STRAIGHT_WALK_MAX 60.0f
+uint32 PartyBotAI::PathMoveFlags(float x, float y, float z) const
+{
+    uint32 const flags = PathMoveFlags();
+    if (!HasActiveBossProfile(m_leaderGuid))
+        return flags;
+    float const sz = me->GetPositionZ();
+    float const dist = me->GetDistance2d(x, y);
+    if (dist > PB_STRAIGHT_WALK_MAX || std::fabs(z - sz) > 2.0f || !me->IsWithinLOS(x, y, z))
+        return flags;
+    for (float d = 2.0f; d < dist; d += 2.0f)
+    {
+        float const t = d / dist;
+        float const px = me->GetPositionX() + (x - me->GetPositionX()) * t;
+        float const py = me->GetPositionY() + (y - me->GetPositionY()) * t;
+        float const pz = sz + (z - sz) * t;
+        float const h = me->GetMap()->GetHeight(px, py, pz + 2.0f);
+        if (h <= INVALID_HEIGHT || std::fabs(h - pz) > 1.5f)
+            return flags;
+    }
+    return MOVE_RUN_MODE;
+}
+
 bool PartyBotAI::ReturnToHoldSpot()
 {
     // F6: the spot burns (or fire is about to land on it): wait beside it.
@@ -4786,6 +5123,29 @@ bool PartyBotAI::ReturnToHoldSpot()
         return false;
     }
 
+    // 2026-11-18 21:0x: a plan dispel walk to a tank (CastPlanDispel) pauses the return while the tank still has a plan aura.
+    if (!m_dispelWalkGuid.IsEmpty())
+    {
+        Player const* pTank = ObjectAccessor::FindPlayer(m_dispelWalkGuid);
+        bool still = pTank && pTank->IsAlive() && WorldTimer::getMSTimeDiff(m_dispelWalkMs, WorldTimer::getMSTime()) < PB_DISPEL_WALK_MS;
+        if (still)
+        {
+            still = false;
+            for (uint32 aura : GetBossExtras(m_leaderGuid).dispelOrder)
+                still = still || pTank->HasAura(aura);
+        }
+        if (still)
+            return false;
+        m_dispelWalkGuid.Clear();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Dispel] %s: dispel walk over, back to its spot", me->GetName());
+    }
+    // 2026-11-19: after "no progress to spot" the bot fights from where it is until the retry time, then walks again.
+    if (m_holdRetryMs)
+    {
+        if (int32(WorldTimer::getMSTime() - m_holdRetryMs) < 0)
+            return false;
+        m_holdRetryMs = 0;
+    }
     float const distance = me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None);
     // 20b melee leash: off the spot while its target stays near the spot (UpdateMeleeLeash steps out).
     if (distance > PB_HOLD_SPOT_TOLERANCE && IsLeashTargetNear())
@@ -4826,6 +5186,23 @@ bool PartyBotAI::ReturnToHoldSpot()
         m_returnBestDistance = distance;
         m_returnProgressTime = WorldTimer::getMSTime();
     }
+    else if (WorldTimer::getMSTimeDiffToNow(m_returnProgressTime) > PB_HOLD_NO_PROGRESS_TIMEOUT &&
+             !m_roleSpotName.empty() && HasActiveBossProfile(m_leaderGuid))
+    {
+        // 2026-11-19 (user, kill 09:34: "they do not go back to their saved spots after fear"; 09:28:00 healer Be: no progress for
+        // a while (druid call), the old rule made the place in front of Nefarian its spot for the rest of the fight): a saved
+        // plan spot is never replaced: the bot does its duty from here for PB_HOLD_RETRY_MS, then walks to its spot again.
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: no progress to spot %s (%.1f yd away), fights from here, tries again in %u s",
+            me->GetName(), m_roleSpotName.c_str(), distance, PB_HOLD_RETRY_MS / IN_MILLISECONDS);
+        m_returningToHoldSpot = false;
+        m_holdRetryMs = WorldTimer::getMSTime() + PB_HOLD_RETRY_MS;
+        if (!m_holdRetryMs)
+            m_holdRetryMs = 1;
+        me->StopMoving();
+        me->GetMotionMaster()->Clear(false, true);
+        me->GetMotionMaster()->MoveIdle();
+        return false;
+    }
     else if (WorldTimer::getMSTimeDiffToNow(m_returnProgressTime) > PB_HOLD_NO_PROGRESS_TIMEOUT)
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Brain] %s: cannot reach spot (%.1f yd away), holding here", me->GetName(), distance);
@@ -4839,7 +5216,7 @@ bool PartyBotAI::ReturnToHoldSpot()
 
     if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
     {
-        me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, MOVE_PATHFINDING | MOVE_RUN_MODE);
+        me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, PathMoveFlags(m_holdX, m_holdY, m_holdZ));
     }
 
     return true;
@@ -5615,6 +5992,19 @@ std::string PartyBotAI::GetTankSlotName(uint8 slot)
     return "none";
 }
 
+// 2026-11-19 14:5x (wipes 14:41 + 14:44: Nefarius mind-controlled a side A tank; while charmed the player's AI is the core's
+// PlayerControlledAI, so the bot dropped out of the tank slots, the other tanks moved up a slot and changed sides, their drakes
+// ran loose): the bot's own PartyBotAI is found through its session while it is charmed, so it keeps its slot.
+static PartyBotAI* GetOwnPartyBotAI(Player* pPlayer)
+{
+    if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pPlayer->AI()))
+        return pAI;
+    if (WorldSession* pSession = pPlayer->GetSession())
+        if (PlayerBotEntry* pBot = pSession->GetBot())
+            return dynamic_cast<PartyBotAI*>(pBot->ai.get());
+    return nullptr;
+}
+
 void PartyBotAI::ResolveTankSlots(Group* pGroup, PartyBotTankSlotMap& slots)
 {
     slots.clear();
@@ -5636,7 +6026,7 @@ void PartyBotAI::ResolveTankSlots(Group* pGroup, PartyBotTankSlotMap& slots)
         uint8 choice = PB_TANK_SLOT_NONE;
         bool autoTank = false;
 
-        if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+        if (PartyBotAI* pAI = GetOwnPartyBotAI(pMember))
         {
             manual = pAI->m_tankSlotManual;
             choice = pAI->m_tankSlotChoice;
@@ -5673,7 +6063,7 @@ void PartyBotAI::ResolveTankSlots(Group* pGroup, PartyBotTankSlotMap& slots)
     // 2. Automatic: tanking players first (the user is MT when tanking), then tank bots. 28 (user 2026-11-16,
     // bug 3): a tanking player gets a slot by himself only while the group has no tank bot.
     bool const tankBots = std::any_of(slots.begin(), slots.end(), [](auto const& s)
-        { Player* p = ObjectAccessor::FindPlayer(s.first); return p && dynamic_cast<PartyBotAI*>(p->AI()); }) || !autoBots.empty();
+        { Player* p = ObjectAccessor::FindPlayer(s.first); return p && GetOwnPartyBotAI(p); }) || !autoBots.empty();
     if (tankBots)
         autoPlayers.clear();
     std::vector<Player*> autoTanks = autoPlayers;
@@ -5947,6 +6337,13 @@ SpellEntry const* PartyBotAI::SelectHealRank(Unit const* pTarget, uint8 kind, in
 #define PB_SHIELD_BEFORE_MS 1000
 bool PartyBotAI::IsDirectHealPaused(Unit const* pTarget) const
 {
+    // 2026-11-18 Nefarian (plan line callheal, user C21): priest call = direct heals hurt the target: HoTs and shields only.
+    if (HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        if (m_planCache.callNoHealAura && me->HasAura(m_planCache.callNoHealAura))
+            return true;
+    }
     if (pTarget && pTarget->GetHealthPercent() < PB_SWAP_HEAL_TANK_PCT && GetSlotOf(GetTankSlots(), pTarget) != PB_TANK_SLOT_NONE)
         return false;
     if (Group* pGroup = me->GetGroup())
@@ -6077,8 +6474,97 @@ bool PartyBotAI::CastInnervate()
 //     while moving a HoT instead (instant).
 //  6. HoT on a tank being hit that has none.
 // Pets only outside raids. Returns true when a spell went out.
+// 2026-11-19 19:2x (user: "why is OT1 dead? why is he not battle ressed?"): in a boss plan fight a druid healer casts Rebirth on a
+// dead tank (MT first, then OT1, OT2, ..) within 30 yd and in sight; one druid per dead tank (claim PB_REBIRTH_CLAIM_MS). The dead
+// bot accepts the resurrection (UpdateAI, dead branch).
+#define PB_REBIRTH_RANGE 30.0f
+#define PB_REBIRTH_CLAIM_MS 10000
+#define PB_REBIRTH_TANK_DYING_PCT 40.0f
+static std::mutex s_rebirthMutex;
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_rebirthClaims; // dead tank -> druid, claim time
+bool PartyBotAI::UpdateCombatRebirth()
+{
+    if (m_role != ROLE_HEALER || me->GetClass() != CLASS_DRUID || !me->IsInCombat() || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    SpellEntry const* pRebirth = m_spells.druid.pRebirth;
+    if (!pRebirth || me->IsNonMeleeSpellCasted(false) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    // A dead tank this druid cannot res yet: the reason once per dead tank (19:22 fight: nothing logged).
+    auto whyNot = [&](Player const* pDead, char const* why)
+    {
+        if (m_rebirthFailLoggedGuid == pDead->GetObjectGuid())
+            return;
+        m_rebirthFailLoggedGuid = pDead->GetObjectGuid();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: no Rebirth on dead %s yet: %s (%.1f yd)", me->GetName(), pDead->GetName(), why,
+            me->GetDistance(pDead, SizeFactor::None));
+    };
+    for (auto const& slot : GetTankSlots())
+        if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
+            if (slot.second != PB_TANK_SLOT_NONE && pTank->IsInMap(me) && pTank->IsDead() && !pTank->IsRessurectRequested())
+            {
+                if (!me->IsSpellReady(pRebirth))
+                    whyNot(pTank, "Rebirth on cooldown");
+                else if (!me->IsWithinDist(pTank, PB_REBIRTH_RANGE))
+                    whyNot(pTank, "out of range");
+                else if (!me->IsWithinLOSInMap(pTank))
+                    whyNot(pTank, "out of sight");
+                break;
+            }
+    if (!me->IsSpellReady(pRebirth))
+        return false;
+    Player* pBest = nullptr;
+    uint8 bestSlot = PB_TANK_SLOT_MAX;
+    for (auto const& slot : GetTankSlots())
+        if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+            if (slot.second != PB_TANK_SLOT_NONE && slot.second < bestSlot && pTank->IsInMap(me) && pTank->IsDead() &&
+                !pTank->IsRessurectRequested() && me->IsWithinDist(pTank, PB_REBIRTH_RANGE) && me->IsWithinLOSInMap(pTank))
+            {
+                std::lock_guard<std::mutex> lock(s_rebirthMutex);
+                auto const claim = s_rebirthClaims.find(pTank->GetObjectGuid());
+                if (claim != s_rebirthClaims.end() && claim->second.first != me->GetObjectGuid() &&
+                    WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_REBIRTH_CLAIM_MS)
+                    continue;
+                pBest = pTank;
+                bestSlot = slot.second;
+            }
+    if (!pBest)
+        return false;
+    if (!CanTryToCastSpell(pBest, pRebirth))
+        return false;
+    SpellCastResult const result = DoCastSpell(pBest, pRebirth);
+    if (result != SPELL_CAST_OK)
+    {
+        if (m_rebirthFailLoggedGuid != pBest->GetObjectGuid())
+        {
+            m_rebirthFailLoggedGuid = pBest->GetObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: FAILED: Rebirth on dead %s refused (result %u)", me->GetName(),
+                pBest->GetName(), uint32(result));
+        }
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_rebirthMutex);
+        s_rebirthClaims[pBest->GetObjectGuid()] = { me->GetObjectGuid(), now ? now : 1 };
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: Rebirth on dead %s (%s, %.1f yd)", me->GetName(), pBest->GetName(),
+        GetTankSlotName(bestSlot).c_str(), me->GetDistance(pBest, SizeFactor::None));
+    return true;
+}
+
 bool PartyBotAI::UpdateHealerHeals()
 {
+    // 2026-11-18 17:2x (user, try 4 item 5: "the MT healers heal the MT; the heal hold must not let the MT die"): before the hold.
+    // 2026-11-19 19:4x (19:22:56: MT dead, the druid healed the next tank at 25%+ for a minute, no Rebirth): Rebirth before the tank
+    // heals unless a living tank is below PB_REBIRTH_TANK_DYING_PCT.
+    bool tankDying = false;
+    for (auto const& slot : GetTankSlots())
+        if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
+            tankDying = tankDying || (pTank->IsAlive() && pTank->IsInMap(me) && pTank->GetHealthPercent() < PB_REBIRTH_TANK_DYING_PCT);
+    if (!tankDying && UpdateCombatRebirth())
+        return true;
+    if (UpdateNefMtHeal())
+        return true;
     if (HealHoldAtPull())
         return false;
     if (m_role != ROLE_HEALER || !HasHealKinds(me->GetClass()))
@@ -6222,6 +6708,43 @@ bool PartyBotAI::UpdateHealerHeals()
     return false;
 }
 
+// 2026-11-18 17:2x (user, try 4 item 5; plan line mthealers): once the phase 2 boss is up an MT healer heals the MT first: below
+// PB_NEF_MT_HEAL_PCT health a heal by need (fast heal below 50%), in reach and sight; else the normal healer rules.
+#define PB_NEF_MT_HEAL_PCT 90.0f
+#define PB_NEF_OT1_HEAL_PCT 70.0f
+bool PartyBotAI::UpdateNefMtHeal()
+{
+    if (m_role != ROLE_HEALER || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    if (!m_nefMtHealer || m_phase2Guid.IsEmpty())
+        return false;
+    // 2026-11-19 19:3x: the tank on spot mt (the MT, or OT1 after the MT died), then the fear cover tank.
+    Unit* pMt = GetNefSpotMtHolder();
+    // 2026-11-19 19:1x (OT1, the fear cover on spot mt, died in his Cleave + Shadow Flame at 17:49 and 18:48 with the MT healers on
+    // the MT only): the MT at PB_NEF_MT_HEAL_PCT or more -> OT1 below PB_NEF_OT1_HEAL_PCT is the MT healers' next target.
+    bool coverTarget = false;
+    if (pMt && pMt->IsAlive() && pMt->GetHealthPercent() >= PB_NEF_MT_HEAL_PCT && m_planCache.fearSpell && !m_gatherPhase)
+        if (Player* pCover = GetNefCoverTank())
+            if (pCover->GetHealthPercent() < PB_NEF_OT1_HEAL_PCT)
+            {
+                pMt = pCover;
+                coverTarget = true;
+            }
+    float const healBelow = coverTarget ? PB_NEF_OT1_HEAL_PCT : PB_NEF_MT_HEAL_PCT;
+    if (!pMt || !pMt->IsAlive() || pMt->GetHealthPercent() >= healBelow || !me->IsWithinDist(pMt, HEAL_TARGET_RANGE) ||
+        !me->IsWithinLOSInMap(pMt))
+        return false;
+    int32 const need = GetHealNeed(pMt);
+    if (IsDirectHealPaused(pMt))
+        return CastHealOverTime(pMt, need);
+    if (pMt->GetHealthPercent() < 50.0f)
+        if (SpellEntry const* pFast = SelectHealRank(pMt, PB_HEAL_FAST, need))
+            if (DoCastSpell(pMt, pFast) == SPELL_CAST_OK)
+                return true;
+    return CastMainHeal(pMt, need);
+}
+
 // 27: an own heal in its last 0.5 s that would now mostly overheal (others healed the target meanwhile).
 // Never a group heal: Prayer of Healing targets the priest, Chain Heal jumps on to others.
 bool PartyBotAI::IsHealCastWasted(Spell const* pSpell) const
@@ -6288,6 +6811,11 @@ Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
 
     if (Unit* pMark = GetFocusMarkTarget(reason))
         return pMark;
+    if (m_role != ROLE_TANK) // 2026-11-19 (user D): corrupted totems first, spread (free off-tanks: UpdateTankDuty)
+        if (Unit* pTotem = GetNefTotemTarget(reason))
+            return pTotem;
+    if (Unit* pAdd = GetNefAddTarget(reason)) // 2026-11-18 sides plans: drakes by victim (MT, healers, rest)
+        return pAdd;
     return GetKillOrderTarget(reason); // 25
 }
 
@@ -6330,6 +6858,21 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 2026-11-17 (user Chromaggus: "bots don't attack him"; plan line mutation): a mutated (mind-controlled) player.
     if (pTarget->IsPlayer() && IsMutatedPlayer(pTarget))
         return true;
+    // 2026-11-18 Nefarian plan lines: ignored creatures (Nefarius behind his Barrier), a mind-controlled member (mc), the other
+    // side's adds in phase 1 (sides), the phase 2 boss before a tank held him dpsdelay s (damage dealers).
+    // 2026-11-18 17:5x: a boss this bot holds back on (threat cap) is left alone; other enemies are fought (UpdateThreatCap).
+    if (m_threatCapped && pTarget->GetObjectGuid() == m_threatLastBoss)
+        return true;
+    if (IsNefOffSideAdd(pTarget))
+        return true;
+    // 2026-11-19 (kill 12:30: OT2-OT4 picked him and left him again ~4x a second for all of phases 2 and 3, no rage used): a tank
+    // that is no phase 2 boss tank does not pick him while the leave rule would drop him.
+    if (IsNefBossLeftToHolder(pTarget))
+        return true;
+    if (IsPlanIgnored(pTarget) || IsPhase2DpsHeld(pTarget) || IsPhase2Flying(pTarget) || IsPhase2AddsFirst(pTarget))
+        return true;
+    if (pTarget->IsPlayer() && m_planCache.mcAura && pTarget->HasAura(m_planCache.mcAura))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -6362,6 +6905,8 @@ bool PartyBotAI::IsBossTarget(Unit const* pUnit) const
     // (14:48 test: corner tanks froze 2 min trying to grab him after an orb re-click).
     if (IsUntouchableRazorgore(pUnit))
         return false;
+    if (IsPlanIgnored(pUnit) || IsPhase2Flying(pUnit)) // 2026-11-18 plan lines ignore (Nefarius), phase2 (still flying)
+        return false;
     if (pUnit->GetTypeId() == TYPEID_UNIT && static_cast<Creature const*>(pUnit)->IsWorldBoss())
         return true;
 
@@ -6388,6 +6933,19 @@ bool PartyBotAI::IsBossTankOwner(PartyBotTankSlotMap const& slots) const
     return true;
 }
 
+// A slotted tank that holds adds here. 2026-11-18 18:2x: on a sides plan the MT has no side (it waits on spot mt); for a side
+// tank in its side phase the MT holds no drakes: drakes on it are loose and taken off it.
+bool PartyBotAI::IsHoldingTank(PartyBotTankSlotMap const& slots, Unit const* pUnit) const
+{
+    if (GetSlotOf(slots, pUnit) == PB_TANK_SLOT_NONE)
+        return false;
+    if (Player* pPlayer = pUnit != me ? const_cast<Unit*>(pUnit)->ToPlayer() : nullptr)
+        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pPlayer->AI()))
+            if (GetSlotOf(slots, pUnit) == PB_TANK_SLOT_MT && m_planCache.sidesOn && IsSidePhase() && pAI->m_planSide < 0)
+                return false; // 18:2x: the MT (no side, on spot mt) holds no drakes: side tanks take them off it
+    return true;
+}
+
 // Nearest enemy attacking a group member without a tank slot, that no other tank bot is
 // already going for (so off-tanks share the adds out). Bosses only: the boss owner takes them
 // even when another tank is going for them.
@@ -6396,11 +6954,15 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
     Group* pGroup = me->GetGroup();
     Unit* pBest = nullptr;
     float bestDistance = 0.0f;
+    // 2026-11-18 15:3x (Nefarian try 3): phase 1 of a sides plan, a side tank with enemies on it takes no loose add it cannot
+    // reach from its spot: a side tank nothing hits fetches it (IsLeashTargetNear).
+    bool const nearOnly = m_role == ROLE_TANK && m_holdPosition && IsSidePhase() && HasMeleeAttacker();
+    bool const freeSideTank = m_role == ROLE_TANK && m_holdPosition && IsSidePhase() && !HasMeleeAttacker();
 
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* pMember = itr->getSource();
-        if (!pMember || pMember == me || GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE)
+        if (!pMember || pMember == me || IsHoldingTank(slots, pMember))
             continue;
         // 20b: tanks do not run out for enemies on a sweeping / camping rogue.
         if (PartyBotAI const* pRogueAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
@@ -6409,8 +6971,12 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
 
         for (auto const pAttacker : pMember->GetAttackers())
         {
-            if (!IsValidHostileTarget(pAttacker) || IsForbiddenTarget(pAttacker) || !me->IsWithinDist(pAttacker, 50.0f) ||
-                IsOutsideTankArea(pAttacker))
+            // 18:2x: phase 1 of a sides plan, a free side tank also fetches a drake on the MT waiting on spot mt (~110 yd away).
+            float const looseRange = freeSideTank && GetSlotOf(slots, pMember) == PB_TANK_SLOT_MT ? PB_NEF_MT_FETCH_LEASH : 50.0f;
+            if (!IsValidHostileTarget(pAttacker) || IsForbiddenTarget(pAttacker) || !me->IsWithinDist(pAttacker, looseRange) ||
+                IsOutsideTankArea(pAttacker) || IsNefTotem(pAttacker)) // 2026-11-19 (user D): totems get no threat logic
+                continue;
+            if (nearOnly && pAttacker->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH)
                 continue;
 
             if (filter != PB_LOOSE_ANY && IsBossTarget(pAttacker) != (filter == PB_LOOSE_BOSSES_ONLY))
@@ -6421,7 +6987,7 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
             {
                 Player* pOther = itr2->getSource();
                 if (pOther && pOther != me && pOther->AI() && pOther->GetVictim() == pAttacker &&
-                    GetSlotOf(slots, pOther) != PB_TANK_SLOT_NONE)
+                    IsHoldingTank(slots, pOther))
                 {
                     claimed = true;
                     break;
@@ -6431,6 +6997,21 @@ Unit* PartyBotAI::SelectLooseEnemy(PartyBotTankSlotMap const& slots, LooseBossFi
                 continue;
 
             float const distance = me->GetDistance(pAttacker);
+            // 2026-11-18 17:2x (user, try 4): phase 1 of a sides plan, the nearest free tank (nothing hits it) takes a loose add.
+            if (freeSideTank)
+            {
+                bool nearer = false;
+                for (GroupReference* itr2 = pGroup->GetFirstMember(); itr2 != nullptr && !nearer; itr2 = itr2->next())
+                {
+                    Player* pOther = itr2->getSource();
+                    PartyBotAI const* pOtherAI = pOther && pOther != me ? dynamic_cast<PartyBotAI const*>(pOther->AI()) : nullptr;
+                    nearer = pOtherAI && pOther->IsAlive() && pOther->IsInMap(me) && IsHoldingTank(slots, pOther) &&
+                        pOtherAI->m_holdPosition && pOtherAI->IsSidePhase() && !pOtherAI->HasMeleeAttacker() &&
+                        pOther->GetDistance(pAttacker) < distance && !pOtherAI->IsForbiddenTarget(pAttacker);
+                }
+                if (nearer)
+                    continue;
+            }
             if (!pBest || distance < bestDistance)
             {
                 pBest = pAttacker;
@@ -6450,7 +7031,7 @@ bool PartyBotAI::TauntIfAllowed(Unit* pEnemy, PartyBotTankSlotMap const& slots, 
     if (!pEnemyVictim || pEnemyVictim == me)
         return false;
 
-    if (GetSlotOf(slots, pEnemyVictim) != PB_TANK_SLOT_NONE)
+    if (IsHoldingTank(slots, pEnemyVictim))
         return false;
 
     // 2026-11-17 15:3x (Firemaw evade 15:30:59: a tank on the doorway backup spot taunted him with this generic taunt, he could not
@@ -6481,7 +7062,7 @@ bool PartyBotAI::TauntIfAllowed(Unit* pEnemy, PartyBotTankSlotMap const& slots, 
             pOther->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
             continue;
         uint8 const otherSlot = GetSlotOf(slots, pOther);
-        if (otherSlot != PB_TANK_SLOT_NONE && (mySlot == PB_TANK_SLOT_NONE || otherSlot < mySlot))
+        if (otherSlot != PB_TANK_SLOT_NONE && IsHoldingTank(slots, pOther) && (mySlot == PB_TANK_SLOT_NONE || otherSlot < mySlot))
             return false;
     }
 
@@ -6596,6 +7177,67 @@ bool PartyBotAI::UpdateTankDuty()
         m_loggedTankSlot = mySlot;
     }
 
+
+    // 2026-11-18 17:5x (user, try 5 item 3): a tank that is no phase 2 boss tank leaves him once the holder (the MT once free)
+    // hits him in melee reach: he stays on it until the holder's threat takes him (110%), the tank turns to the adds.
+    RefreshPlanCache();
+    // 2026-11-19 19:3x (user, "for the 20th time": tanks must at least auto-attack Nefarian to build rage for the adds): fearcast
+    // plans, after he landed, an off-tank that is no boss tank (OT3, OT4) with no add on it and no loose add white-hits him (no
+    // abilities: UpdateNefTotemAttack; it stays below OT1 / OT2, who use their rotation). (13:49 version was removed after 14:09
+    // because OT1 then had no threat; OT1 + OT2 now always build threat after landing, IsNefBossTank.)
+    m_nefWhiteHit = false;
+    if (mySlot >= PB_TANK_SLOT_OT1 && m_planCache.fearSpell && m_nefLandMs && !m_phase2Guid.IsEmpty() && !IsSidePhase() &&
+        !m_gatherPhase && !IsNefBossTank() && !SelectLooseEnemy(slots, PB_LOOSE_NO_BOSSES))
+    {
+        bool addOnMe = false;
+        for (Unit const* pAttacker : me->GetAttackers())
+            addOnMe = addOnMe || (pAttacker->IsAlive() && pAttacker->GetVictim() == me && pAttacker->GetObjectGuid() != m_phase2Guid);
+        m_nefWhiteHit = !addOnMe;
+    }
+    if (Unit* pNow = me->GetVictim())
+        if (IsNefBossLeftToHolder(pNow))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: leaves %s to the boss tank, back to the adds", me->GetName(),
+                pNow->GetName());
+            me->AttackStop(true);
+        }
+
+    // 2026-11-19 (user D: "tanks just auto-attack a totem (no threat logic)"): a free off-tank (not on him, not gathering) with no
+    // other enemy on it or loose auto-attacks its corrupted totem (spread like the melee); UpdateNefTotemAttack keeps it to white hits.
+    if (IsNefTotemTank() && !SelectLooseEnemy(slots, PB_LOOSE_NO_BOSSES))
+    {
+        bool otherOnMe = false;
+        for (Unit const* pAttacker : me->GetAttackers())
+            otherOnMe = otherOnMe || (pAttacker->IsAlive() && pAttacker->GetVictim() == me && !IsNefTotem(pAttacker));
+        char const* totemReason = "";
+        if (!otherOnMe)
+            if (Unit* pTotem = GetNefTotemTarget(totemReason))
+            {
+                if (me->GetVictim() != pTotem)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Totem] %s (%s): auto-attacks %s (%s)", me->GetName(),
+                        GetTankSlotName(mySlot).c_str(), GetLogName(pTotem).c_str(), totemReason);
+                    me->AttackStop(true);
+                    AttackStart(pTotem);
+                }
+                return false;
+            }
+    }
+
+    if (m_nefWhiteHit)
+        if (Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid))
+            if (pBoss->IsAlive() && pBoss->IsInCombat() && IsValidHostileTarget(pBoss) && !IsForbiddenTarget(pBoss))
+            {
+                if (me->GetVictim() != pBoss)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): no add to take, white-hits %s for rage", me->GetName(),
+                        GetTankSlotName(mySlot).c_str(), GetLogName(pBoss).c_str());
+                    me->AttackStop(true);
+                    AttackStart(pBoss);
+                }
+                return false;
+            }
+
     bool otherTanks = false;
     for (auto const& itr : slots)
         if (itr.first != me->GetObjectGuid())
@@ -6646,7 +7288,7 @@ bool PartyBotAI::UpdateTankDuty()
     }
     m_heldBossGuid.Clear();
 
-    if (bossOwner)
+    if (bossOwner && IsNefBossTank())
     {
         if (Unit* pBoss = SelectLooseEnemy(slots, PB_LOOSE_BOSSES_ONLY))
         {
@@ -6663,7 +7305,7 @@ bool PartyBotAI::UpdateTankDuty()
     // 20b (user 2026-11-14 01:37, 09:45): a taunt-immune boss on someone else: every slotted tank keeps
     // hitting him, so after Knock Away (-50% threat on the holder) the next highest threat is a tank,
     // not a damage dealer. Loose adds are left to the damage dealers meanwhile.
-    if (mySlot != PB_TANK_SLOT_NONE)
+    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank())
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -6685,7 +7327,7 @@ bool PartyBotAI::UpdateTankDuty()
         (pMark && !bossOwner && IsBossTarget(pMark));
     // Back to the mark when it hits someone else; a mark that fights nobody yet (pull target on its
     // way, or not pulled) waits until no loose enemy is left.
-    LooseBossFilter const looseFilter = bossOwner ? PB_LOOSE_ANY : PB_LOOSE_NO_BOSSES;
+    LooseBossFilter const looseFilter = bossOwner && IsNefBossTank() ? PB_LOOSE_ANY : PB_LOOSE_NO_BOSSES;
     if (pMark && pVictim != pMark && !markHeld && (pMarkVictim || !SelectLooseEnemy(slots, looseFilter)))
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Target] %s: %s -> %s (%s)", me->GetName(),
@@ -6698,10 +7340,16 @@ bool PartyBotAI::UpdateTankDuty()
     // Grab a loose enemy unless the current target is one already (a loose boss counts only for
     // the boss owner).
     bool const victimIsLoose = pVictim && pVictim->GetVictim() && pVictim->GetVictim() != me &&
-        GetSlotOf(slots, pVictim->GetVictim()) == PB_TANK_SLOT_NONE && (bossOwner || !IsBossTarget(pVictim));
+        !IsHoldingTank(slots, pVictim->GetVictim()) && (bossOwner || !IsBossTarget(pVictim));
     if (!victimIsLoose)
     {
-        if (Unit* pLoose = SelectLooseEnemy(slots, looseFilter))
+        Unit* pLoose = SelectLooseEnemy(slots, looseFilter);
+        // 2026-11-19 18:3x (17:49 log, 17:50:03: Pijineci grabbed a far drake, left it to a free side tank and grabbed it again in the
+        // same second, a new target every tick): phase 1, a side tank that enemies hit does not grab a far one (the rule below).
+        if (pLoose && m_holdPosition && IsSidePhase() && HasMeleeAttacker() &&
+            pLoose->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH)
+            pLoose = nullptr;
+        if (pLoose)
         {
             if (pLoose != pVictim)
             {
@@ -6717,6 +7365,30 @@ bool PartyBotAI::UpdateTankDuty()
 
     if (!pVictim)
         return false;
+
+    // 2026-11-18 15:3x (Nefarian try 3): phase 1 of a sides plan, a side tank whose target hits someone out of its reach while
+    // enemies hit it keeps those (else they peel to the healers); a side tank nothing hits fetches the far one.
+    if (m_holdPosition && pVictim->GetVictim() != me && IsSidePhase() && HasMeleeAttacker() &&
+        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH)
+    {
+        Unit* pNear = nullptr;
+        for (Unit* pAttacker : me->GetAttackers())
+            if (pAttacker->IsAlive() && pAttacker->GetVictim() == me && me->CanReachWithMeleeAutoAttack(pAttacker) &&
+                IsValidHostileTarget(pAttacker) && !IsForbiddenTarget(pAttacker))
+            {
+                pNear = pAttacker;
+                break;
+            }
+        if (pNear)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s: leaves far %s (on %s) to a free side tank, keeps %s", me->GetName(),
+                GetLogName(pVictim).c_str(), pVictim->GetVictim() ? pVictim->GetVictim()->GetName() : "nobody",
+                GetLogName(pNear).c_str());
+            me->AttackStop(true);
+            AttackStart(pNear);
+            pVictim = pNear;
+        }
+    }
 
     pVictim = TabForThreat(pVictim);
 
@@ -7049,10 +7721,18 @@ void PartyBotAI::UpdateInCombatAI()
 
     // Melee and tanks that may not move (stay, move-here spot, toggle): an enemy out of melee
     // reach is shot with the ranged weapon (bow, gun, crossbow, thrown) instead.
+    // 2026-11-18 15:3x (Nefarian try 3: side tanks shot 81 times at drakes walking up to them or standing beside them, 1 s
+    // casts instead of melee threat): a tank never shoots a target that comes at it, nor while an enemy hits it in melee reach.
+    // 18:4x (try 8: melee shot their bows 16-23 times each; the 1 s cast stopped the leash step): melee never shoot a target
+    // their leash steps to.
     if (!CanMoveOnOwn() && (m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK))
         if (Unit* pVictim = me->GetVictim())
-            if (!me->CanReachWithMeleeAutoAttack(pVictim) && ShootRangedWeapon(pVictim))
+            if (!me->CanReachWithMeleeAutoAttack(pVictim) && (m_role != ROLE_TANK || !IsTankBusyInMelee(pVictim)) &&
+                !((m_role == ROLE_MELEE_DPS || IsNefTotem(pVictim)) && IsLeashTargetNear()) && ShootRangedWeapon(pVictim))
                 return;
+
+    if (UpdateNefTotemAttack()) // 2026-11-19 (user D): tanks auto-attack only, casters wand a corrupted totem
+        return;
 
     // Area spells of damage dealers: auto on a pack of PartyBot.AutoAoE.MinTargets+ enemies around
     // the target, forced on any pack. CanTryToCastSpell keeps the crowd control and not-yet-pulled
@@ -7170,11 +7850,18 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
         if (!pSpell)
             continue;
         uint32 const mask = GetSpellDispelMask(pSpell);
+        // 2026-11-19 16:3x (user: "why are mages not decursing the -75% heal effect on the main tank?": spot ranged is 36-42 yd from
+        // the MT, the rule allowed 30 yd): the spell's own range (Remove Lesser Curse / Remove Curse 40 yd), at least 30.
+        float const dispelReach = std::max(30.0f, Spells::GetSpellMaxRange(sSpellRangeStore.LookupEntry(pSpell->rangeIndex)));
         for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
         {
             Player* pMember = itr->getSource();
             if (!pMember || !pMember->IsInMap(me) || !me->IsValidHelpfulTarget(pMember) || pMember->IsGameMaster() ||
-                !me->IsWithinDist(pMember, 30.0f) || !IsValidDispelTarget(pMember, pSpell) || !me->IsWithinLOSInMap(pMember))
+                !me->IsWithinDist(pMember, dispelReach) || !IsValidDispelTarget(pMember, pSpell) || !me->IsWithinLOSInMap(pMember))
+                continue;
+            // 2026-11-18 17:2x (user, try 4 OOM: 86 Dispel Magic on Brood Power debuffs that came back at once): plan line
+            // nodispel: a member whose only removable harmful auras are listed there is skipped.
+            if (!extras.noDispelAuras.empty() && !HasDispellableAuraBesides(pMember, mask, extras.noDispelAuras))
                 continue;
             int32 count = 0, removable = -1;
             for (size_t i = 0; i < extras.dispelOrder.size(); ++i)
@@ -7192,7 +7879,11 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             bool const memberHealer = pMemberAI ? pMemberAI->m_role == ROLE_HEALER : false;
             bool const strictHere = removable >= 0 && removable < strict && (memberHealer ||
                 std::find(extras.dispelHealerOnly.begin(), extras.dispelHealerOnly.end(), extras.dispelOrder[removable]) == extras.dispelHealerOnly.end());
-            int32 const score = (strictHere ? (strict - removable) * 100000 : 0) + count * 1000 + (removable >= 0 ? 100 - removable : 1);
+            // 2026-11-18 21:0x (try 20:52: the mage call polymorphed the MT and OT1 at 20:55:55, the priests dispelled four others
+            // first, Nefarian took a healer): a tank with a removable listed aura first (MT, then OT1, OT2 ..).
+            uint8 const tankSlot = GetSlotOf(GetTankSlots(), pMember);
+            int32 const tankBonus = removable >= 0 && tankSlot != PB_TANK_SLOT_NONE ? 10000000 - int32(tankSlot) * 100000 : 0;
+            int32 const score = tankBonus + (strictHere ? (strict - removable) * 100000 : 0) + count * 1000 + (removable >= 0 ? 100 - removable : 1);
             if (score > bestScore && CanTryToCastSpell(pMember, pSpell))
             {
                 bestScore = score;
@@ -7203,10 +7894,65 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             }
         }
     }
+    // 2026-11-18 21:0x (try 20:52: the healer spot is 31-33 yd from the MT, Dispel Magic reaches 30 yd: nobody could dispel the
+    // polymorphed MT): no tank in reach but a tank with a removable listed aura within 60 yd: the nearest living bot of this class
+    // walks to PB_DISPEL_WALK_YD of it (spot return paused, PB_DISPEL_WALK_MS at most) and dispels it; then back to its spot.
+    if (!pBest || GetSlotOf(GetTankSlots(), pBest) == PB_TANK_SLOT_NONE)
+    {
+        Player* pTank = nullptr;
+        SpellEntry const* pTankSpell = nullptr;
+        for (SpellEntry const* pSpell : spells)
+        {
+            if (!pSpell || pTank)
+                continue;
+            uint32 const mask = GetSpellDispelMask(pSpell);
+            for (auto const& slot : GetTankSlots())
+                if (Player* pMember = ObjectAccessor::FindPlayer(slot.first))
+                    if (pMember->IsAlive() && pMember->IsInMap(me) && me->IsWithinDist(pMember, 60.0f) &&
+                        pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) && // polymorph etc. (not a curse like Veil)
+                       (!me->IsWithinDist(pMember, 30.0f) || !me->IsWithinLOSInMap(pMember)))
+                        for (uint32 aura : extras.dispelOrder)
+                            if (SpellAuraHolder const* pHolder = pMember->GetSpellAuraHolder(aura))
+                                if ((1 << pHolder->GetSpellProto()->Dispel) & mask)
+                                    if (!pTank || slot.second < GetSlotOf(GetTankSlots(), pTank))
+                                    {
+                                        pTank = pMember;
+                                        pTankSpell = pSpell;
+                                    }
+        }
+        bool nearest = pTank != nullptr;
+        if (pTank)
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && nearest; itr = itr->next())
+                if (Player* pOther = itr->getSource())
+                    if (pOther != me && pOther->IsAlive() && pOther->GetClass() == me->GetClass() && pOther->IsInMap(me) &&
+                        dynamic_cast<PartyBotAI const*>(pOther->AI()) && pOther->HasSpell(pTankSpell->Id) &&
+                        pOther->GetDistance(pTank) < me->GetDistance(pTank))
+                        nearest = false;
+        if (nearest && !me->IsNonMeleeSpellCasted(false))
+        {
+            if (m_dispelWalkGuid != pTank->GetObjectGuid())
+            {
+                m_dispelWalkGuid = pTank->GetObjectGuid();
+                m_dispelWalkMs = WorldTimer::getMSTime();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Dispel] %s: walks into dispel reach of tank %s (%.1f yd)", me->GetName(),
+                    pTank->GetName(), me->GetDistance(pTank));
+            }
+            float const angle = pTank->GetAngle(me);
+            float x = pTank->GetPositionX() + PB_DISPEL_WALK_YD * cos(angle);
+            float y = pTank->GetPositionY() + PB_DISPEL_WALK_YD * sin(angle);
+            float z = me->GetPositionZ();
+            me->UpdateAllowedPositionZ(x, y, z);
+            if (!me->IsMoving())
+                me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+            return true;
+        }
+    }
     if (!pBest || DoCastSpell(pBest, pBestSpell) != SPELL_CAST_OK)
         return false;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Dispel] %s: %s on %s (%s)", me->GetName(), pBestSpell->SpellName[0].c_str(), pBest->GetName(),
         bestWhy.c_str());
+    if (pBest->GetObjectGuid() == m_dispelWalkGuid)
+        m_dispelWalkGuid.Clear(); // back to its spot
     return true;
 }
 
@@ -8542,6 +9288,157 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("lowhp needs a boss health percent 1 to 50, e.g. lowhp 20");
         }
+        // 2026-11-18 Nefarian lines (user brief section D). See PartyBotPlanExtras.
+        else if (key == "ignore" || key == "phase2" || key == "mc" || key == "callheal" || key == "calliceblock" ||
+                 key == "callhold" || key == "gather")
+        {
+            std::vector<uint32> values;
+            uint32 value = 0;
+            while (in >> value)
+                values.push_back(value);
+            PartyBotPlanExtras& ex = profile.extras;
+            if (values.empty() || (key != "ignore" && values.size() != 1))
+                problem(key + (key == "ignore" ? " needs one or more creature numbers" : " needs one number"));
+            else if (key == "ignore")
+                ex.ignoreEntries = values;
+            else
+                (key == "phase2" ? ex.phase2Entry : key == "mc" ? ex.mcAura : key == "callheal" ? ex.callNoHealAura :
+                    key == "calliceblock" ? ex.callIceBlockAura : key == "callhold" ? ex.callHoldAura : ex.gatherEntry) = values[0];
+        }
+        else if (key == "sides")
+        {
+            PartyBotPlanExtras& ex = profile.extras;
+            if (!(in >> ex.sideX[0] >> ex.sideY[0] >> ex.sideX[1] >> ex.sideY[1]))
+                problem("sides needs <ax> <ay> <bx> <by> [<class> a|b ..]");
+            else
+            {
+                static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage",
+                    "warlock", "", "druid" };
+                ex.sidesOn = true;
+                std::string className, side;
+                while (in >> className >> side)
+                {
+                    className = ToLower(className);
+                    side = ToLower(side);
+                    uint8 cls = 0;
+                    for (uint8 i = 1; i < 12; ++i)
+                        if (className == classNames[i])
+                            cls = i;
+                    if (!cls || (side != "a" && side != "b"))
+                        problem("sides: " + className + " " + side + " is not <class> a|b");
+                    else
+                        ex.sideClasses.emplace_back(cls, side == "a" ? 0 : 1);
+                }
+            }
+        }
+        else if (key == "killfor")
+        {
+            std::string group;
+            in >> group;
+            group = ToLower(group);
+            std::vector<uint32> entries;
+            uint32 entry = 0;
+            while (in >> entry)
+                entries.push_back(entry);
+            if ((group != "melee" && group != "hunter" && group != "caster") || entries.empty())
+                problem("killfor needs melee|hunter|caster and creature numbers");
+            else
+                profile.extras.killFor.emplace_back(group, entries);
+        }
+        else if (key == "fearcast")
+        {
+            PartyBotPlanExtras& ex = profile.extras;
+            std::string word;
+            uint32 value = 0;
+            if (!(in >> ex.fearSpell) || !ex.fearSpell)
+                problem("fearcast needs <spell> first <s> every <s> ahead <s>");
+            while (in >> word >> value)
+            {
+                word = ToLower(word);
+                if (word == "first")
+                    ex.fearFirst = value;
+                else if (word == "every")
+                    ex.fearEvery = value;
+                else if (word == "ahead" && value >= 1 && value <= 10)
+                    ex.fearAhead = uint8(value);
+                else
+                    problem("fearcast: unknown " + word);
+            }
+            if (ex.fearSpell && (!ex.fearFirst || !ex.fearEvery))
+                problem("fearcast needs first <s> and every <s>");
+        }
+        else if (key == "tremor")
+            onOff(in, profile.extras.tremorOn, "tremor");
+        else if (key == "spareranged")
+            onOff(in, profile.extras.spareRanged, "spareranged");
+        else if (key == "bowoff")
+        {
+            float before = 0.0f, after = 0.0f;
+            if (!(in >> before >> after) || before < 0.5f || before > 10.0f || after < 0.0f || after > 20.0f)
+                problem("bowoff needs <seconds before> <seconds after> (0.5-10, 0-20)");
+            else
+            {
+                profile.extras.bowOffBeforeMs = uint32(before * IN_MILLISECONDS);
+                profile.extras.bowOffAfterMs = uint32(after * IN_MILLISECONDS);
+            }
+        }
+        else if (key == "noshoot")
+            onOff(in, profile.extras.tankNoShoot, "noshoot");
+        else if (key == "traps")
+        {
+            profile.extras.trapsLine = true;
+            onOff(in, profile.extras.trapsOn, "traps");
+        }
+        else if (key == "mthealers")
+        {
+            uint32 count = 0;
+            if (!(in >> count) || count > 10)
+                problem("mthealers needs 0-10");
+            else
+                profile.extras.mtHealers = uint8(count);
+        }
+        else if (key == "manarune")
+        {
+            uint32 pct = 0;
+            if (!(in >> pct) || pct > 99)
+                problem("manarune needs 0-99");
+            else
+                profile.extras.manaRunePct = uint8(pct);
+        }
+        else if (key == "nodispel")
+        {
+            for (uint32 aura; in >> aura;)
+                profile.extras.noDispelAuras.push_back(aura);
+            if (profile.extras.noDispelAuras.empty())
+                problem("nodispel needs aura numbers");
+        }
+        else if (key == "pausecall")
+        {
+            PartyBotPlanExtras& ex = profile.extras;
+            std::string first;
+            in >> first;
+            if (ToLower(first) == "off")
+                ex.pauseCallOn = false;
+            else
+            {
+                uint32 const pct = uint32(std::atoi(first.c_str()));
+                if (pct < 1 || pct > 99)
+                    problem("pausecall needs <pct> <aura> .. [add <entry> ..] or off");
+                else
+                {
+                    ex.pauseCallPct = uint8(pct);
+                    std::string word;
+                    bool adds = false;
+                    while (in >> word)
+                    {
+                        if (ToLower(word) == "add")
+                            adds = true;
+                        else if (uint32 const id = uint32(std::atoi(word.c_str())))
+                            (adds ? ex.pauseCallAdds : ex.pauseCallAuras).push_back(id);
+                    }
+                }
+            }
+        }
         else if (key == "shimmer")
         {
             // 2026-11-17: shimmer <aura> <fire|frost|shadow|nature|arcane> .. | shimmer off
@@ -8889,7 +9786,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# action <label>~<command>[; <command>..]: a boss button of the panel; runs the commands as if typed.\n"
             "# step <button>: guided steps of the panel, in this order: an action label, Add Raid, Spots (all plan spots\n"
             "#   saved) or Get in position. Each step's button shows when the one before succeeded.\n"
-            "# maintank auto|me|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots).\n"
+            "# maintank auto|me|undead|<bot name>: main tank while the plan is on (auto: first tank bot; you only without tank bots; undead: the first Undead tank bot, the old MT takes its slot).\n"
             "# healgroup melee <healerN|shamanN|priestN|..> ..: melee-side healers: stand on spot meleeheal (else melee), heal only melee (and\n"
             "#   each other), hide at spot hidemelee, wait the pull timer with the melee. The other healers heal the raid.\n"
             "# Spots named pre_<role|slot|class|bot> are Prepare spots (Get in position); spot close <yards> = spacing.\n"
@@ -8907,7 +9804,31 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   Last Stand, Healthstone (panel: Low HP cooldowns at %). 0 = off.\n"
             "# dpsdelay <s>: pull tank onspot: damage dealers start <s> after the boss is on the MT on spot mt.\n"
             "# shimmer <aura> <school> .. | shimmer off: damage dealers use the spell of the school the boss is weak to.\n"
-            "# breaths <data> <spell> x5: Boss info shows the instance's 2 breaths (Chromaggus script order).\n";
+            "# breaths <data> <spell> x5: Boss info shows the instance's 2 breaths (Chromaggus script order).\n"
+            "# ignore <entry> ..: never attacked and no boss (Nefarius while his Barrier holds).\n"
+            "# phase2 <entry>: the phase 2 boss (Nefarian). Once he is up: side spots end, bots go to their fight spots.\n"
+            "# sides <ax> <ay> <bx> <by> [<class> a|b ..]: phase 1 split: an add belongs to the side whose spawn point is nearest\n"
+            "#   where it was summoned; the MT waits on spot mt, OT1 b, OT2 a, OT3 b, OT4 a; listed classes on their side, every\n"
+            "#   other class split in half. Spots sidea_tank, sidea, sideb_tank, sideb. Phase 1: melee and tanks take their own side's\n"
+            "#   adds first (the other side's only when the own side has none, or when they hit the own side); ranged their own side\n"
+            "#   first, then anything in reach.\n"
+            "# killfor melee|hunter|caster <entry> ..: kill order of that group (else the kill line).\n"
+            "# mc <aura>: a mind-controlled member is never attacked; the nearest mage that reaches him polymorphs him.\n"
+            "# fearcast <spell> first <s> every <s> ahead <s>: at his fear cast start the tank he hits uses Berserker Rage (else OT1,\n"
+            "#   and an Undead tank he hits Will of the Forsaken); damage-dealer warriors use it <ahead> s before (first <s> after he\n"
+            "#   landed, then <s> after each cast); stance dance; shamans Tremor Totem, the MT's party shaman on spot tremor (tremor off: no);\n"
+            "#   Undead Will of the Forsaken when feared.\n"
+            "# callheal <aura>: a healer with it casts no direct heals (HoTs + shields). calliceblock <aura>: a mage with it uses Ice\n"
+            "#   Block. callhold <aura>: a bot with it stands still on its spot. spareranged on: hunters carry the pre-raid outfit's ranged weapon as spare.\n"
+            "# bowoff <s> <s>: hunters take their ranged weapon off <s> before his class call (his timer), Feign Death + Frost Trap\n"
+            "#   where they stand while waiting, the weapon back on <s> after the call (the hunter call cannot break it).\n"
+            "# pausecall <pct> <aura> .. [add <entry> ..] | off: damage dealers stop at <pct> boss health until a class call came.\n"
+            "# gather <entry>: off-tanks 3 + 4 gather these adds (Challenging Shout) and bring them to spot adds.\n"
+            "# noshoot on: tanks never shoot (no gun / bow / ranged pull). traps on|off: in phase 1 the first 2 hunters of each side\n"
+            "#   keep a Frost Trap on spot trapa / trapb (Feign Death first in a fight); panel Nef traps.\n"
+            "# mthealers <n>: when the phase 2 boss appears n healers (healer1..n) go to their phase 2 spot and heal the MT first.\n"
+            "#   manarune <pct>: mana users use a Demonic Rune at or below pct mana (no fire protection potion for them).\n"
+            "# nodispel <aura> ..: never dispelled.\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -9058,6 +9979,80 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "breaths " << ex.breathData;
         for (uint32 spell : ex.breathSpells)
             file << ' ' << spell;
+        file << '\n';
+    }
+    // 2026-11-18 Nefarian lines.
+    if (!ex.ignoreEntries.empty())
+    {
+        file << "ignore";
+        for (uint32 entry : ex.ignoreEntries)
+            file << ' ' << entry;
+        file << '\n';
+    }
+    if (ex.phase2Entry)
+        file << "phase2 " << ex.phase2Entry << '\n';
+    if (ex.sidesOn)
+    {
+        static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage",
+            "warlock", "", "druid" };
+        file << "sides " << ex.sideX[0] << ' ' << ex.sideY[0] << ' ' << ex.sideX[1] << ' ' << ex.sideY[1];
+        for (auto const& entry : ex.sideClasses)
+            if (entry.first < 12)
+                file << ' ' << classNames[entry.first] << ' ' << (entry.second ? 'b' : 'a');
+        file << '\n';
+    }
+    for (auto const& entry : ex.killFor)
+    {
+        file << "killfor " << entry.first;
+        for (uint32 id : entry.second)
+            file << ' ' << id;
+        file << '\n';
+    }
+    if (ex.mcAura)
+        file << "mc " << ex.mcAura << '\n';
+    if (ex.fearSpell)
+        file << "fearcast " << ex.fearSpell << " first " << ex.fearFirst << " every " << ex.fearEvery << " ahead " <<
+            uint32(ex.fearAhead) << '\n';
+    if (!ex.tremorOn)
+        file << "tremor off\n";
+    if (ex.callNoHealAura)
+        file << "callheal " << ex.callNoHealAura << '\n';
+    if (ex.callIceBlockAura)
+        file << "calliceblock " << ex.callIceBlockAura << '\n';
+    if (ex.callHoldAura)
+        file << "callhold " << ex.callHoldAura << '\n';
+    if (ex.spareRanged)
+        file << "spareranged on\n";
+    if (ex.bowOffBeforeMs)
+        file << "bowoff " << ex.bowOffBeforeMs / 1000.0f << ' ' << ex.bowOffAfterMs / 1000.0f << '\n';
+    if (ex.pauseCallPct)
+    {
+        file << "pausecall " << uint32(ex.pauseCallPct);
+        for (uint32 aura : ex.pauseCallAuras)
+            file << ' ' << aura;
+        if (!ex.pauseCallAdds.empty())
+            file << " add";
+        for (uint32 entry : ex.pauseCallAdds)
+            file << ' ' << entry;
+        file << '\n';
+    }
+    if (!ex.pauseCallOn)
+        file << "pausecall off\n";
+    if (ex.gatherEntry)
+        file << "gather " << ex.gatherEntry << '\n';
+    if (ex.tankNoShoot)
+        file << "noshoot on\n";
+    if (ex.trapsLine)
+        file << "traps " << (ex.trapsOn ? "on" : "off") << '\n';
+    if (ex.mtHealers)
+        file << "mthealers " << uint32(ex.mtHealers) << '\n';
+    if (ex.manaRunePct)
+        file << "manarune " << uint32(ex.manaRunePct) << '\n';
+    if (!ex.noDispelAuras.empty())
+    {
+        file << "nodispel";
+        for (uint32 aura : ex.noDispelAuras)
+            file << ' ' << aura;
         file << '\n';
     }
     if (profile.healWaitSeconds > 0)
@@ -9283,7 +10278,16 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     }
     m_killOrderTime = now;
     m_killOrderGuid.Clear();
-    std::vector<uint32> const order = GetBossKillOrder(m_leaderGuid);
+    std::vector<uint32> order = GetBossKillOrder(m_leaderGuid);
+    // 2026-11-18 Nefarian (plan line killfor, user D6/D11/D15): the group's own order first (melee, hunter, caster).
+    RefreshPlanCache();
+    if (!m_planCache.killFor.empty())
+    {
+        char const* const group = m_role == ROLE_MELEE_DPS ? "melee" : me->GetClass() == CLASS_HUNTER ? "hunter" : "caster";
+        for (auto const& entry : m_planCache.killFor)
+            if (entry.first == group)
+                order = entry.second;
+    }
     if (order.empty())
         return nullptr;
     std::list<Unit*> units;
@@ -10713,7 +11717,7 @@ bool PartyBotAI::UpdateDeviceJob()
                 float const angle = pGo->GetAngle(me);
                 me->GetMotionMaster()->MovePoint(0, pGo->GetPositionX() + PB_DEVICE_STAND_DIST * std::cos(angle),
                     pGo->GetPositionY() + PB_DEVICE_STAND_DIST * std::sin(angle), pGo->GetPositionZ(),
-                    MOVE_PATHFINDING | MOVE_RUN_MODE);
+                    PathMoveFlags());
             }
             return true;
         }
@@ -10772,7 +11776,7 @@ bool PartyBotAI::UpdateDeviceJob()
         return false;
     }
     if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
-        me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+        me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, PathMoveFlags(pStaging->x, pStaging->y, pStaging->z));
     return true;
 }
 
@@ -10890,7 +11894,7 @@ bool PartyBotAI::UpdateOrbJob()
             }
             if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
                 me->GetMotionMaster()->MovePoint(0, pOrb->GetPositionX(), pOrb->GetPositionY(), pOrb->GetPositionZ(),
-                    MOVE_PATHFINDING | MOVE_RUN_MODE);
+                    PathMoveFlags());
             return true;
         }
 
@@ -11086,7 +12090,7 @@ bool PartyBotAI::UpdateOrbJob()
     {
         if (pBoss->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
             pBoss->GetMotionMaster()->MovePoint(0, pEgg->GetPositionX(), pEgg->GetPositionY(), pEgg->GetPositionZ(),
-                MOVE_PATHFINDING | MOVE_RUN_MODE);
+                PathMoveFlags());
         return true;
     }
 
@@ -11153,7 +12157,7 @@ bool PartyBotAI::UpdateCampJob()
             if (me->GetDistance(pStaging->x, pStaging->y, pStaging->z, SizeFactor::None) > PB_STAGING_REACHED)
             {
                 if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
-                    me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+                    me->GetMotionMaster()->MovePoint(0, pStaging->x, pStaging->y, pStaging->z, PathMoveFlags(pStaging->x, pStaging->y, pStaging->z));
                 return true;
             }
         if (me->IsMoving())
@@ -11181,7 +12185,7 @@ bool PartyBotAI::UpdateCampJob()
         {
             float const angle = pGo->GetAngle(me);
             me->GetMotionMaster()->MovePoint(0, pGo->GetPositionX() + PB_DEVICE_STAND_DIST * std::cos(angle),
-                pGo->GetPositionY() + PB_DEVICE_STAND_DIST * std::sin(angle), pGo->GetPositionZ(), MOVE_PATHFINDING | MOVE_RUN_MODE);
+                pGo->GetPositionY() + PB_DEVICE_STAND_DIST * std::sin(angle), pGo->GetPositionZ(), PathMoveFlags());
         }
         return true;
     }
@@ -11476,6 +12480,17 @@ void PartyBotAI::ResetBossOrders(char const* why)
     m_hideForPull = false;
     m_stealthOrder = false;
     m_otDelayBossGuid.Clear();
+    // 2026-11-18 Nefarian: phase state of the last try.
+    m_nefSpotPhase.clear();
+    m_nefLeftSpot = false;
+    m_nefStanceDanceMs = 0;
+    m_nefLandMs = m_nefFearCastMs = m_nefMtSinceMs = m_nefIceBlockMs = 0;
+    m_nefEarlyHitLogged = false;
+    m_nefFearCast = nullptr;
+    m_nefFlameStartMs = m_nefFlameEndMs = 0;
+    m_nefFlameCast = nullptr;
+    m_nefHoldLogged = false;
+    m_planCacheMs = 0;
     OrderFollow(); // pull waits, hostile pull, orb job, role spot, camp, hold, ordered target; follows now
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: boss orders reset (%s), follows", me->GetName(), why);
 }
@@ -11523,7 +12538,22 @@ void PartyBotAI::GoToRoleSpot()
         return;
     }
     float x = pSpot->x, y = pSpot->y, z = pSpot->z;
-    std::string const where = GetOwnSpotPoint(*pSpot, x, y, z);
+    std::string where = GetOwnSpotPoint(*pSpot, x, y, z);
+    // 2026-11-18 22:1x (self-test 5 22:02:40: the fear cover OT1 stood on its saved spot on the raid side, he turned there and his
+    // Shadow Flame killed 12; user item 3: "OT spots on the MT's side so Nefarian still faces over the edge if he turns to an OT"):
+    // fearcast plans, phase 2 (not the side / gather phase): OT1 - the fear cover tank - stands on spot mt (its centre) behind the
+    // MT and steps in from there. OT2-OT4 keep their spots (adds; IsNefBossTank).
+    // 2026-11-19 19:3x: the fear cover tank (OT1, OT2 once OT1 holds him after the MT died, ..: IsNefFearCoverTank), not only OT1.
+    if (m_role == ROLE_TANK && name.compare(0, 2, "ot") == 0 && HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        if (m_planCache.fearSpell && !m_phase2Guid.IsEmpty() && !IsSidePhase() && !m_gatherPhase && IsNefFearCoverTank())
+            if (PartyBotSpot const* pMt = FindSpot(spots, "mt"))
+            {
+                x = pMt->x; y = pMt->y; z = pMt->z;
+                where = " (at spot mt: fear cover behind the MT)";
+            }
+    }
     OrderHoldSpot(me->GetMapId(), x, y, z);
     m_roleSpotName = name;
     m_homeSpot = name != "mt" && GetBossHomeSpots(m_leaderGuid);
@@ -11531,7 +12561,9 @@ void PartyBotAI::GoToRoleSpot()
     // damage dealers leave a home spot in a fight (hunters hold it too); tanks never step in from their spot.
     // 2026-11-17 21:3x (user Chromaggus: "the off-tank is in the melee area to build threat"; 21:19 OT1 stood 15 yd from him and
     // only shot its gun, 2.9k threat): on hidecast plans the off-tanks step in from their spot into his melee reach like melee.
-    bool const offTankStepIn = m_role == ROLE_TANK && name != "mt" && !GetBossExtras(m_leaderGuid).hideCastSpells.empty();
+    // 2026-11-18 Nefarian (taunt-immune; phase2 plans): same step-in for the off-tanks (backup threat, side adds).
+    PartyBotPlanExtras const stepExtras = GetBossExtras(m_leaderGuid);
+    bool const offTankStepIn = m_role == ROLE_TANK && name != "mt" && (!stepExtras.hideCastSpells.empty() || stepExtras.phase2Entry);
     m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
     m_roleSpotLeash = (m_role == ROLE_MELEE_DPS || offTankStepIn) && !m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
@@ -11545,12 +12577,66 @@ std::string PartyBotAI::GetRoleSpotName() const
     // 25: the bot that took Razorgore's orb tanks him on spot mt, whatever its slot.
     if (m_orbMt && m_role == ROLE_TANK)
         return "mt";
+    // 2026-11-18 Nefarian (plan lines sides, gather): phase 1 = the side spots; gather phase = off-tanks 3 + 4 free.
+    if (HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
+        // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
+        // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
+        // 18:2x (user: "why are warriors following me?" - free = follow the leader): fighting, melee use their side's tank spot
+        // as home (the middle of its points) with the long side leash: they reach any drake, and walk back there, not to you.
+        if (IsSidePhase())
+            return m_role == ROLE_TANK || (m_role == ROLE_MELEE_DPS && me->IsInCombat()) ? (m_planSide ? "sideb_tank" : "sidea_tank") :
+                (m_planSide ? "sideb" : "sidea");
+        if (IsNefLeftoverTank())
+            return "adds";
+        if (m_gatherPhase && IsGatherTank())
+            return "";
+    }
+    return GetFightSpotName();
+}
+
+// 2026-11-18 (user, Nefarian spot saving: "a spot counts as used if any bot uses it in any phase of the plan"): every spot this bot
+// uses in some phase of the active plan: now, the fight (phase 2) spot, the side spot of phase 1.
+std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
+{
+    std::vector<std::string> names;
+    auto add = [&names](std::string const& name)
+    {
+        if (!name.empty() && std::find(names.begin(), names.end(), name) == names.end())
+            names.push_back(name);
+    };
+    add(GetRoleSpotName());
+    if (HasActiveBossProfile(m_leaderGuid))
+    {
+        RefreshPlanCache();
+        if (m_planCache.sidesOn || m_planCache.gatherEntry)
+            add(GetFightSpotName());
+        if (m_planCache.sidesOn && m_planSide >= 0)
+            add(m_role == ROLE_TANK ? (m_planSide ? "sideb_tank" : "sidea_tank") : (m_planSide ? "sideb" : "sidea"));
+        // 2026-11-19: the MT's facing fence (UpdateNefFacing).
+        if (m_planCache.fearSpell && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        {
+            add("mtleft");
+            add("mtright");
+        }
+    }
+    return names;
+}
+
+// The bot's spot outside the plan's phase rules (Nefarian sides / gather): own number spot, class spot, role spot, tank slot.
+std::string PartyBotAI::GetFightSpotName() const
+{
     // 23 (user 2026-11-15): a spot of this bot, then of its class (hunter, mage, ..), beats its role spot. 28 (user
     // 2026-11-16): the bot's own spot is saved under its role number (healer2), not its name. Tanks keep their slot
     // spots (mt, ot1..).
     if (m_role != ROLE_TANK)
     {
         std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+        // 2026-11-18 20:xx (user, try 11): the Tremor shaman of the MT's party stands on spot tremor (group spot, the user saves it).
+        if (IsNefTremorShaman() && FindSpot(spots, "tremor"))
+            return "tremor";
         std::string const own = GetNumberName();
         if (!own.empty() && FindSpot(spots, own.c_str()))
             return own;
@@ -11868,6 +12954,33 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
 {
     if (spot.style == PB_SPOT_STACKED)
         return "";
+    // 2026-11-18 15:4x: the middle of a spread spot's points. The spot's own x y can be stale (a spread re-save keeps the old
+    // centre: sidea_tank's centre lay beside the side B door), so a bot without a point stands there instead.
+    float midX = spot.x, midY = spot.y, midZ = spot.z;
+    if (spot.style == PB_SPOT_SPREAD && !spot.points.empty())
+    {
+        midX = midY = midZ = 0.0f;
+        for (PartyBotSpotPoint const& point : spot.points)
+        {
+            midX += point.x;
+            midY += point.y;
+            midZ += point.z;
+        }
+        midX /= spot.points.size();
+        midY /= spot.points.size();
+        midZ /= spot.points.size();
+    }
+    // 18:2x: phase 1 melee use their side's tank spot as home: the middle of the tank points (the points stay the tanks').
+    bool const sideTankSpot = spot.name == "sidea_tank" || spot.name == "sideb_tank";
+    if (sideTankSpot && m_role != ROLE_TANK)
+    {
+        x = midX;
+        y = midY;
+        z = me->GetMap()->GetHeight(midX, midY, midZ + 3.0f);
+        if (z <= INVALID_HEIGHT)
+            z = midZ;
+        return " (middle of the tank points)";
+    }
     std::vector<std::string> const names = spot.style == PB_SPOT_SPREAD ? SplitSpotGroup(spot.group) : std::vector<std::string>{ spot.name };
     // 28: a prepare spot ("pre_..") is shared by the bots whose prepare spot it is.
     bool const prepare = spot.name.compare(0, 4, "pre_") == 0;
@@ -11878,7 +12991,8 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
         {
             Player* pMember = itr->getSource();
             PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
-            if (pAI && std::find(names.begin(), names.end(), prepare ? pAI->GetPrepareSpotName() : pAI->GetRoleSpotName()) != names.end())
+            if (pAI && (!sideTankSpot || pAI->m_role == ROLE_TANK) &&
+                std::find(names.begin(), names.end(), prepare ? pAI->GetPrepareSpotName() : pAI->GetRoleSpotName()) != names.end())
                 order.push_back(pMember->GetGUIDLow());
         }
     }
@@ -11892,8 +13006,14 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     {
         if (index >= spot.points.size())
         {
-            snprintf(text, sizeof(text), " (spread %s: no point left, %u points for %u bots: stands on the spot)", spot.group.c_str(),
-                uint32(spot.points.size()), count);
+            if (!spot.points.empty())
+            {
+                x = midX;
+                y = midY;
+                z = midZ;
+            }
+            snprintf(text, sizeof(text), " (spread %s: no point left, %u points for %u bots: stands in the middle of the points)",
+                spot.group.c_str(), uint32(spot.points.size()), count);
             return text;
         }
         x = spot.points[index].x;
@@ -11982,6 +13102,30 @@ void PartyBotAI::LeaveRoleSpot(char const* why)
     SetHoldPosition(false); // also clears the role spot
 }
 
+// Phase 1 melee (sides plan): a drake they may fight - within PB_NEF_MELEE_SIDE_LEASH of their side spot (while they hold it)
+// and within PB_NEF_MELEE_HEAL_REACH of a living healer of their side (heal range 40). 2026-11-19 18:3x (17:49 log: melee idle
+// 25-55% of phase 1; the 17:48 rule measured to the centre of the side raid spot and the drake order picked drakes this rule then
+// refused): measured to the nearest own-side healer, and GetNefAddTarget picks only drakes that pass it.
+bool PartyBotAI::IsNefSideMeleeReach(Unit const* pAdd) const
+{
+    if (m_holdPosition && pAdd->GetMapId() == m_holdMapId &&
+        pAdd->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_NEF_MELEE_SIDE_LEASH)
+        return false;
+    bool anyHealer = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->IsInMap(me))
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_role == ROLE_HEALER && pAI->m_planSide == m_planSide)
+                        {
+                            anyHealer = true;
+                            if (pAdd->GetDistance2d(pMember) <= PB_NEF_MELEE_HEAL_REACH)
+                                return true;
+                        }
+    return !anyHealer;
+}
+
 bool PartyBotAI::IsLeashTargetNear() const
 {
     if (!m_roleSpotLeash || !m_holdPosition)
@@ -11990,13 +13134,80 @@ bool PartyBotAI::IsLeashTargetNear() const
     // 26 (user 2026-11-15 Razorgore: "tanks run around through the raid with 5 dragonspawn, cleave inside the raid"):
     // a tank whose target attacks it goes back to its spot (the enemies follow); it leaves the spot only to reach an
     // enemy that hits someone else.
-    if (m_role == ROLE_TANK && pVictim && pVictim->GetVictim() == me)
+    if (m_role == ROLE_TANK && pVictim && pVictim->GetVictim() == me && !IsNefTotem(pVictim)) // 2026-11-19: a totem is rooted
+    {
+        // 2026-11-19 19:2x (user: "FIX THE ZIG ZAG ... SIDE A"; 19:17 fight: side A OT4 ran 11 yd out toward drake spawn A, taunted,
+        // ran back to its spot and out again every 6-10 s): phase 1 of a sides plan, a side tank whose drake hits it stays where
+        // it stands while that is within PB_NEF_SIDE_TANK_STAY of its spot and not nearer its side's raid than the spot (the
+        // drake's Brood Power stays off the healers); the next drake is fetched from there.
+        if (IsSidePhase() && m_holdPosition && me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= PB_NEF_SIDE_TANK_STAY)
+            if (PartyBotSpot const* pSide = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), m_planSide == 0 ? "sidea" : "sideb"))
+            {
+                float cx = pSide->x, cy = pSide->y;
+                if (!pSide->points.empty())
+                {
+                    cx = cy = 0.0f;
+                    for (PartyBotSpotPoint const& pt : pSide->points)
+                    {
+                        cx += pt.x;
+                        cy += pt.y;
+                    }
+                    cx /= pSide->points.size();
+                    cy /= pSide->points.size();
+                }
+                float const spotToRaid = std::sqrt((m_holdX - cx) * (m_holdX - cx) + (m_holdY - cy) * (m_holdY - cy));
+                if (me->GetDistance2d(cx, cy) >= spotToRaid - 1.0f)
+                    return true;
+            }
         return false;
+    }
     // 2026-11-17 21:4x (Chromaggus 21:34: his centre 14.6-16 yd from spot melee, melee idle 37-57%): on hidecast plans the
     // distance is to his edge (combat reach), so a big dragon near the spot counts as near. Other plans unchanged.
     SizeFactor const size = GetBossExtras(m_leaderGuid).hideCastSpells.empty() ? SizeFactor::None : SizeFactor::CombatReach;
+    float leash = m_role == ROLE_TANK ? PB_TANK_LEASH : PB_MELEE_LEASH;
+    // 18:2x: phase 1 melee on their side's tank spot reach any drake (user try 5: "no leash for drakes"), the other side's too
+    // (sides 92 yd apart; user try 6: "help the other side when the own side has none"). 18:3x (pass 1): phase 3 the same from
+    // spot melee for the Bone Constructs.
+    // 2026-11-19 17:2x (user: "why are the fury warriors still running marathons? why didn't you keep them leashed in their side?"):
+    // phase 1 melee step out at most PB_NEF_MELEE_SIDE_LEASH from their side spot (no running to the other side); phase 3 as before.
+    if (m_role == ROLE_MELEE_DPS && IsSidePhase())
+    {
+        leash = PB_NEF_MELEE_SIDE_LEASH;
+        // 16:37: 4 melee died at the side B drake spawn point out of their healers' reach: see IsNefSideMeleeReach.
+        if (pVictim && !IsNefSideMeleeReach(pVictim))
+            return false;
+    }
+    else if (m_role == ROLE_MELEE_DPS && IsGatherPhase())
+        leash = PB_NEF_MELEE_LEASH;
+    // 2026-11-18 15:3x (Nefarian try 3: drakes on the side's raid 20-35 yd from the side tank spot were only shot at, Taunt
+    // needs melee reach): phase 1 of a sides plan, a side tank nothing hits fetches its side's add up to PB_NEF_SIDE_TANK_LEASH
+    // from its spot (the add then follows it back to the spot). A tank with enemies on it stays (they would follow it).
+    if (m_role == ROLE_TANK && IsSidePhase() && !HasMeleeAttacker())
+    {
+        leash = PB_NEF_SIDE_TANK_LEASH;
+        // 18:2x: the MT waits on spot mt (~110 yd from the side spots); a drake that picked it is fetched from there.
+        if (pVictim && pVictim->GetVictim() && GetSlotOf(GetTankSlots(), pVictim->GetVictim()) == PB_TANK_SLOT_MT)
+            leash = PB_NEF_MT_FETCH_LEASH;
+    }
+    if (IsNefTotem(pVictim)) // 2026-11-19 (user D): melee and free off-tanks reach their totem (GetNefTotemTarget)
+        leash = std::max(leash, PB_NEF_TOTEM_REACH_MELEE);
     return pVictim && pVictim->IsAlive() && pVictim->GetMapId() == m_holdMapId &&
-        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, size) <= (m_role == ROLE_TANK ? PB_TANK_LEASH : PB_MELEE_LEASH);
+        pVictim->GetDistance(m_holdX, m_holdY, m_holdZ, size) <= leash;
+}
+
+// An enemy hits this bot from within its melee reach.
+bool PartyBotAI::HasMeleeAttacker() const
+{
+    for (Unit const* pAttacker : me->GetAttackers())
+        if (pAttacker->IsAlive() && pAttacker->GetVictim() == me && me->CanReachWithMeleeAutoAttack(pAttacker))
+            return true;
+    return false;
+}
+
+// Tank: its target comes at it, or an enemy already hits it in melee reach (no ranged shot then).
+bool PartyBotAI::IsTankBusyInMelee(Unit const* pVictim) const
+{
+    return pVictim->GetVictim() == me || HasMeleeAttacker();
 }
 
 // Off-tank on a tank pull: holds where it stands (walking in early could aggro the boss before the
@@ -12029,8 +13240,8 @@ bool PartyBotAI::UpdateSpotGrab()
         // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
         // ranged). Not while an off-tank still waits its attack delay.
         if (m_otDelayBossGuid.IsEmpty() || m_otAttackFree)
-            if (Unit* pImmune = FindTauntImmuneBossFighting())
-                if (!me->CanReachWithMeleeAutoAttack(pImmune))
+            if (Unit* pImmune = IsNefBossTank() ? FindTauntImmuneBossFighting() : nullptr)
+                if (!me->CanReachWithMeleeAutoAttack(pImmune) && !IsNefSpotInReach(pImmune))
                 {
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): runs after taunt-immune %s (on %s, %.1f yd away)",
                         me->GetName(), GetTankSlotName(mySlot).c_str(), GetLogName(pImmune).c_str(),
@@ -12257,6 +13468,21 @@ bool PartyBotAI::UpdateThreatDrop()
 // Stoneclaw (no use on a raid boss). Water: any mana user -> Mana Spring, else Healing Stream (Mana Tide
 // stays when the stock code drops it). Fire: none - only Flametongue / Frost Resistance are allowed (no
 // damaging fire totems) and Flametongue overwrites Windfury and rogue poisons. A change is logged once.
+// The party's earth totem shaman on fearcast plans: the lowest-numbered living shaman of this bot's party.
+bool PartyBotAI::IsPartyEarthShaman() const
+{
+    if (me->GetClass() != CLASS_SHAMAN)
+        return false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pMember != me && pMember->GetSubGroup() == me->GetSubGroup() && pMember->GetClass() == CLASS_SHAMAN &&
+                        pMember->IsAlive() && pAI->GetClassNumber() < GetClassNumber())
+                        return false;
+    return true;
+}
+
 SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
 {
     bool tank = false, melee = false, mana = false;
@@ -12276,6 +13502,23 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
     SpellEntry const* pAir = tank ? (m_spells.shaman.pWindfuryTotem ? m_spells.shaman.pWindfuryTotem : m_spells.shaman.pGraceOfAirTotem) :
         m_spells.shaman.pTranquilAirTotem;
     SpellEntry const* pEarth = (tank || melee) ? m_spells.shaman.pStrengthOfEarthTotem : m_spells.shaman.pStoneskinTotem;
+    // 2026-11-18 Nefarian (plan line fearcast, user D3): Tremor Totem against the boss's fear, one per party (the lowest-numbered
+    // shaman of the party); exception to 20b's "never Tremor".
+    // 2026-11-19 16:5x (user: "shamans in each group use Earthbind Totem instead of Tremor, and change to Tremor when Nefarian
+    // lands"): that shaman drops Earthbind Totem (drakes slowed) until he landed, then Tremor Totem.
+    if (HasActiveBossProfile(m_leaderGuid) && me->HasSpell(PB_SPELL_TREMOR_TOTEM))
+    {
+        RefreshPlanCache();
+        // 2026-11-19 18:3x (user: Earthbind on a spot): with its side's Earthbind spot saved, the side's Earthbind shaman leaves its
+        // earth totem to UpdateNefEarthbind and the other earth shamans keep their normal earth totem in phase 1.
+        bool const bindSpot = m_planSide >= 0 && m_planCache.sidesOn &&
+            FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), m_planSide ? "earthbindb" : "earthbinda");
+        if (bindSpot && IsNefEarthbindShaman()) // phase 1 only
+            pEarth = nullptr;
+        else if (m_planCache.fearSpell && m_planCache.tremorOn && IsPartyEarthShaman() && !(bindSpot && !m_nefLandMs))
+            pEarth = !m_nefLandMs && me->HasSpell(PB_SPELL_EARTHBIND_TOTEM) ? sSpellMgr.GetSpellEntry(PB_SPELL_EARTHBIND_TOTEM) :
+                sSpellMgr.GetSpellEntry(PB_SPELL_TREMOR_TOTEM);
+    }
     SpellEntry const* pWater = mana ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
     if (!pWater)
         pWater = m_spells.shaman.pManaSpringTotem ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
@@ -12358,6 +13601,7 @@ bool PartyBotAI::UpdateBossCurse()
 
 // The threat cap's reference: the best slotted live tank that is not his current target (he goes to it when the
 // holder's threat is halved), with no such tank the best tank at all; never above the tank he hits now. 0 = no tank threat.
+#define PB_REF_MIN_BACKUP_SHARE 0.5f // fearcast plans without OT1: a backup tank below this share of the holder is no reference
 float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) const
 {
     PartyBotTankSlotMap const& slots = GetTankSlots();
@@ -12394,7 +13638,13 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
     // 2026-11-17 (user Chromaggus: "OT1 makes threat so he is always 2nd; DPS take it very slow"): plans with hidecast measure
     // against OT1 (alive, not the one he hits): damage dealers and OT2+ stay below it, so after Time Lapse he goes to OT1.
     // OT1 itself measures against the MT (alive): MT > OT1 > everyone else.
-    if (!GetBossExtras(m_leaderGuid).hideCastSpells.empty() && GetSlotOf(slots, me) == PB_TANK_SLOT_OT1)
+    // 2026-11-18 20:xx (user, try 11: "when the MT's Berserker Rage is on cooldown, OT1 uses its Rage on that Roar"): fearcast plans
+    // too, so OT1 is the one he takes while the MT is feared.
+    // (21:3x self-test 2: with fearcast too the damage dealers were held below OT1 for 75 s while OT1 fought drakes: reverted to
+    // hidecast plans only; the fear cover tank is the off-tank with the most threat instead, GetFearCover.)
+    PartyBotPlanExtras const capExtras = GetBossExtras(m_leaderGuid);
+    bool const ot1Second = !capExtras.hideCastSpells.empty();
+    if (ot1Second && GetSlotOf(slots, me) == PB_TANK_SLOT_OT1)
         for (auto const& slot : slots)
             if (slot.second == PB_TANK_SLOT_MT)
                 if (Unit* pMt = me->GetMap()->GetUnit(slot.first))
@@ -12403,7 +13653,7 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
                         refName = pMt->GetName();
                         return std::max(1.0f, pBoss->GetThreatManager().getThreat(pMt));
                     }
-    if (!GetBossExtras(m_leaderGuid).hideCastSpells.empty())
+    if (ot1Second)
         for (auto const& slot : slots)
             if (slot.second == PB_TANK_SLOT_OT1 && slot.first != (pHolder ? pHolder->GetObjectGuid() : ObjectGuid()) && slot.first != me->GetObjectGuid())
                 if (Unit* pOt1 = me->GetMap()->GetUnit(slot.first))
@@ -12427,6 +13677,22 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
     {
         reference = holderThreat;
         refName = pHolder->GetName();
+    }
+    // 2026-11-19 18:3x (17:49 fight, user: "OT1 dead = nobody dps, they stand there"): on fearcast plans OT2-OT4 leave him to the MT
+    // and OT1, so once OT1 died the backup was OT3 with 350 threat and every damage dealer held back for the rest of the fight.
+    // With no living OT1, a backup below PB_REF_MIN_BACKUP_SHARE of the holder's threat is no reference: the holder is.
+    if (capExtras.fearSpell && holderThreat > 0.0f && reference < holderThreat * PB_REF_MIN_BACKUP_SHARE)
+    {
+        bool ot1Alive = false;
+        for (auto const& slot : slots)
+            if (slot.second == PB_TANK_SLOT_OT1)
+                if (Unit const* pOt1 = me->GetMap()->GetUnit(slot.first))
+                    ot1Alive = ot1Alive || pOt1->IsAlive();
+        if (!ot1Alive)
+        {
+            reference = holderThreat;
+            refName = pHolder->GetName();
+        }
     }
     return reference;
 }
@@ -12610,9 +13876,10 @@ bool PartyBotAI::UpdateThreatCap()
     if (!m_threatCapped)
         return false;
 
-    // Holding back: no swings, no auto shot / wand, no cast running on the boss.
-    if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
-        me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
+    // Holding back: no swings, no auto shot / wand, no cast running on the boss (17:5x: only on the boss; adds are fought).
+    if (Spell* pRepeat = me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        if (pRepeat->m_targets.getUnitTarget() == pBoss)
+            me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
         if (pSpell->m_targets.getUnitTarget() == pBoss)
         {
@@ -12620,17 +13887,22 @@ bool PartyBotAI::UpdateThreatCap()
             ++m_fight.cancels;
         }
     if (Spell* pSpell = me->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
-        if (pSpell->m_targets.getUnitTarget() == pBoss || !pSpell->m_spellInfo->IsPositiveSpell())
+        if (pSpell->m_targets.getUnitTarget() == pBoss ||
+           (!pSpell->m_spellInfo->IsPositiveSpell() && pSpell->m_spellInfo->IsAreaOfEffectSpell() && pBoss->IsWithinDist(me, 40.0f) &&
+            me->GetVictim() == nullptr))
         {
             me->InterruptSpell(CURRENT_CHANNELED_SPELL, true);
             ++m_fight.cancels;
         }
-    if (me->GetVictim())
+    // 2026-11-18 17:5x (user, Nefarian try 5: "bots were idle with enemies in range"; every damage dealer held back 68-78 s
+    // because the hold stopped all attacks while the boss was capped): the hold only covers the boss (IsForbiddenTarget); a bot
+    // with another enemy attacking the group fights on.
+    if (me->GetVictim() == pBoss)
         me->AttackStop(true);
     if (Pet* pPet = me->GetPet())
         if (pPet->GetVictim() == pBoss)
             pPet->AttackStop(true);
-    return true;
+    return !SelectPartyAttackTarget();
 }
 
 // 20b: the camper of a device died: the nearest living rogue bot of the group takes the device over.
@@ -12899,7 +14171,7 @@ void PartyBotAI::FaceBossOnSpot()
         m_faceBossGuid.Clear();
         PartyBotBossProfile profile;
         if (!GetActiveBossProfile(m_leaderGuid, profile) ||
-            !(pBoss = me->FindNearestCreature(profile.entry, 150.0f, true)))
+            !(pBoss = me->FindNearestCreature(GetPlanBossEntry(profile), 150.0f, true)) || IsPlanIgnored(pBoss))
             return;
         m_faceBossGuid = pBoss->GetObjectGuid();
     }
@@ -13019,7 +14291,8 @@ bool PartyBotAI::UpdateHealJob()
         {
             m_healJobBossGuid.Clear();
             PartyBotBossProfile profile;
-            if (!GetActiveBossProfile(m_leaderGuid, profile) || !(pBoss = me->FindNearestCreature(profile.entry, 100.0f, true)))
+            if (!GetActiveBossProfile(m_leaderGuid, profile) ||
+                !(pBoss = me->FindNearestCreature(GetPlanBossEntry(profile), 100.0f, true)) || IsPlanIgnored(pBoss))
                 return false;
             m_healJobBossGuid = pBoss->GetObjectGuid();
         }
@@ -13109,7 +14382,7 @@ void PartyBotAI::UpdateCleavePosition()
         return;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: %s faces %s, %s: steps %.1f yd around it", me->GetName(),
         GetLogName(pVictim).c_str(), pVictim->GetVictim()->GetName(), why, me->GetDistance2d(x, y));
-    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
 }
 
 // Melee on its role spot: a target near the spot (PB_MELEE_LEASH) but out of melee reach is
@@ -13119,21 +14392,65 @@ void PartyBotAI::UpdateMeleeLeash()
     if (!IsLeashTargetNear())
         return;
     Unit* pVictim = me->GetVictim();
-    if (me->CanReachWithMeleeAutoAttack(pVictim) ||
+    // 2026-11-19 (user, kill 09:34: "a rogue and an OT ended up in front of Nefarian and just stood there attacking"; after a fear
+    // the melee were in his reach wherever they stopped: rogues 14-30 s in his front, 3 died to Cleave, 2 to Tail Lash in phase 3):
+    // fearcast plans, a bot he does not attack (not OT1, his fear cover behind the MT) in his front (Cleave, Shadow Flame) or rear
+    // (Tail Lash) re-enters his reach on the line from its saved spot, like the step-in.
+    auto const offFront = [pVictim](float dir)
+    {
+        float d = std::fmod(dir - pVictim->GetOrientation(), 2.0f * M_PI_F);
+        if (d < 0.0f)
+            d += 2.0f * M_PI_F;
+        return d > M_PI_F ? 2.0f * M_PI_F - d : d; // 0 = straight in front, PI = straight behind
+    };
+    float const sideAngle = offFront(pVictim->GetAngle(me));
+    bool badSide = false;
+    if (pVictim->GetVictim() != me && pVictim->IsCreature() && static_cast<Creature const*>(pVictim)->IsWorldBoss() &&
+        HasActiveBossProfile(m_leaderGuid) && !IsNefFearCoverTank()) // 2026-11-19 19:3x: the fear cover tank, not only OT1
+    {
+        RefreshPlanCache();
+        badSide = m_planCache.fearSpell && (sideAngle < PB_NEF_FRONT_HALF || sideAngle > PB_NEF_REAR_FROM);
+    }
+    if ((me->CanReachWithMeleeAutoAttack(pVictim) && !badSide) ||
        (me->IsMoving() && me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE))
         return;
     // 23a: step straight in from the own place toward the target, only just into melee reach (no chase
     // around it: behind a dragon is his tail). A moving target gets a new point once this one is reached.
     float const reach = std::max(1.0f, me->GetCombatReachToTarget(pVictim, false, 0.0f, true) - PB_MELEE_STEP_IN_MARGIN);
     float const angle = pVictim->GetAngle(m_holdX, m_holdY);
-    float const x = pVictim->GetPositionX() + reach * std::cos(angle);
-    float const y = pVictim->GetPositionY() + reach * std::sin(angle);
+    float x = pVictim->GetPositionX() + reach * std::cos(angle);
+    float y = pVictim->GetPositionY() + reach * std::sin(angle);
+    if (badSide)
+    {
+        // The point itself must be on his side, and not where it stands. 2026-11-19 (kill 12:30: the spread points of spot melee
+        // lay at 120-125 deg, in Tail Lash): a point in his front or tail moves around him to the limit (+ margin) on its side.
+        float pointAngle = offFront(angle);
+        if (pointAngle < PB_NEF_FRONT_HALF || pointAngle > PB_NEF_REAR_FROM)
+        {
+            float rel = std::fmod(angle - pVictim->GetOrientation(), 2.0f * M_PI_F);
+            if (rel < 0.0f)
+                rel += 2.0f * M_PI_F;
+            float const sideSign = rel > M_PI_F ? -1.0f : 1.0f;
+            pointAngle = pointAngle < PB_NEF_FRONT_HALF ? PB_NEF_FRONT_HALF + PB_NEF_SIDE_LIMIT_MARGIN : PB_NEF_REAR_FROM - PB_NEF_SIDE_LIMIT_MARGIN;
+            float const newAngle = pVictim->GetOrientation() + sideSign * pointAngle;
+            x = pVictim->GetPositionX() + reach * std::cos(newAngle);
+            y = pVictim->GetPositionY() + reach * std::sin(newAngle);
+        }
+        if (me->GetDistance2d(x, y) < 2.0f)
+            return;
+        if (!m_leashSteppedOut || !m_nefSideLogged)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: in his %s (%.0f deg), back to the side point of spot %s", me->GetName(),
+                sideAngle < PB_NEF_FRONT_HALF ? "front" : "tail", sideAngle * 180.0f / M_PI_F, m_roleSpotName.c_str());
+        m_nefSideLogged = true;
+    }
+    else
+        m_nefSideLogged = false;
     float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
     if (z <= INVALID_HEIGHT)
         z = pVictim->GetPositionZ();
     if (std::fabs(z - m_holdZ) > 3.0f)
         return; // 25: never step out to another floor (balcony)
-    me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
     if (!m_leashSteppedOut)
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: steps in from spot %s toward %s to reach him (%.1f yd from the spot, stands %.1f yd from him)",
@@ -13184,7 +14501,7 @@ static bool WalkToPoint(Player* pBot, float x, float y, float z, float reached =
         return true;
     }
     if (!pBot->IsMoving() || pBot->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
-        pBot->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+        pBot->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE | MOVE_STRAIGHT_PATH); // boss plans only
     return false;
 }
 
@@ -13356,11 +14673,53 @@ bool PartyBotAI::UpdateLeverJob()
 // PB_PULL_HEAL_EMERGENCY_PCT health.
 #define PB_PULL_HEAL_MT_THREAT 2000.0f
 #define PB_PULL_HEAL_EMERGENCY_PCT 40.0f
+// 2026-11-18 15:4x (Nefarian walk-through: try 2 he took healers at the landing, taunt-immune): phase2 plans, the same hold for
+// PB_NEF_LAND_HEAL_HOLD_MS after he landed, measured on him.
+#define PB_NEF_LAND_HEAL_HOLD_MS 15000
+#define PB_NEF_FLIGHT_HEAL_THREAT 300.0f
 bool PartyBotAI::HealHoldAtPull() const
 {
-    if (m_role != ROLE_HEALER || !GetBossExtras(m_leaderGuid).leverEntry)
+    if (m_role != ROLE_HEALER)
         return false;
-    Creature* pBoss = FindWorldBossNear(me, 100.0f);
+    Creature* pBoss = nullptr;
+    if (GetBossExtras(m_leaderGuid).leverEntry)
+        pBoss = FindWorldBossNear(me, 100.0f);
+    else
+    {
+        RefreshPlanCache();
+        if (!m_planCache.phase2Entry)
+            return false;
+        // 2026-11-19 16:3x (landings 12:14, 13:09, 16:20 lost: a healer had 647-1189 heal threat on him from his flight, the MT ~500
+        // after ~2 s of hits; he chased the healer and ended 14 yd off his landing point, his breath on the raid): while he flies in,
+        // a healer whose own threat on him reaches PB_NEF_FLIGHT_HEAL_THREAT pauses healing (a member below
+        // PB_PULL_HEAL_EMERGENCY_PCT still gets healed); the others keep healing their side.
+        if (!m_phase2Guid.IsEmpty() && !m_nefLandMs)
+            if (Creature* pFlying = me->GetMap()->GetCreature(m_phase2Guid))
+                if (pFlying->IsAlive() && pFlying->IsInCombat())
+                {
+                    float const myThreat = pFlying->GetThreatManager().getThreat(me);
+                    bool hold = myThreat >= PB_NEF_FLIGHT_HEAL_THREAT;
+                    if (hold)
+                        if (Group* pGroup = me->GetGroup())
+                            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && hold; itr = itr->next())
+                                if (Player* pMember = itr->getSource())
+                                    if (pMember->IsAlive() && pMember->IsInMap(me) && pMember->GetHealthPercent() < PB_PULL_HEAL_EMERGENCY_PCT &&
+                                        me->IsWithinDist(pMember, 40.0f))
+                                        hold = false;
+                    if (hold != m_flightHealHoldLogged)
+                    {
+                        m_flightHealHoldLogged = hold;
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: %s (threat on %s %.0f)", me->GetName(),
+                            hold ? "pauses heals until he lands (its heal threat on him is high)" : "heals again", pFlying->GetName(), myThreat);
+                    }
+                    return hold;
+                }
+        // 18:3x (pass 1): a healer still on its side (its side's drakes fight) keeps healing them. (20:47 extended the hold to
+        // his flight for every healer; self-test 21:07: the sides lost their healing while the drakes peaked: reverted.)
+        if (!m_phase2Guid.IsEmpty() && m_nefLandMs && !IsSidePhase() &&
+            WorldTimer::getMSTimeDiff(m_nefLandMs, WorldTimer::getMSTime()) < PB_NEF_LAND_HEAL_HOLD_MS)
+            pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+    }
     Unit const* pMt = nullptr;
     for (auto const& slot : GetTankSlots())
         if (slot.second == PB_TANK_SLOT_MT)
@@ -15765,7 +17124,7 @@ void PartyBotAI::UpdateKiteMovement()
             return;
         }
         if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
-            me->GetMotionMaster()->MovePoint(0, m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, MOVE_PATHFINDING | MOVE_RUN_MODE);
+            me->GetMotionMaster()->MovePoint(0, m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, PathMoveFlags(m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ));
         return;
     }
 
@@ -15828,7 +17187,7 @@ void PartyBotAI::UpdateKiteMovement()
     if (moveOn)
     {
         PartyBotKitePoint const& point = path[m_kiteIndex];
-        me->GetMotionMaster()->MovePoint(0, point.x, point.y, point.z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+        me->GetMotionMaster()->MovePoint(0, point.x, point.y, point.z, PathMoveFlags(point.x, point.y, point.z));
     }
 }
 
@@ -15877,7 +17236,7 @@ void PartyBotAI::StartKiteReturn()
         me->GetName(), m_kiteReturnX, m_kiteReturnY,
         me->GetDistance(m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, SizeFactor::None));
     SetKitePhase(PB_KITE_RETURN);
-    me->GetMotionMaster()->MovePoint(0, m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, MOVE_PATHFINDING | MOVE_RUN_MODE);
+    me->GetMotionMaster()->MovePoint(0, m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ, PathMoveFlags(m_kiteReturnX, m_kiteReturnY, m_kiteReturnZ));
 }
 
 // Returns true while the kite runs (the rest of the AI update is skipped).
@@ -16081,7 +17440,7 @@ bool PartyBotAI::UpdateKite()
             {
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Kite] %s: walks to the kite path start (%.0f yd)", me->GetName(),
                     GetKitePointDistance(me, path.front()));
-                me->GetMotionMaster()->MovePoint(0, path.front().x, path.front().y, path.front().z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+                me->GetMotionMaster()->MovePoint(0, path.front().x, path.front().y, path.front().z, PathMoveFlags());
             }
             return true;
         }
@@ -16188,7 +17547,7 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
         m_stepBackFailGuid.Clear();
         if (me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
             me->InterruptSpell(CURRENT_GENERIC_SPELL);
-        me->GetMotionMaster()->MovePoint(0, x, y, z, MOVE_PATHFINDING | MOVE_RUN_MODE);
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
         return true;
     }
 
@@ -16210,7 +17569,10 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
 
     // 25 (user 2026-11-15): in a boss fight, Feign Death every time it is ready together with the Frost Trap, lay
     // the trap while feigned (out of combat), stand up after PB_THREAT_FEIGN_MS and shoot on; the whole fight.
-    if (m_spells.hunter.pFeignDeath && m_spells.hunter.pFrostTrap && HasActiveBossProfile(m_leaderGuid) &&
+    // 2026-11-18 17:2x: not a side trapper of plan line traps (its Feign Death + trap are for its trap spot).
+    // 2026-11-19 (user: "Feign Death + traps only while the bow is off for the class call, not mindlessly"): not on bowoff plans.
+    if (m_spells.hunter.pFeignDeath && m_spells.hunter.pFrostTrap && HasActiveBossProfile(m_leaderGuid) && !(IsNefTrapper() && IsSidePhase()) &&
+        !GetBossExtras(m_leaderGuid).bowOffBeforeMs &&
         !me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && !me->IsNonMeleeSpellCasted(false) &&
         me->IsSpellReady(m_spells.hunter.pFeignDeath) && me->IsSpellReady(m_spells.hunter.pFrostTrap) &&
         CanTryToCastSpell(me, m_spells.hunter.pFeignDeath) && DoCastSpell(me, m_spells.hunter.pFeignDeath) == SPELL_CAST_OK)
@@ -16224,6 +17586,32 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
     if (Unit* pVictim = me->GetVictim())
     {
         CommandPetAttack(pVictim);
+
+        // 2026-11-18 20:2x (user: "hunters have this weird melee pose while waiting on auto shot, hard to know if they are shooting"):
+        // AttackStart starts melee for every bot (melee attack state + attack-start packet = melee stance, melee weapon out). A
+        // hunter with a usable ranged weapon and the target out of melee reach stops the melee swing (keeps its target) and holds
+        // the bow; in melee reach (or with a broken bow) it swings again (Raptor Strike / Wing Clip need it).
+        {
+            Item const* pBow = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+            bool const canShoot = pBow && !pBow->IsBroken();
+            bool const inReach = me->CanReachWithMeleeAutoAttack(pVictim);
+            if (canShoot && !inReach)
+            {
+                if (me->HasUnitState(UNIT_STATE_MELEE_ATTACKING))
+                {
+                    me->ClearUnitState(UNIT_STATE_MELEE_ATTACKING);
+                    me->SendMeleeAttackStop(pVictim);
+                }
+                if (me->GetSheath() != SHEATH_STATE_RANGED)
+                    me->SetSheath(SHEATH_STATE_RANGED);
+            }
+            else if (!me->HasUnitState(UNIT_STATE_MELEE_ATTACKING) && (inReach || !canShoot))
+            {
+                me->Attack(pVictim, true);
+                if (me->GetSheath() != SHEATH_STATE_MELEE)
+                    me->SetSheath(SHEATH_STATE_MELEE);
+            }
+        }
 
         // Walking away: instant shots only (CanTryToCastSpell), no melee strikes.
         if (HunterStepBack(pVictim) || IsSteppingBack())
@@ -16579,8 +17967,10 @@ void PartyBotAI::UpdateInCombatAI_Mage()
                 return;
         }
 
+        // 2026-11-18 19:2x (Nefarian try 9: mages cast 17-27 Scorches each, ~250 dps against ~310 for Frostbolt / Fireball, on
+        // every target under 20%): Scorch only as the finishing hit (the target has less health than PB_SCORCH_FINISH_HP).
         if (m_spells.mage.pScorch &&
-           (pVictim->GetHealthPercent() < 20.0f) &&
+           (pVictim->GetHealth() < PB_SCORCH_FINISH_HP) &&
             CanTryToCastSpell(pVictim, m_spells.mage.pScorch))
         {
             if (DoCastSpell(pVictim, m_spells.mage.pScorch) == SPELL_CAST_OK)
@@ -17006,7 +18396,10 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
-        if (longTarget && m_spells.warlock.pCorruption &&
+        // 2026-11-18 19:2x (Nefarian try 9: 0 Corruptions on 15k-health drakes; instant with Improved Corruption, ~820 damage per
+        // global cooldown beats Shadow Bolt): instant Corruption also on targets with PB_CORRUPTION_MIN_HP or more.
+        bool const instantCorruption = m_spells.warlock.pCorruption && m_spells.warlock.pCorruption->GetCastTime(me) == 0;
+        if ((longTarget || (instantCorruption && pVictim->GetHealth() >= PB_CORRUPTION_MIN_HP)) && m_spells.warlock.pCorruption &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pCorruption))
         {
             if (DoCastSpell(pVictim, m_spells.warlock.pCorruption) == SPELL_CAST_OK)
@@ -17263,8 +18656,19 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
         {
             if (!me->GetAttackers().empty())
             {
+                // 2026-11-18 22:0x (Nefarian self-test 4: the MT took 30.6k melee in ~60 s and used Shield Block 6 times; Heroic
+                // Strike kept its rage under 40): fearcast plans, the tank a world boss hits uses Shield Block whenever it is ready.
+                bool bossOnMe = false;
+                if (m_role == ROLE_TANK && HasActiveBossProfile(m_leaderGuid))
+                {
+                    RefreshPlanCache();
+                    if (m_planCache.fearSpell)
+                        for (Unit const* pAttacker : me->GetAttackers())
+                            if (pAttacker->GetVictim() == me && pAttacker->IsCreature() && static_cast<Creature const*>(pAttacker)->IsWorldBoss())
+                                bossOnMe = true;
+                }
                 if (m_spells.warrior.pShieldBlock &&
-                    (m_role != ROLE_TANK || me->GetHealthPercent() < PB_SHIELD_BLOCK_HEALTH_PCT ||
+                    (m_role != ROLE_TANK || bossOnMe || me->GetHealthPercent() < PB_SHIELD_BLOCK_HEALTH_PCT ||
                      me->GetPower(POWER_RAGE) >= PB_SHIELD_BLOCK_SPARE_RAGE) &&
                     CanTryToCastSpell(me, m_spells.warrior.pShieldBlock))
                 {
@@ -17628,8 +19032,11 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
         bool const snDLow = m_spells.rogue.pSliceAndDice && (!pSnD || pSnD->GetAuraDuration() < 3000) &&
             pVictim->GetHealthPercent() > 10.0f;
         uint8 const comboPoints = me->GetComboPoints();
+        // 19:2x (Nefarian try 9: 0-1 Eviscerate against 33-43 Sinister Strikes; 15k-health drakes die before 5 points): also from
+        // 3 points on a non-boss target under PB_EVISCERATE_EARLY_HP health.
         if (comboPoints > 4 || (me->GetMap()->IsRaid() &&
-           ((snDLow && comboPoints >= 2) || (comboPoints >= 3 && pVictim->GetHealthPercent() < 25.0f))))
+           ((snDLow && comboPoints >= 2) || (comboPoints >= 3 && (pVictim->GetHealthPercent() < 25.0f ||
+            (!IsBossTarget(pVictim) && pVictim->GetHealth() < PB_EVISCERATE_EARLY_HP))))))
         {
             std::vector<SpellEntry const*> vSpells;
 
@@ -18225,4 +19632,2102 @@ void PartyBotAI::UpdateInCombatAI_Druid()
             break;
         }
     }
+}
+
+// =====================================================================================================================
+// 2026-11-18 Nefarian (user brief NEFARIAN_BRIEF.md section D, plan 469_nefarian). Every rule below is off without its plan
+// line: ignore, phase2, sides, killfor, mc, fearcast, tremor, callheal, calliceblock, callhold, spareranged, gather
+// (pausecall: PlayerBotMgr.cpp UpdatePauseCall).
+#define PB_PLAN_CACHE_MS 1000               // plan extras copy, phase 2 boss and own side refreshed this often
+#define PB_NEF_PHASE2_RANGE 250.0f          // phase 2 boss search (he spawns high above the throne room)
+#define PB_NEF_FEAR_WINDOW_MS 6500          // fear timer: random 0-5 s on top of first/every, plus his 1.5 s cast
+#define PB_NEF_STANCE_DANCE_MS 2000         // a tank waits in Berserker Stance this long at most for Berserker Rage
+#define PB_NEF_FEAR_REACT_MS 300            // fearcast: the holder's Rage must be ready this long before his fear cast ends
+#define PB_NEF_FEAR_LAST_MS 400             // fearcast: holder still without Rage this close to the cast end: Will of the Forsaken
+#define PB_NEF_FEAR_COVER_KEEP_MS 15000     // fearcast: one cover decision per fear cast (fears are 25+ s apart)
+#define PB_NEF_DPS_HOLD_MAX_MS 30000        // dpsdelay: damage dealers start at the latest this long after he landed
+#define PB_NEF_GATHER_SHOUT_YD 10.0f        // Challenging Shout radius
+#define PB_NEF_GATHER_SHOUT_MIN 3           // gather adds within it, not on a tank
+#define PB_NEF_GATHER_SPOT_YD 4.0f          // gather tank this far from spot adds walks back to it
+#define PB_NEF_GATHER_SEARCH 100.0f
+#define PB_NEF_SIDE_ADD_SEARCH 150.0f       // side adds still fighting (phase 1 goes on)
+#define PB_NEF_SIDE_SPAWN_YD 25.0f          // summoned this close to a side spawn point = a side add
+#define PB_NEF_LANDED_MAX_Z 480.0f          // phase 2 boss below this height = on the floor (lands at 476.8, spawns at 534.7)
+
+// Off-tank slot -> side: OT1 b, OT2 a, OT3 b, OT4 a (the MT has none).
+static int8 NefTankSide(uint8 slot)
+{
+    return int8(slot % 2 == 0 ? 1 : 0);
+}
+
+void PartyBotAI::RefreshPlanCache() const
+{
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_planCacheMs && WorldTimer::getMSTimeDiff(m_planCacheMs, now) < PB_PLAN_CACHE_MS)
+        return;
+    m_planCacheMs = now ? now : 1;
+    m_planCache = GetBossExtras(m_leaderGuid);
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pPhase2 = ex.phase2Entry && me->IsInWorld() ? me->FindNearestCreature(ex.phase2Entry, PB_NEF_PHASE2_RANGE, true) : nullptr;
+    m_phase2Guid = pPhase2 ? pPhase2->GetObjectGuid() : ObjectGuid();
+    m_planSide = ComputeSide();
+    // 2026-11-18 17:2x (user, try 4 item 5): the plan's MT healers = healer numbers 1..mthealers.
+    m_nefMtHealer = ex.mtHealers && m_role == ROLE_HEALER && GetRoleNumber() >= 1 && GetRoleNumber() <= ex.mtHealers;
+    // 2026-11-18 15:05 (try 2: everyone left the drakes when Nefarian appeared in the air, 5 drakes killed the raid): side adds
+    // (summoned at a side spawn point) still fighting keep phase 1 going. 17:2x (user, try 4 item 5: "each side's bots finish
+    // their side's drakes, then go to their P2 spot"): only this bot's side's adds count.
+    m_sideAddsAlive = false;
+    m_nefAnyAddsAlive = false;
+    m_nefSideAddsAnyAlive = false;
+    m_ownSideAddNow = false;
+    if (ex.sidesOn && me->IsInWorld())
+    {
+        std::list<Unit*> units;
+        MaNGOS::AnyUnitInObjectRangeCheck check(me, PB_NEF_SIDE_ADD_SEARCH);
+        MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+        Cell::VisitAllObjects(me, searcher, PB_NEF_SIDE_ADD_SEARCH);
+        for (Unit const* pUnit : units)
+            if (Creature const* pAdd = pUnit->ToCreature())
+                if (pAdd->IsAlive() && pAdd->IsInCombat() && !pAdd->IsWorldBoss() && IsSideSpawned(pAdd))
+                {
+                    m_nefAnyAddsAlive = m_nefSideAddsAnyAlive = !m_phase2Guid.IsEmpty();
+                    if (GetEnemySide(pAdd) == m_planSide)
+                    {
+                        m_ownSideAddNow = true;
+                        m_sideAddsAlive = !m_phase2Guid.IsEmpty();
+                        break;
+                    }
+                }
+    }
+    m_gatherPhase = false;
+    if (ex.gatherEntry && me->IsInWorld())
+    {
+        std::list<Creature*> adds;
+        me->GetCreatureListWithEntryInGrid(adds, ex.gatherEntry, PB_NEF_GATHER_SEARCH);
+        for (Creature const* pAdd : adds)
+            if (pAdd->IsAlive() && pAdd->IsInCombat())
+                m_gatherPhase = true;
+    }
+    if (m_gatherPhase && !m_phase2Guid.IsEmpty())
+        m_nefAnyAddsAlive = true;
+}
+
+// Sides (plan line sides): the MT none (spot mt), off-tanks OT1 b, OT2 a, OT3 b, OT4 a; classes named in the line on their side; every other class
+// split in half per side. Order: group, class, class number.
+int8 PartyBotAI::ComputeSide() const
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    if (!ex.sidesOn)
+        return -1;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    uint8 const mySlot = GetSlotOf(slots, me);
+    // 18:2x (try 7: he landed 13 s after he appeared, the MT's walk from spot sidea_tank to spot mt is 114 yd = ~16 s): the MT
+    // has no side, it waits on spot mt the whole phase 1; off-tanks OT1 b, OT2 a, OT3 b, OT4 a.
+    if (mySlot == PB_TANK_SLOT_MT)
+        return -1;
+    if (mySlot != PB_TANK_SLOT_NONE)
+        return NefTankSide(mySlot);
+    auto fixedSide = [&ex](uint8 cls) -> int8
+    {
+        for (auto const& entry : ex.sideClasses)
+            if (entry.first == cls)
+                return int8(entry.second);
+        return -1;
+    };
+    int8 const myFixed = fixedSide(me->GetClass());
+    if (myFixed >= 0)
+        return myFixed;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return -1;
+    struct SideMember { uint8 kind; uint8 cls; uint32 number; ObjectGuid guid; }; // kind: 0 healer, 1 melee, 2 hunter, 3 caster
+    std::vector<SideMember> members;
+    uint32 dps[2] = { 0, 0 };
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        // 2026-11-18 19:5x (try 10: Nefarius mind-controlled Doyatof 19:14:51-19:15:06; a mind-controlled bot runs a temporary AI
+        // (Player::SetControlledBy), so it dropped out of this split and the odd hunter changed sides for 15 s: Jovagod walked
+        // 98 yd to the other side's trap spot): a member under mind control counts with its own bot AI.
+        PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
+        if (!pAI && pMember && pMember->GetSession())
+            if (PlayerBotEntry const* pBot = pMember->GetSession()->GetBot())
+                pAI = dynamic_cast<PartyBotAI const*>(pBot->ai.get());
+        if (!pAI || GetSlotOf(slots, pMember) != PB_TANK_SLOT_NONE || pAI->m_role == ROLE_TANK)
+            continue;
+        bool const isDps = pAI->m_role == ROLE_MELEE_DPS || pAI->m_role == ROLE_RANGE_DPS;
+        int8 const fixed = fixedSide(pMember->GetClass());
+        if (fixed >= 0)
+        {
+            if (isDps)
+                ++dps[fixed];
+            continue;
+        }
+        uint8 const kind = pAI->m_role == ROLE_HEALER ? 0 : pAI->m_role == ROLE_MELEE_DPS ? 1 :
+            pMember->GetClass() == CLASS_HUNTER ? 2 : 3;
+        if (pAI->m_role != ROLE_HEALER && !isDps)
+            continue;
+        members.push_back({ kind, pMember->GetClass(), pAI->GetClassNumber(), pMember->GetObjectGuid() });
+    }
+    std::sort(members.begin(), members.end(), [](SideMember const& a, SideMember const& b)
+    {
+        return a.kind != b.kind ? a.kind < b.kind : a.cls != b.cls ? a.cls < b.cls : a.number < b.number;
+    });
+    // 2026-11-18 15:3x (try 3: "first melee/hunter per side, rest to the side with fewer damage dealers" sent 7 of 8 melee to
+    // side B, because the 8 frost mages fill side A; side A's Chromatic had 1 melee): healers, melee and hunters alternate
+    // (half of each per side, user D5); the other casters go to the side with fewer damage dealers.
+    // 2026-11-18 18:1x (user, try 6: "side A has almost all mages + melee, side B is overrun"; "balance by real DPS, equal
+    // healing"): every class is split in half (same class and gear = same damage / healing); an odd one goes to the side with
+    // fewer of that group (healers / damage dealers). Classes named in the sides line keep their side.
+    std::map<ObjectGuid, int8> sides;
+    uint32 healers[2] = { 0, 0 };
+    size_t i = 0;
+    while (i < members.size())
+    {
+        size_t j = i;
+        while (j < members.size() && members[j].kind == members[i].kind && members[j].cls == members[i].cls)
+            ++j;
+        uint32* count = members[i].kind == 0 ? healers : dps;
+        int8 side = count[1] < count[0] ? 1 : 0;
+        for (size_t k = i; k < j; ++k)
+        {
+            sides[members[k].guid] = side;
+            ++count[side];
+            side = int8(1 - side);
+        }
+        i = j;
+    }
+    auto const mine = sides.find(me->GetObjectGuid());
+    return mine != sides.end() ? mine->second : -1;
+}
+
+// Summoned within PB_NEF_SIDE_SPAWN_YD of a side spawn point (a side add).
+bool PartyBotAI::IsSideSpawned(Creature const* pCreature) const
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    // 2026-11-18 20:2x (user, try 11 fight 20:04: "raid moves to the a and b side when the skeleton pack spawns at 20%"; the Bone
+    // Constructs rise from drake bones near the spawn points, counted as side adds and sent every bot back to the phase 1 side
+    // spots at 20:12:53; 9 died to Shadow Flame crossing the room): the gather adds (phase 3) are never side adds.
+    if (ex.gatherEntry && pCreature->GetEntry() == ex.gatherEntry)
+        return false;
+    float x = 0.0f, y = 0.0f, z = 0.0f, o = 0.0f;
+    pCreature->GetSummonPoint(x, y, z, o);
+    if (!ex.sidesOn || (x == 0.0f && y == 0.0f))
+        return false;
+    for (int i = 0; i < 2; ++i)
+        if ((x - ex.sideX[i]) * (x - ex.sideX[i]) + (y - ex.sideY[i]) * (y - ex.sideY[i]) <= PB_NEF_SIDE_SPAWN_YD * PB_NEF_SIDE_SPAWN_YD)
+            return true;
+    return false;
+}
+
+// Phase 1 for this bot: sides plan, no phase 2 boss yet, or his side adds still fight (the MT: until he landed; it takes him).
+bool PartyBotAI::IsSidePhase() const
+{
+    RefreshPlanCache();
+    if (!m_planCache.sidesOn || m_planSide < 0)
+        return false;
+    if (m_phase2Guid.IsEmpty())
+        return true;
+    // 18:2x (try 7): the MT has no side (ComputeSide): it waits on spot mt the whole phase 1 and is never here.
+    // 2026-11-18 17:2x (user, try 4 item 5: "the MT went to Nefarian alone, nobody followed, MT died"): when he appears the MT's
+    // healers (mthealers) go to their phase 2 spot at once; the others finish their side's adds first. 17:5x (user, try 5: "melee
+    // stood idle; until every drake is dead all DPS kill drakes"): melee stay free on the drakes until no drake fights at all
+    // (on their phase 2 spot the leash would keep them off drakes elsewhere).
+    if (m_nefMtHealer)
+        return false;
+    if (m_role == ROLE_MELEE_DPS)
+        return m_nefSideAddsAnyAlive;
+    return m_sideAddsAlive;
+}
+
+// 2026-11-18 17:2x (user, try 4 item 5: "a side tank brings leftover drakes to the Adds (P3) spot if its side is gone"): the phase 2
+// boss is up, this side tank's side has no adds left (its side went to the phase 2 spots) but adds still hit it, spot adds saved.
+// 2026-11-19 (user E, Nefarian walked to the edge: 09:26:29-09:27:30 5x, 10:21:43): the phase 2 boss himself is no leftover add:
+// the fear cover he turns to while the MT is feared stays where it is (it walked to spot adds, 49 yd, and he followed it).
+bool PartyBotAI::IsNefLeftoverTank() const
+{
+    if (m_role != ROLE_TANK || !m_planCache.sidesOn || m_phase2Guid.IsEmpty() || IsSidePhase() ||
+        GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        return false;
+    bool addOnMe = false;
+    for (Unit const* pAttacker : me->GetAttackers())
+    {
+        if (!pAttacker->IsAlive() || pAttacker->GetVictim() != me || IsNefTotem(pAttacker)) // 2026-11-19: a totem is no add
+            continue;
+        if (pAttacker->GetObjectGuid() == m_phase2Guid)
+            return false;
+        addOnMe = addOnMe || me->CanReachWithMeleeAutoAttack(pAttacker);
+    }
+    if (!addOnMe)
+        return false;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    return FindSpot(spots, "adds") != nullptr;
+}
+
+int8 PartyBotAI::GetEnemySide(Unit const* pUnit) const
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature const* pCreature = pUnit ? pUnit->ToCreature() : nullptr;
+    if (!ex.sidesOn || !pCreature || pCreature->IsWorldBoss())
+        return -1;
+    float x = 0.0f, y = 0.0f, z = 0.0f, o = 0.0f;
+    pCreature->GetSummonPoint(x, y, z, o);
+    if (x == 0.0f && y == 0.0f)
+        pCreature->GetRespawnCoord(x, y, z);
+    float const dA = (x - ex.sideX[0]) * (x - ex.sideX[0]) + (y - ex.sideY[0]) * (y - ex.sideY[0]);
+    float const dB = (x - ex.sideX[1]) * (x - ex.sideX[1]) + (y - ex.sideY[1]) * (y - ex.sideY[1]);
+    return dA <= dB ? 0 : 1;
+}
+
+bool PartyBotAI::IsPlanIgnored(Unit const* pUnit) const
+{
+    if (!pUnit || pUnit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    RefreshPlanCache();
+    std::vector<uint32> const& ignore = m_planCache.ignoreEntries;
+    return !ignore.empty() && std::find(ignore.begin(), ignore.end(), pUnit->GetEntry()) != ignore.end();
+}
+
+// Plan dpsdelay on a phase 2 plan: damage dealers leave the phase 2 boss alone until a tank held him dpsdelay s (at the
+// latest PB_NEF_DPS_HOLD_MAX_MS after he landed: a dead MT never blocks them).
+bool PartyBotAI::IsPhase2DpsHeld(Unit const* pUnit) const
+{
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || pUnit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    if (!ex.phase2Entry || pUnit->GetEntry() != ex.phase2Entry || !ex.dpsDelaySeconds)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_nefLandMs && WorldTimer::getMSTimeDiff(m_nefLandMs, now) >= PB_NEF_DPS_HOLD_MAX_MS)
+        return false;
+    bool const held = !m_nefMtSinceMs || WorldTimer::getMSTimeDiff(m_nefMtSinceMs, now) < ex.dpsDelaySeconds * IN_MILLISECONDS;
+    if (held && (!m_nefDpsHeldLogMs || WorldTimer::getMSTimeDiff(m_nefDpsHeldLogMs, now) >= 5000))
+    {
+        m_nefDpsHeldLogMs = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: waits for the tank on %s (DPS start after %u s)", me->GetName(),
+            pUnit->GetName(), ex.dpsDelaySeconds);
+    }
+    return held;
+}
+
+// 2026-11-18 15:04 (try 2: the MT ran 94 yd to grab Nefarian while he still flew in): the phase 2 boss before he landed.
+bool PartyBotAI::IsPhase2Flying(Unit const* pUnit) const
+{
+    if (pUnit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.phase2Entry && pUnit->GetEntry() == m_planCache.phase2Entry && !m_nefLandMs && !IsNefEarlyMtHit(pUnit);
+}
+
+// 2026-11-19 12:2x (user 12:16 fight: "main tank was extremely slow in taking him", he chased a healer 60 yd into the room): the
+// boss script walks him on the floor from his touchdown point to his landing point, stops ~1 s, then chases the top threat (a
+// healer: heal threat). The MT on spot mt hits him as soon as he walks on the floor (below PB_NEF_LANDED_MAX_Z) within its melee
+// reach, before he landed, so it has the top threat when he starts to chase. Only the MT, only from where it stands.
+bool PartyBotAI::IsNefEarlyMtHit(Unit const* pUnit) const
+{
+    return m_role == ROLE_TANK && m_roleSpotName == "mt" && m_planCache.fearSpell && !m_nefLandMs &&
+        pUnit->GetPositionZ() < PB_NEF_LANDED_MAX_Z && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT &&
+        me->CanReachWithMeleeAutoAttack(pUnit);
+}
+
+// 2026-11-18 18:1x (user, try 6: "bots stand on their own side; own side's drakes first; help the other side only when the own
+// side has no drake alive; any drake attacking a healer or caster of the own side is killed at once"): phase 1 of a sides plan,
+// for damage dealers and tanks an add of the other side is off limits while an add of the own side fights, unless it attacks a
+// member of the own side (damage dealers: a healer or ranged; tanks: anyone).
+bool PartyBotAI::IsNefOffSideAdd(Unit const* pUnit) const
+{
+    // 18:3x (pass 1: a caster on its spot whose own drakes were out of reach stood idle beside the other side's drakes): ranged
+    // shoot what is in reach, own side first (GetNefAddTarget order); the rule holds melee and tanks (they move).
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_TANK) || pUnit->GetTypeId() != TYPEID_UNIT || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    Creature const* pAdd = static_cast<Creature const*>(pUnit);
+    if (!m_planCache.sidesOn || m_planSide < 0 || !m_ownSideAddNow || !IsSidePhase() || !IsSideSpawned(pAdd) ||
+        GetEnemySide(pAdd) == m_planSide)
+        return false;
+    if (Unit const* pVictim = pAdd->GetVictim())
+    {
+        if (pVictim == me)
+            return false;
+        if (pVictim->IsPlayer())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(const_cast<Unit*>(pVictim)->ToPlayer()->AI()))
+                if (pAI->m_planSide == m_planSide &&
+                   (m_role == ROLE_TANK || pAI->m_role == ROLE_HEALER || pAI->m_role == ROLE_RANGE_DPS))
+                    return false;
+    }
+    return true;
+}
+
+// 2026-11-18 17:5x (user, try 5 item 3: "until every drake is dead, all DPS kill drakes, never Nefarian"; P3 the same for the
+// Bone Constructs): damage dealers leave the phase 2 boss while side adds or gather adds fight.
+bool PartyBotAI::IsPhase2AddsFirst(Unit const* pUnit) const
+{
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || pUnit->GetTypeId() != TYPEID_UNIT)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.sidesOn && m_planCache.phase2Entry && pUnit->GetEntry() == m_planCache.phase2Entry && m_nefAnyAddsAlive;
+}
+
+// 2026-11-18 17:5x (user, try 5 item 3) / 2026-11-19: a tank that is no phase 2 boss tank leaves him while he is on someone else or
+// the holder hits him in melee reach (the leave rule in UpdateTankDuty; IsForbiddenTarget so it does not pick him again).
+bool PartyBotAI::IsNefBossLeftToHolder(Unit const* pUnit) const
+{
+    if (m_role != ROLE_TANK || !pUnit || pUnit->GetTypeId() != TYPEID_UNIT || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    if (!m_planCache.sidesOn || !m_planCache.phase2Entry || pUnit->GetEntry() != m_planCache.phase2Entry || IsNefBossTank() ||
+        m_nefWhiteHit)
+        return false;
+    if (pUnit->GetVictim() != me)
+        return true;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = pMember != me ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr)
+                    if (pAI->IsNefHolder() && pMember->GetVictim() == pUnit && pMember->CanReachWithMeleeAutoAttack(pUnit))
+                        return true;
+    return false;
+}
+
+// 2026-11-19 (kill 12:30: OT1 came from its phase 1 side, ran straight at him and stood in his tail all phase 2, 37 Tail Lashes):
+// fearcast plans, phase 2: a tank whose spot point lies in his melee reach walks to its spot instead of running at him.
+bool PartyBotAI::IsNefSpotInReach(Unit const* pBoss) const
+{
+    if (!m_planCache.fearSpell || m_phase2Guid.IsEmpty() || pBoss->GetObjectGuid() != m_phase2Guid || IsSidePhase())
+        return false;
+    return pBoss->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <=
+        me->GetCombatReachToTarget(pBoss, false, 0.0f, true) - PB_MELEE_STEP_IN_MARGIN;
+}
+
+// User D: an off-tank that is free for the corrupted totems: not the MT, no phase 2 boss tank now, not gathering.
+bool PartyBotAI::IsNefTotemTank() const
+{
+    if (m_role != ROLE_TANK || !HasActiveBossProfile(m_leaderGuid) || m_phase2Guid.IsEmpty())
+        return false;
+    RefreshPlanCache();
+    return GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT && !IsNefBossTank() && !(IsGatherTank() && m_gatherPhase);
+}
+
+// User D: melee, ranged (casters + hunters) and free off-tanks each spread over the corrupted totems they can reach: each bot
+// takes the totem at its place in its group (by guid) modulo the totems (by guid). Melee and off-tanks: totems within
+// PB_NEF_TOTEM_REACH_MELEE of their spot; casters / hunters: within their reach from where they stand, in sight. Every 500 ms.
+Unit* PartyBotAI::GetNefTotemTarget(char const*& reason) const
+{
+    int group;
+    if (m_role == ROLE_MELEE_DPS)
+        group = 0;
+    else if (m_role == ROLE_RANGE_DPS)
+        group = 1;
+    else if (IsNefTotemTank())
+        group = 2;
+    else
+        return nullptr;
+    if (!HasActiveBossProfile(m_leaderGuid) || m_phase2Guid.IsEmpty())
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_nefTotemMs && WorldTimer::getMSTimeDiff(m_nefTotemMs, now) < 500)
+    {
+        Unit* pCached = m_nefTotemGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_nefTotemGuid);
+        if (pCached && pCached->IsAlive() && IsValidHostileTarget(pCached))
+        {
+            reason = "totem spread";
+            return pCached;
+        }
+        if (m_nefTotemGuid.IsEmpty())
+            return nullptr;
+    }
+    m_nefTotemMs = now ? now : 1;
+    m_nefTotemGuid.Clear();
+    float const reach = group == 0 ? PB_NEF_TOTEM_REACH_MELEE_NEAR : group == 2 ? PB_NEF_TOTEM_REACH_MELEE :
+        me->GetClass() == CLASS_HUNTER ? PB_NEF_TOTEM_REACH_HUNTER : PB_NEF_TOTEM_REACH_CASTER;
+    float const search = group != 1 ? reach + me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) : reach;
+    std::list<Unit*> units;
+    MaNGOS::AnyUnitInObjectRangeCheck check(me, search);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+    Cell::VisitAllObjects(me, searcher, search);
+    std::vector<Unit*> totems;
+    for (Unit* pUnit : units)
+    {
+        if (!IsNefTotem(pUnit) || !pUnit->IsAlive() || !pUnit->IsInCombat() || !IsValidHostileTarget(pUnit))
+            continue;
+        if (group != 1 ? pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > reach :
+            me->GetDistance(pUnit, SizeFactor::None) > reach || !me->IsWithinLOSInMap(pUnit))
+            continue;
+        totems.push_back(pUnit);
+    }
+    if (totems.empty())
+        return nullptr;
+    // 16:3x: a totem it already hits stays its totem until it dies (no switching when new totems appear).
+    if (Unit* pVictim = me->GetVictim())
+        if (std::find(totems.begin(), totems.end(), pVictim) != totems.end())
+        {
+            m_nefTotemGuid = pVictim->GetObjectGuid();
+            reason = "totem spread";
+            return pVictim;
+        }
+    std::sort(totems.begin(), totems.end(), [](Unit const* a, Unit const* b) { return a->GetObjectGuid() < b->GetObjectGuid(); });
+    std::vector<ObjectGuid> members;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pMember->IsAlive() && (group == 0 ? pAI->m_role == ROLE_MELEE_DPS : group == 1 ? pAI->m_role == ROLE_RANGE_DPS :
+                        pAI->IsNefTotemTank()))
+                        members.push_back(pMember->GetObjectGuid());
+    std::sort(members.begin(), members.end());
+    size_t const index = std::find(members.begin(), members.end(), me->GetObjectGuid()) - members.begin();
+    Unit* pTotem = totems[index % totems.size()];
+    m_nefTotemGuid = pTotem->GetObjectGuid();
+    reason = "totem spread";
+    return pTotem;
+}
+
+// User D, on a corrupted totem: tanks only auto-attack (no abilities, no threat logic); casters with a wand shoot it (no spells).
+// Melee and hunters use their normal single-target attacks (area and chain spells are refused on totems: CanTryToCastSpell).
+bool PartyBotAI::UpdateNefTotemAttack()
+{
+    Unit* pVictim = me->GetVictim();
+    // 2026-11-19 19:3x: a white-hitting off-tank uses no abilities on him (its threat stays below OT1 / OT2).
+    if (m_role == ROLE_TANK && m_nefWhiteHit && pVictim && pVictim->GetObjectGuid() == m_phase2Guid)
+        return true;
+    if (!IsNefTotem(pVictim))
+        return false;
+    if (m_role == ROLE_TANK)
+        return true;
+    if (m_role != ROLE_RANGE_DPS || me->GetClass() == CLASS_HUNTER || !me->HasSpell(PB_SPELL_SHOOT_WAND))
+        return false;
+    Item const* pRanged = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+    if (!pRanged || pRanged->GetProto()->Class != ITEM_CLASS_WEAPON || pRanged->GetProto()->SubClass != ITEM_SUBCLASS_WEAPON_WAND)
+        return false;
+    if (Spell const* pAuto = me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        if (pAuto->m_targets.getUnitTargetGuid() == pVictim->GetObjectGuid())
+            return true;
+    if (me->IsNonMeleeSpellCasted(false, false, true))
+        return true; // a cast in progress ends first
+    if (me->CastSpell(pVictim, PB_SPELL_SHOOT_WAND, false) == SPELL_CAST_OK)
+    {
+        CountFightCast(PB_SPELL_SHOOT_WAND);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Totem] %s: wands %s", me->GetName(), GetLogName(pVictim).c_str());
+    }
+    return true;
+}
+
+// 2026-11-18 17:5x (user, try 5 items 2 + 3): sides plans, damage dealers: any drake (side add) or gather add fighting, whatever
+// side: first the ones on the MT, then the ones on healers, then the rest; then the group's killfor order, the current target,
+// least health. Melee anywhere in the room (no leash for drakes), ranged within their reach from their spot. Every 500 ms.
+#define PB_NEF_ADD_MELEE_SEARCH 80.0f
+#define PB_NEF_MELEE_SWITCH_YD 15.0f   // melee switch to a drake on an own healer / ranged only this close
+#define PB_NEF_ADD_CASTER_REACH 30.0f
+#define PB_NEF_ADD_HUNTER_REACH 35.0f
+#define PB_NEF_ADD_THREAT_CAP 0.9f     // phase 1 ranged: at most this share of the threat of the tank a drake hits
+Unit* PartyBotAI::GetNefAddTarget(char const*& reason) const
+{
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || !HasActiveBossProfile(m_leaderGuid))
+        return nullptr;
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    if (!ex.sidesOn)
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_nefAddTargetMs && WorldTimer::getMSTimeDiff(m_nefAddTargetMs, now) < 500)
+    {
+        Unit* pCached = m_nefAddTargetGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(m_nefAddTargetGuid);
+        if (pCached && pCached->IsAlive() && IsValidHostileTarget(pCached) && !IsForbiddenTarget(pCached))
+        {
+            reason = "drake order";
+            return pCached;
+        }
+        if (m_nefAddTargetGuid.IsEmpty())
+            return nullptr;
+    }
+    m_nefAddTargetMs = now ? now : 1;
+    m_nefAddTargetGuid.Clear();
+    char const* const group = m_role == ROLE_MELEE_DPS ? "melee" : me->GetClass() == CLASS_HUNTER ? "hunter" : "caster";
+    std::vector<uint32> order;
+    for (auto const& entry : ex.killFor)
+        if (entry.first == group)
+            order = entry.second;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    float const reach = m_role == ROLE_MELEE_DPS ? 0.0f : me->GetClass() == CLASS_HUNTER ? PB_NEF_ADD_HUNTER_REACH : PB_NEF_ADD_CASTER_REACH;
+    std::list<Unit*> units;
+    MaNGOS::AnyUnitInObjectRangeCheck check(me, PB_NEF_ADD_MELEE_SEARCH);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(units, check);
+    Cell::VisitAllObjects(me, searcher, PB_NEF_ADD_MELEE_SEARCH);
+    Unit* pBest = nullptr;
+    std::tuple<int, int, size_t, int, uint32, float> bestKey;
+    bool currentSeen = false;
+    int currentCategory = 3;
+    for (Unit* pUnit : units)
+    {
+        Creature* pAdd = pUnit->ToCreature();
+        if (!pAdd || !pAdd->IsAlive() || !pAdd->IsInCombat() || pAdd->IsWorldBoss() ||
+           (!IsSideSpawned(pAdd) && pAdd->GetEntry() != ex.gatherEntry))
+            continue;
+        if (reach > 0.0f && me->GetCombatDistance(pAdd) > reach)
+            continue;
+        if (!IsValidHostileTarget(pAdd) || IsForbiddenTarget(pAdd))
+            continue;
+        Unit const* pVictim = pAdd->GetVictim();
+        bool const sideDrake = IsSidePhase() && IsSideSpawned(pAdd);
+        // 2026-11-19 18:3x (17:49: melee idle 25-55% of phase 1 on drakes the leash then refused): melee only drakes they may fight.
+        if (m_role == ROLE_MELEE_DPS && sideDrake && !IsNefSideMeleeReach(pAdd))
+            continue;
+        // 2026-11-19 18:3x (user: "range get aggro fast"; 17:49 log: drakes taunted off ranged went back to them within 1-6 s, the
+        // tanks stepped out 19 yd for them ~12 times each in phase 1): ranged stay below PB_NEF_ADD_THREAT_CAP of the threat of the
+        // tank a drake hits; such a drake goes first while they are below it, else it is left alone.
+        bool tanked = false;
+        if (m_role == ROLE_RANGE_DPS && sideDrake && pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+        {
+            float const tankThreat = pAdd->GetThreatManager().getThreat(const_cast<Unit*>(pVictim));
+            if (pAdd->GetThreatManager().getThreat(me) >= tankThreat * PB_NEF_ADD_THREAT_CAP)
+                continue;
+            tanked = true;
+        }
+        // 18:1x: a drake on a healer or ranged of the own side first, then on the MT, on other healers, the rest.
+        int category = 3;
+        PartyBotAI const* pVictimAI = pVictim && pVictim->IsPlayer() ?
+            dynamic_cast<PartyBotAI const*>(const_cast<Unit*>(pVictim)->ToPlayer()->AI()) : nullptr;
+        // 19:0x (try 9: melee ran 20-40 yd every 1-3 s as drakes hopped between healers): for melee only such a drake within
+        // PB_NEF_MELEE_SWITCH_YD counts first; farther ones are left to ranged (who take every one at once) and the tanks.
+        if (pVictimAI && pVictimAI->m_planSide == m_planSide && (pVictimAI->m_role == ROLE_HEALER || pVictimAI->m_role == ROLE_RANGE_DPS) &&
+           (m_role != ROLE_MELEE_DPS || me->GetDistance(pAdd) <= PB_NEF_MELEE_SWITCH_YD))
+            category = 0;
+        else if (pVictim && GetSlotOf(slots, pVictim) == PB_TANK_SLOT_MT)
+            category = 1;
+        else if (pVictimAI && pVictimAI->m_role == ROLE_HEALER)
+            category = 2;
+        if (tanked)
+            category = -1;
+        size_t const rank = std::find(order.begin(), order.end(), pAdd->GetEntry()) - order.begin();
+        int const offSide = IsSidePhase() && IsSideSpawned(pAdd) && GetEnemySide(pAdd) != m_planSide ? 1 : 0;
+        // 18:5x (try 8: melee moved 27-64 s each, running across their side to a slightly weaker drake): melee take the
+        // nearest of equal priority, ranged the weakest (they do not walk; focus fire).
+        float const dist = me->GetDistance(pAdd);
+        bool const melee = m_role == ROLE_MELEE_DPS;
+        auto const key = std::make_tuple(category, offSide, rank, pAdd == me->GetVictim() ? 0 : 1,
+            melee ? uint32(dist * 10.0f) : pAdd->GetHealth(), melee ? float(pAdd->GetHealth()) : dist);
+        if (pAdd == me->GetVictim())
+        {
+            currentSeen = true;
+            currentCategory = category;
+        }
+        if (!pBest || key < bestKey)
+        {
+            pBest = pAdd;
+            bestKey = key;
+        }
+    }
+    if (!pBest)
+        return nullptr;
+    // 18:2x (live try 7: warrior Za switched Blue -> Chromatic -> Blue every few seconds as the drakes' victims changed, ran
+    // between Brood Powers, died): the current drake is kept until it dies unless the best one hits a healer / ranged of the
+    // own side (category 0) and the current one does not.
+    // 2026-11-19 18:3x: only a current drake that passed the checks above (melee reach, ranged threat cap); a ranged bot leaves a
+    // drake no tank holds for one a tank holds.
+    if (Unit* pCurrent = me->GetVictim())
+        if (pCurrent != pBest && currentSeen && (std::get<0>(bestKey) != -1 || currentCategory == -1) &&
+            pCurrent->IsAlive() && pCurrent->GetTypeId() == TYPEID_UNIT && pCurrent->IsInCombat() &&
+           (IsSideSpawned(static_cast<Creature const*>(pCurrent)) || pCurrent->GetEntry() == ex.gatherEntry) &&
+            IsValidHostileTarget(pCurrent) && !IsForbiddenTarget(pCurrent) &&
+           (reach <= 0.0f || me->GetCombatDistance(pCurrent) <= reach) && (std::get<0>(bestKey) != 0 || [&]()
+            {
+                Unit const* pV = pCurrent->GetVictim();
+                PartyBotAI const* pVAI = pV && pV->IsPlayer() ? dynamic_cast<PartyBotAI const*>(const_cast<Unit*>(pV)->ToPlayer()->AI()) : nullptr;
+                return pVAI && pVAI->m_planSide == m_planSide && (pVAI->m_role == ROLE_HEALER || pVAI->m_role == ROLE_RANGE_DPS);
+            }()))
+            pBest = pCurrent;
+    m_nefAddTargetGuid = pBest->GetObjectGuid();
+    reason = "drake order";
+    return pBest;
+}
+
+// 2026-11-18 17:5x (user, try 5 item 3: "if Nefarian lands while the MT is still busy, the free tank with no drakes on it holds
+// Nefarian until the MT is free; then the MT takes over"): the MT once it left its side (nothing on it), else the free off-tank
+// (no add on it) with the lowest slot, else the lowest live off-tank.
+bool PartyBotAI::IsNefHolder() const
+{
+    if (m_role != ROLE_TANK || !m_planCache.sidesOn || m_phase2Guid.IsEmpty())
+        return false;
+    // 2026-11-19 19:3x: the living tank bot on spot mt holds him (the MT, OT1 after the MT died).
+    for (auto const& slot : GetTankSlots())
+        if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+            if (pTank->IsAlive() && pTank->IsInMap(me))
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pTank->AI()))
+                    if (pAI->m_roleSpotName == "mt" && !pAI->IsSidePhase())
+                        return pTank == me;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Player const* pFree = nullptr;
+    Player const* pAny = nullptr;
+    uint8 freeSlot = 0xFF, anySlot = 0xFF;
+    for (auto const& slot : slots)
+    {
+        Player* pTank = ObjectAccessor::FindPlayer(slot.first);
+        PartyBotAI const* pAI = pTank ? dynamic_cast<PartyBotAI const*>(pTank->AI()) : nullptr;
+        if (!pTank || !pAI || !pTank->IsAlive() || !pTank->IsInMap(me) || slot.second == PB_TANK_SLOT_NONE)
+            continue;
+        if (slot.second == PB_TANK_SLOT_MT)
+        {
+            // 2026-11-19 19:3x (user: "dead MT alive again and making him MT again is very stupid, his threat is 0"): the MT is
+            // the holder only while it stands on spot mt (a battle-ressed MT got another spot in the exchange).
+            if (!pAI->IsSidePhase() && pAI->m_roleSpotName == "mt")
+                return pTank == me;
+            continue;
+        }
+        bool busy = false;
+        for (Unit const* pAttacker : pTank->GetAttackers())
+            if (pAttacker->IsAlive() && pAttacker->GetVictim() == pTank && pAttacker->GetTypeId() == TYPEID_UNIT &&
+                !static_cast<Creature const*>(pAttacker)->IsWorldBoss() && !pAI->IsPlanIgnored(pAttacker))
+                busy = true;
+        if (!busy && slot.second < freeSlot)
+        {
+            pFree = pTank;
+            freeSlot = slot.second;
+        }
+        if (slot.second < anySlot)
+        {
+            pAny = pTank;
+            anySlot = slot.second;
+        }
+    }
+    return (pFree ? pFree : pAny) == me;
+}
+
+// Tanks that fight the phase 2 boss on a sides plan: the holder; in the gather phase (Bone Constructs) also OT1 and OT2 (user
+// try 5: "MT + 2 off-tanks on Nefarian"; 2026-11-19 user E: OT1 has the threat from phase 2 and is his fear cover, so OT1 + OT2
+// stay on him and OT3 + OT4 take the Bone Constructs: 10:36:48 OT1 ran after them and he followed it); once no add fights, every
+// tank (backup threat, he is taunt-immune). Other plans: every tank.
+bool PartyBotAI::IsNefBossTank() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid))
+        return true;
+    RefreshPlanCache();
+    if (!m_planCache.sidesOn || m_phase2Guid.IsEmpty())
+        return true;
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    // 2026-11-18 22:1x (fearcast plans, phase 2): only the MT and OT1 (fear cover on spot mt) build threat on him, so OT1 is the top
+    // off-tank he takes while the MT is feared; OT2-OT4 take the adds. A dead MT or OT1: every tank again.
+    // 2026-11-19 19:1x (18:48 fight: OT1 died 3:34, then every off-tank went on him from ~0 threat - no fear cover with threat, at
+    // 9:41 he turned to the raid in a fear and Shadow Flame killed 9 - and nobody took the Corrupted Infernals, "no free off-tank"):
+    // the MT and the two lowest-numbered living off-tanks (OT1 + OT2; OT3 once one of them died) always build threat on him, adds or
+    // not, so a second cover tank already has threat; the others (OT3 + OT4) always take the adds and Infernals. A dead MT: every tank.
+    if (m_planCache.fearSpell && !m_gatherPhase)
+    {
+        if (IsNefHolder() || slot == PB_TANK_SLOT_MT)
+            return true;
+        bool mtAlive = false;
+        uint8 lower = 0; // living off-tanks with a lower slot than this bot
+        for (auto const& tank : GetTankSlots())
+            if (Player const* pTank = ObjectAccessor::FindPlayer(tank.first))
+                if (pTank->IsAlive() && pTank->IsInMap(me))
+                {
+                    mtAlive = mtAlive || tank.second == PB_TANK_SLOT_MT;
+                    if (tank.second >= PB_TANK_SLOT_OT1 && tank.second < slot)
+                        ++lower;
+                }
+        // 19:3x (user: when the MT dies OT1 takes over, OT2 takes OT1's place): no "every tank" any more; OT1 holds him, OT1 + OT2
+        // count as the two (lower counts living off-tanks), OT3 + OT4 stay on the adds.
+        (void)mtAlive;
+        bool const cover = slot >= PB_TANK_SLOT_OT1 && lower < 2;
+        // Before he landed (flying): adds first, as before.
+        return cover && (m_nefLandMs || !m_nefAnyAddsAlive);
+    }
+    if (!m_nefAnyAddsAlive)
+        return true;
+    if (IsNefHolder())
+        return true;
+    return m_gatherPhase && (slot == PB_TANK_SLOT_OT1 || slot == PB_TANK_SLOT_OT1 + 1);
+}
+
+uint32 PartyBotAI::GetPlanBossEntry(PartyBotBossProfile const& profile) const
+{
+    RefreshPlanCache();
+    return !m_phase2Guid.IsEmpty() && profile.extras.phase2Entry ? profile.extras.phase2Entry : profile.entry;
+}
+
+bool PartyBotAI::IsGatherTank() const
+{
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    return m_planCache.gatherEntry && (slot == PB_TANK_SLOT_OT1 + 2 || slot == PB_TANK_SLOT_OT1 + 3); // OT3, OT4 (see IsNefBossTank)
+}
+
+bool PartyBotAI::IsGatherPhase() const
+{
+    return m_gatherPhase;
+}
+
+bool PartyBotAI::UpdateNefarian()
+{
+    if (!HasActiveBossProfile(m_leaderGuid))
+    {
+        if (m_bowOffPhase)
+            UpdateBowOff(); // plan off (wipe, kill) with the bow in the bags: it goes back on
+        return false;
+    }
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    uint32 const now = WorldTimer::getMSTime();
+
+    // Phase 2 boss: landing (he starts to chase), his fear casts, since when a tank holds him (dpsdelay).
+    Creature* pBoss = m_phase2Guid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_phase2Guid);
+    if (pBoss && pBoss->IsAlive())
+    {
+        // 18:2x (try 5 log: "landed" at his spawn for some bots: right after the summon he chases for ~0.1 s, high in the air,
+        // before the script sets him flying): landed = not flying, on the room's floor (his landing point z 476.8). 2026-11-19
+        // 12:2x: no longer "and chasing" (the script ends his flight at his landing point ~1 s before the chase; the MT was late).
+        if (!m_nefLandMs && !m_nefEarlyHitLogged && IsNefEarlyMtHit(pBoss))
+        {
+            m_nefEarlyHitLogged = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s (MT): hits %s from spot mt as he walks to his landing point (%.1f yd, on %s)",
+                me->GetName(), pBoss->GetName(), me->GetDistance(pBoss, SizeFactor::None),
+                pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody");
+        }
+        if (!m_nefLandMs && !pBoss->IsFlying() && pBoss->GetPositionZ() < PB_NEF_LANDED_MAX_Z)
+        {
+            m_nefLandMs = now ? now : 1;
+            m_nefLandX = pBoss->GetPositionX();
+            m_nefLandY = pBoss->GetPositionY();
+            m_nefFaceMoveMs = 0;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: %s landed (side %d)", me->GetName(), pBoss->GetName(), int32(m_planSide));
+            if (IsNefTremorShaman())
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Tremor shaman of the MT's party (party %u), spot tremor %s", me->GetName(),
+                    uint32(me->GetSubGroup()) + 1, FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "tremor") ? "saved" : "NOT saved (healer spot)");
+        }
+        // 2026-11-19 16:5x (16:52:08: the MT party's Tremor Totem had run out at 16:51:25 (2 min), its healer shaman kept healing
+        // and dropped the next one only at 16:52:16; the MT was feared 4 s, he turned back to it in his breath, 13 dead): after he
+        // landed, each party's earth shaman puts Tremor back first (before healing) when its Tremor is missing or over 20 yd away.
+        if (m_nefLandMs && ex.fearSpell && ex.tremorOn && me->GetClass() == CLASS_SHAMAN && me->IsAlive() && !me->IsMoving() &&
+            me->HasSpell(PB_SPELL_TREMOR_TOTEM) && !me->IsNonMeleeSpellCasted(false) &&
+            !me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) && IsPartyEarthShaman())
+        {
+            Totem const* pEarthTotem = me->GetTotem(TOTEM_SLOT_EARTH);
+            bool const tremorUp = pEarthTotem && pEarthTotem->GetUInt32Value(UNIT_CREATED_BY_SPELL) == PB_SPELL_TREMOR_TOTEM &&
+                me->GetDistance(pEarthTotem, SizeFactor::None) <= 20.0f;
+            if (!tremorUp)
+                if (SpellEntry const* pTremor = sSpellMgr.GetSpellEntry(PB_SPELL_TREMOR_TOTEM))
+                    if (CanTryToCastSpell(me, pTremor) && DoCastSpell(me, pTremor) == SPELL_CAST_OK)
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Tremor Totem (party %u: %s)", me->GetName(),
+                            uint32(me->GetSubGroup()) + 1, pEarthTotem ? "replaces its earth totem" : "none was up");
+                        return true;
+                    }
+        }
+        // 2026-11-18 20:xx (user, try 11: Demonic Rune only right after a Shadow Flame): his breath casts (plan burst spells).
+        if (Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+            if (IsBossBurstSpell(m_leaderGuid, pCast->m_spellInfo->Id) &&
+               (pCast != m_nefFlameCast || !m_nefFlameStartMs || WorldTimer::getMSTimeDiff(m_nefFlameStartMs, now) > 5000))
+            {
+                m_nefFlameCast = pCast;
+                m_nefFlameStartMs = now ? now : 1;
+                uint32 const end = now + pCast->GetCastedTime();
+                m_nefFlameEndMs = end ? end : 1;
+            }
+        if (ex.fearSpell)
+            if (Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+                if (pCast->m_spellInfo->Id == ex.fearSpell &&
+                   (pCast != m_nefFearCast || !m_nefFearCastMs || WorldTimer::getMSTimeDiff(m_nefFearCastMs, now) > 5000))
+                {
+                    m_nefFearCast = pCast;
+                    m_nefFearCastMs = now ? now : 1;
+                }
+        Unit const* pVictim = pBoss->GetVictim();
+        if (!m_nefMtSinceMs && pVictim && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
+            m_nefMtSinceMs = now ? now : 1;
+    }
+    else if (m_nefLandMs || m_nefMtSinceMs || m_nefFearCastMs || m_nefFlameStartMs || m_nefEarlyHitLogged)
+    {
+        m_nefLandMs = m_nefMtSinceMs = m_nefFearCastMs = 0;
+        m_nefEarlyHitLogged = false;
+        m_nefFearCast = nullptr;
+        m_nefFlameStartMs = m_nefFlameEndMs = 0;
+        m_nefFlameCast = nullptr;
+    }
+
+    // Phase spots: when the phase changes (1 = side spots, 2 = phase 2 boss up, gather = off-tanks 3 + 4 free while gather
+    // adds fight), a bot on a role spot (or one this code took off its spot) walks to the spot of the new phase; no spot
+    // saved for it: it leaves its spot. Only on the change: the off-tank spot exchange (spot mt) is left alone.
+    if (ex.sidesOn || ex.gatherEntry)
+    {
+        char const* const phase = IsSidePhase() ? "1" : IsNefLeftoverTank() ? "adds" :
+            m_gatherPhase && IsGatherTank() ? "gather" : "2";
+        // Phase 1 melee: the side raid spot was the wait before the fight; fighting their home is their side's tank spot (long leash).
+        if (m_role == ROLE_MELEE_DPS && ex.sidesOn && me->IsInCombat() && !m_prepareHold &&
+           (m_roleSpotName == "sidea" || m_roleSpotName == "sideb"))
+            GoToRoleSpot();
+        if (m_nefSpotPhase.empty())
+            m_nefSpotPhase = phase;
+        else if (m_nefSpotPhase != phase)
+        {
+            bool const fromSides = m_nefSpotPhase == "1";
+            m_nefSpotPhase = phase;
+            // Melee have no spot in phase 1 (sides): they too go to their spot of the new phase.
+            bool const sideMelee = ex.sidesOn && m_role == ROLE_MELEE_DPS;
+            if (!m_prepareHold && (!m_roleSpotName.empty() || m_nefLeftSpot || sideMelee))
+            {
+                std::string const want = GetRoleSpotName();
+                std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: phase %s, spot %s -> %s", me->GetName(), phase,
+                    m_roleSpotName.empty() ? "none" : m_roleSpotName.c_str(), want.empty() ? "none (free)" : want.c_str());
+                PartyBotSpot const* pWay = fromSides && m_planSide == 1 && std::string(phase) == "2" ? FindSpot(spots, "sidebway") : nullptr;
+                if (!want.empty() && FindSpot(spots, want.c_str()) && pWay)
+                {
+                    // 2026-11-19 19:3x (user: "why are side B always running through the tail"): side B walks to its phase 2 spot
+                    // through the user's saved spot Side B walk (around him); the walk on is UpdateNefWayPoint.
+                    m_nefLeftSpot = false;
+                    OrderHoldSpot(me->GetMapId(), pWay->x, pWay->y, pWay->z);
+                    m_roleSpotName = "sidebway";
+                    m_nefWayMs = now ? now : 1;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: walks to spot %s through spot Side B walk (%.1f yd)", me->GetName(),
+                        want.c_str(), me->GetDistance(pWay->x, pWay->y, pWay->z, SizeFactor::None));
+                }
+                else if (!want.empty() && FindSpot(spots, want.c_str()))
+                {
+                    m_nefLeftSpot = false;
+                    GoToRoleSpot();
+                }
+                else if (!m_roleSpotName.empty())
+                {
+                    LeaveRoleSpot("phase change, no spot saved for this phase");
+                    m_nefLeftSpot = true;
+                }
+                else if (sideMelee)
+                    m_nefLeftSpot = true; // phase 1 melee: no spot, free; back to its spot when the next phase has one
+            }
+        }
+    }
+
+    // 2026-11-19 19:3x: a tank that became (or stopped being) the fear cover walks to its new place (spot mt / its own spot).
+    {
+        bool const cover = me->IsAlive() && IsNefFearCoverTank();
+        if (cover != m_nefWasCover)
+        {
+            m_nefWasCover = cover;
+            if (me->IsAlive() && m_roleSpotName.compare(0, 2, "ot") == 0 && !m_prepareHold)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: %s the fear cover tank, walks to its place", me->GetName(),
+                    cover ? "is now" : "is no longer");
+                GoToRoleSpot();
+            }
+        }
+    }
+    // Side B walk point reached (3 yd), 20 s gone or phase 1 again: on to the phase spot.
+    if (m_nefWayMs)
+    {
+        PartyBotSpot const* pWay = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "sidebway");
+        bool const reached = pWay && me->GetDistance(pWay->x, pWay->y, pWay->z, SizeFactor::None) <= 3.0f;
+        if (!pWay || reached || IsSidePhase() || !me->IsAlive() || m_roleSpotName != "sidebway" ||
+            WorldTimer::getMSTimeDiff(m_nefWayMs, now) > 20000)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: %s Side B walk, on to its phase spot", me->GetName(),
+                reached ? "passed" : "leaves");
+            m_nefWayMs = 0;
+            if (me->IsAlive() && m_roleSpotName == "sidebway")
+                GoToRoleSpot();
+        }
+    }
+    if (UpdateNefTraps())
+        return true;
+    if (UpdateNefEarthbind())
+        return true;
+    if (UpdateBowOff()) // every think tick, in or out of combat (Feign Death)
+        return true;
+    // Both set the MT's hold point only; the walk is the normal spot return (attacks go on). No facing steps during a drag.
+    UpdateNefPlace();
+    UpdateNefFacing();
+    if (UpdateClassCalls())
+        return true;
+    if (UpdateMcPolymorph())
+        return true;
+    if (UpdateFearPrep())
+        return true;
+    return UpdateGatherAdds();
+}
+
+// Plan line traps (user 2026-11-18 17:2x, try 4 item 1 "drakes reach the raid too fast"; 17:3x: side A's 2 hunters take turns at
+// entrance A, side B's hunter at entrance B; 17:5x: on the user's saved spots Trap A / Trap B): in phase 1 the first 2 hunters
+// (class number) of each side keep a Frost Trap on their side's trap spot. One hunter of a side at a time (claim). Out of combat only after boss go; in a
+// fight Feign Death first (Frost Trap has "not in combat", spell attribute 0x10000000), the trap goes down while feigned
+// (UpdateAI m_feignTrapPending), the hunter stands up after PB_THREAT_FEIGN_MS and walks back to its spot.
+#define PB_NEF_TRAP_REACHED 1.5f            // on the trap spot
+#define PB_NEF_TRAP_WALK_MS 20000           // walk there at most this long
+#define PB_NEF_TRAP_LAY_MS 5000             // laying (Feign Death + trap) at most this long
+#define PB_NEF_TRAP_REFRESH_MS 55000        // out of combat: a laid trap lasts 60 s
+#define PB_NEF_TRAP_CLAIM_MS 30000
+#define PB_NEF_FROST_TRAP_GO 164639       // Frost Trap (13809) effect 1: summons this game object
+static std::mutex s_nefTrapMutex;
+static std::map<std::pair<ObjectGuid, int8>, std::pair<ObjectGuid, uint32>> s_nefTrapClaims; // (leader, side) -> hunter, time
+static std::map<std::pair<ObjectGuid, int8>, uint32> s_nefTrapLaid;                         // (leader, side) -> last trap time
+
+// 2026-11-19 18:3x (user: "Shamans earthbind does not even reach the pack so they are useless, literally need a spot for them to put
+// totems then walk back to their spot but only if they are not healing anyone or no1 is dying, healing for them is prio"): in phase 1
+// the lowest-numbered living shaman of each side keeps Earthbind Totem (10 yd, 45 s) on its side's saved spot Earthbind A / B: it
+// walks there only while every raid member within 45 yd of it is at PB_NEF_BIND_START_PCT or more, drops the totem, walks back; a
+// raid member below PB_NEF_BIND_ABORT_PCT on the way ends the walk (heals first). No spot saved: as before (Earthbind where it stands).
+#define PB_NEF_BIND_START_PCT 80.0f
+#define PB_NEF_BIND_ABORT_PCT 50.0f
+#define PB_NEF_BIND_WALK_MS 15000
+#define PB_NEF_BIND_REACHED 1.5f
+#define PB_NEF_BIND_PAUSE_MS 5000     // after a job ends no new walk this long
+#define PB_NEF_BIND_ON_SPOT 5.0f      // a standing Earthbind Totem this close to the spot counts
+// 2026-11-19 19:3x (user, kill 19:26: "OT2 stood too far away, he should take over the OT1 spot and OT1 takes over the MT
+// automatically"): fearcast plans, phase 2: the holder is the MT while it lives, else the tank bot on spot mt (OT1 takes it when
+// the MT dies: the spot exchange); the fear cover is the lowest-slot living off-tank that is not the holder: it stands where OT1
+// stood (spot mt, GoToRoleSpot), gets the MT healers' second heals and the cover Berserker Rage.
+Player* PartyBotAI::GetNefSpotMtHolder() const
+{
+    // The living tank bot on spot mt first (a battle-ressed MT stands on the spot it got in the exchange), else the living MT.
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    for (auto const& slot : slots)
+        if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+            if (pTank->IsAlive() && pTank->IsInMap(me))
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pTank->AI()))
+                    if (pAI->m_roleSpotName == "mt")
+                        return pTank;
+    for (auto const& slot : slots)
+        if (slot.second == PB_TANK_SLOT_MT)
+            if (Player* pMt = ObjectAccessor::FindPlayer(slot.first))
+                if (pMt->IsAlive() && pMt->IsInMap(me))
+                    return pMt;
+    return nullptr;
+}
+
+Player* PartyBotAI::GetNefCoverTank() const
+{
+    Player const* pHolder = GetNefSpotMtHolder();
+    Player* pBest = nullptr;
+    uint8 bestSlot = PB_TANK_SLOT_MAX;
+    for (auto const& slot : GetTankSlots())
+        if (slot.second >= PB_TANK_SLOT_OT1 && slot.second < bestSlot)
+            if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+                if (pTank != pHolder && pTank->IsAlive() && pTank->IsInMap(me))
+                {
+                    pBest = pTank;
+                    bestSlot = slot.second;
+                }
+    return pBest;
+}
+
+bool PartyBotAI::IsNefFearCoverTank() const
+{
+    if (m_role != ROLE_TANK || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    if (!m_planCache.fearSpell || m_phase2Guid.IsEmpty() || IsSidePhase() || m_gatherPhase)
+        return false;
+    return GetNefCoverTank() == me;
+}
+
+bool PartyBotAI::IsNefEarthbindShaman() const
+{
+    if (me->GetClass() != CLASS_SHAMAN || m_planSide < 0 || !me->HasSpell(PB_SPELL_EARTHBIND_TOTEM) || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    if (!m_planCache.sidesOn || !IsSidePhase())
+        return false;
+    if (!FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), m_planSide ? "earthbindb" : "earthbinda"))
+        return false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->GetClass() == CLASS_SHAMAN && pMember->IsAlive())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_planSide == m_planSide && pAI->GetClassNumber() < GetClassNumber())
+                            return false;
+    return true;
+}
+
+bool PartyBotAI::UpdateNefEarthbind()
+{
+    uint32 const now = WorldTimer::getMSTime();
+    char const* const label = m_planSide ? "Earthbind B" : "Earthbind A";
+    auto endJob = [&](char const* why)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Earthbind] %s: %s, back to its spot", me->GetName(), why);
+        m_nefBindJob = 0;
+        m_nefBindJobMs = now ? now : 1; // no new walk for PB_NEF_BIND_PAUSE_MS
+        GoToRoleSpot();
+    };
+    bool const able = me->IsAlive() && me->IsInCombat() && IsNefEarthbindShaman() &&
+        !me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL);
+    if (!able)
+    {
+        if (m_nefBindJob)
+            endJob("Earthbind job stopped (phase 1 over, dead or not the side's Earthbind shaman)");
+        return false;
+    }
+    PartyBotSpot const* pSpot = nullptr;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    pSpot = FindSpot(spots, m_planSide ? "earthbindb" : "earthbinda");
+    SpellEntry const* pBind = sSpellMgr.GetSpellEntry(PB_SPELL_EARTHBIND_TOTEM);
+    if (!pSpot || !pBind)
+        return false;
+
+    // Healing first: the lowest raid member within 45 yd of this shaman.
+    float lowest = 100.0f;
+    std::string lowName;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->IsInMap(me) && me->GetDistance(pMember, SizeFactor::None) <= 45.0f &&
+                    pMember->GetHealthPercent() < lowest)
+                {
+                    lowest = pMember->GetHealthPercent();
+                    lowName = pMember->GetName();
+                }
+
+    float const dist = me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None);
+    if (!m_nefBindJob)
+    {
+        Totem const* pEarth = me->GetTotem(TOTEM_SLOT_EARTH);
+        bool const bindUp = pEarth && pEarth->GetUInt32Value(UNIT_CREATED_BY_SPELL) == PB_SPELL_EARTHBIND_TOTEM &&
+            pEarth->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) <= PB_NEF_BIND_ON_SPOT;
+        if (bindUp || lowest < PB_NEF_BIND_START_PCT || me->IsNonMeleeSpellCasted(false) || !me->IsSpellReady(pBind) ||
+           (m_nefBindJobMs && WorldTimer::getMSTimeDiff(m_nefBindJobMs, now) < PB_NEF_BIND_PAUSE_MS))
+            return false;
+        m_nefBindJob = 1;
+        m_nefBindJobMs = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Earthbind] %s: walks to spot %s (%.1f yd, lowest raid member near %.0f%%)",
+            me->GetName(), label, dist, lowest);
+    }
+    // 2026-11-19 18:4x (18:37: the walk back order right after the cast start cancelled Earthbind Totem, every tick, no heals):
+    // job 2 waits until the cast is over, then walks back.
+    if (m_nefBindJob == 2)
+    {
+        if (me->IsNonMeleeSpellCasted(false) && WorldTimer::getMSTimeDiff(m_nefBindJobMs, now) < 3000)
+            return true;
+        Totem const* pEarth = me->GetTotem(TOTEM_SLOT_EARTH);
+        endJob(pEarth && pEarth->GetUInt32Value(UNIT_CREATED_BY_SPELL) == PB_SPELL_EARTHBIND_TOTEM ?
+            "Earthbind Totem stands on its spot" : "FAILED: no Earthbind Totem after the cast");
+        return false;
+    }
+    if (lowest < PB_NEF_BIND_ABORT_PCT)
+    {
+        char why[128];
+        snprintf(why, sizeof(why), "heals first (%s at %.0f%%)", lowName.c_str(), lowest);
+        endJob(why);
+        return false;
+    }
+    if (dist <= PB_NEF_BIND_REACHED)
+    {
+        if (me->IsMoving())
+            me->StopMoving();
+        if (me->IsNonMeleeSpellCasted(false))
+            return true;
+        SpellCastResult const result = CanTryToCastSpell(me, pBind) ? DoCastSpell(me, pBind) : SPELL_FAILED_NOT_READY;
+        if (result == SPELL_CAST_OK)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Earthbind] %s: Earthbind Totem on spot %s", me->GetName(), label);
+            m_nefBindJob = 2;
+            m_nefBindJobMs = now ? now : 1;
+            return true;
+        }
+        char why[96];
+        snprintf(why, sizeof(why), "FAILED: Earthbind Totem refused on spot %s (result %u)", label, uint32(result));
+        endJob(why);
+        return true;
+    }
+    if (WorldTimer::getMSTimeDiff(m_nefBindJobMs, now) > PB_NEF_BIND_WALK_MS)
+    {
+        endJob("FAILED: did not reach its Earthbind spot in 15 s");
+        return false;
+    }
+    if (me->IsNonMeleeSpellCasted(false))
+        return true; // a heal in progress finishes, then the walk goes on
+    if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+        me->GetMotionMaster()->MovePoint(0, pSpot->x, pSpot->y, pSpot->z, PathMoveFlags(pSpot->x, pSpot->y, pSpot->z));
+    return true;
+}
+
+bool PartyBotAI::IsNefTrapper() const
+{
+    if (me->GetClass() != CLASS_HUNTER || !m_planCache.trapsLine || !m_planCache.trapsOn || m_planSide < 0)
+        return false;
+    uint32 lower = 0;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->GetClass() == CLASS_HUNTER && pMember->IsAlive())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_planSide == m_planSide && pAI->GetClassNumber() < GetClassNumber())
+                            ++lower;
+    return lower < 2;
+}
+
+bool PartyBotAI::UpdateNefTraps()
+{
+    SpellEntry const* pTrap = m_spells.hunter.pFrostTrap;
+    SpellEntry const* pFeign = m_spells.hunter.pFeignDeath;
+    uint32 const now = WorldTimer::getMSTime();
+    std::pair<ObjectGuid, int8> const key(m_leaderGuid, m_planSide);
+    char const* const spotName = m_planSide ? "trapb" : "trapa";
+    char const* const label = m_planSide ? "Trap B" : "Trap A";
+    auto release = [&]()
+    {
+        std::lock_guard<std::mutex> lock(s_nefTrapMutex);
+        auto const claim = s_nefTrapClaims.find(key);
+        if (claim != s_nefTrapClaims.end() && claim->second.first == me->GetObjectGuid())
+            s_nefTrapClaims.erase(claim);
+    };
+    auto endJob = [&](char const* why)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Trap] %s: %s, back to its spot", me->GetName(), why);
+        m_nefTrapJob = 0;
+        release();
+        GoToRoleSpot();
+    };
+
+    if (me->IsInCombat())
+        m_nefTrapsFought = true;
+    else if (m_nefTrapsFought)
+        m_nefTrapsArmed = m_nefTrapsFought = false; // the fight after boss go is over
+    bool const able = pTrap && pFeign && IsNefTrapper() && IsSidePhase() && me->IsAlive();
+    if (!able)
+    {
+        if (m_nefTrapJob)
+            endJob("trap job stopped (phase 1 over or traps off)");
+        return false;
+    }
+
+    // 2026-11-18 17:5x (user, try 5: "hunters run into the room, place no trap"): the trap place is the user's saved spot.
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, spotName);
+    if (!pSpot)
+    {
+        if (!m_nefTrapSpotMissingLogged)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Trap] %s: no spot %s saved: no trap", me->GetName(), label);
+        m_nefTrapSpotMissingLogged = true;
+        if (m_nefTrapJob)
+            endJob("trap job stopped (spot gone)");
+        return false;
+    }
+    m_nefTrapSpotMissingLogged = false;
+    float const dist = me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None);
+    // The trap object (Frost Trap summons game object 164639) within 4 yd of the bot.
+    auto trapDown = [&]() { return me->FindNearestGameObject(PB_NEF_FROST_TRAP_GO, 4.0f) != nullptr; };
+
+    if (!m_nefTrapJob)
+    {
+        bool const fight = me->IsInCombat();
+        if (!fight && !m_nefTrapsArmed)
+            return false;
+        if (!me->IsSpellReady(pTrap) || (fight && !me->IsSpellReady(pFeign)) || me->IsNonMeleeSpellCasted(false))
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(s_nefTrapMutex);
+            auto const laid = s_nefTrapLaid.find(key);
+            if (!fight && laid != s_nefTrapLaid.end() && WorldTimer::getMSTimeDiff(laid->second, now) < PB_NEF_TRAP_REFRESH_MS)
+                return false;
+            auto const claim = s_nefTrapClaims.find(key);
+            if (claim != s_nefTrapClaims.end() && claim->second.first != me->GetObjectGuid() &&
+                WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_NEF_TRAP_CLAIM_MS)
+            {
+                Player const* pOther = ObjectAccessor::FindPlayer(claim->second.first);
+                if (pOther && pOther->IsAlive())
+                    return false;
+            }
+            s_nefTrapClaims[key] = { me->GetObjectGuid(), now };
+        }
+        m_nefTrapJob = 1;
+        m_nefTrapJobMs = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Trap] %s: walks to spot %s (%.1f yd, %s)", me->GetName(), label, dist,
+            fight ? "in the fight: Feign Death first" : "before the pull");
+    }
+
+    if (m_nefTrapJob == 1) // walking to the trap spot
+    {
+        if (dist <= PB_NEF_TRAP_REACHED)
+        {
+            if (me->IsMoving())
+                me->StopMoving();
+            m_nefTrapJob = 2;
+            m_nefTrapJobMs = now ? now : 1;
+        }
+        else if (WorldTimer::getMSTimeDiff(m_nefTrapJobMs, now) > PB_NEF_TRAP_WALK_MS)
+        {
+            endJob("FAILED: did not reach the trap spot in 20 s");
+            return false;
+        }
+        else
+        {
+            if (me->GetVictim())
+                me->AttackStop(true);
+            if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+                me->GetMotionMaster()->MovePoint(0, pSpot->x, pSpot->y, pSpot->z, PathMoveFlags(pSpot->x, pSpot->y, pSpot->z));
+            return true;
+        }
+    }
+
+    if (m_nefTrapJob == 2) // on the spot: out of combat the trap at once, in a fight Feign Death first
+    {
+        if (!me->IsInCombat())
+        {
+            SpellCastResult const result = me->CastSpell(me, pTrap, false);
+            if (result != SPELL_CAST_OK)
+            {
+                char why[96];
+                snprintf(why, sizeof(why), "FAILED: Frost Trap cast refused (result %u)", uint32(result));
+                endJob(why);
+                return true;
+            }
+            m_nefTrapJob = 4;
+            m_nefTrapJobMs = now ? now : 1;
+            return true;
+        }
+        if (CanTryToCastSpell(me, pFeign) && DoCastSpell(me, pFeign) == SPELL_CAST_OK)
+        {
+            m_threatFeignTime = now;
+            m_feignTrapPending = true;
+            m_nefTrapJob = 3;
+            m_nefTrapJobMs = now ? now : 1;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Trap] %s: Feign Death on spot %s for the Frost Trap", me->GetName(), label);
+        }
+        else if (WorldTimer::getMSTimeDiff(m_nefTrapJobMs, now) > PB_NEF_TRAP_LAY_MS)
+            endJob("FAILED: Feign Death not possible within 5 s");
+        return true;
+    }
+
+    if (m_nefTrapJob == 3) // feigned: UpdateAI lays the trap while feigned (m_feignTrapPending), then the hunter stands up
+    {
+        if (m_feignTrapPending && !me->HasAuraType(SPELL_AURA_FEIGN_DEATH))
+        {
+            // Stood up still in combat: Feign Death did not drop it (resisted); the trap cooldown stays for the next trip.
+            m_feignTrapPending = false;
+            endJob("FAILED: Feign Death did not drop the combat (resisted), trap kept");
+            return true;
+        }
+        if (!m_feignTrapPending && !me->HasAuraType(SPELL_AURA_FEIGN_DEATH))
+        {
+            m_nefTrapJob = 4;
+            m_nefTrapJobMs = now ? now : 1;
+        }
+        else if (WorldTimer::getMSTimeDiff(m_nefTrapJobMs, now) > PB_NEF_TRAP_LAY_MS)
+        {
+            m_feignTrapPending = false;
+            endJob("FAILED: no trap within 5 s of Feign Death");
+            return true;
+        }
+        return true;
+    }
+
+    if (m_nefTrapJob == 4) // the trap cast runs: wait for it (try 5: the walk back order cancelled it), then check the object
+    {
+        if (me->IsNonMeleeSpellCasted(false) && WorldTimer::getMSTimeDiff(m_nefTrapJobMs, now) < PB_NEF_TRAP_LAY_MS)
+            return true;
+        // 18:5x (try 8: 3 of 5 "failed" traps had no object because a drake set them off at once): the trap's cooldown running
+        // proves the cast went off; the object tells whether it still lies there.
+        bool const down = trapDown();
+        bool const cast = down || !me->IsSpellReady(pTrap);
+        if (cast)
+        {
+            std::lock_guard<std::mutex> lock(s_nefTrapMutex);
+            s_nefTrapLaid[key] = now;
+        }
+        endJob(down ? (m_nefTrapsFought ? "Frost Trap laid on its spot (Feign Death first)" : "Frost Trap laid on its spot (before the pull)") :
+            cast ? "Frost Trap cast on its spot, already set off (no trap object left)" : "FAILED: the Frost Trap cast did not go off");
+        return true;
+    }
+    return false;
+}
+
+// 2026-11-18 20:xx (user, try 11 orders after the try 10 wipe: "MT uses Berserker Rage on Roar cast start, not on a timer; when
+// the MT's Berserker Rage is on cooldown, OT1 uses its Berserker Rage on that Roar; Undead tanks use Will of the Forsaken on any Roar
+// where Berserker Rage and Tremor both miss"). DB: Berserker Rage 18499 lasts 10 s, cooldown 30 s, needs Berserker Stance, waits
+// for the global cooldown (category 133); Will of the Forsaken 7744: 5 s fear immunity, cooldown 2 min, global cooldown too; his
+// fear 22686: 1.5 s cast, every 25-30 s (script). A feared player is only a second-choice target (ThreatContainer::
+// selectNextVictim): while the tank he hits is feared he hits the highest-threat player who is not feared (try 10: warlock Om).
+// One decision per fear cast for the whole raid: the holder (the tank he hits, else the MT) uses its Rage when it is up or ready
+// PB_NEF_FEAR_REACT_MS before the cast ends; otherwise the cover tank (OT1 alive and not the holder, else the living off-tank
+// with the most threat on him) uses its Rage, and an Undead holder uses Will of the Forsaken. Damage dealers stay below OT1
+// (threat cap reference), so he takes OT1 while the holder is feared.
+static std::mutex s_fearCoverMutex;
+struct NefFearCover { uint32 ms = 0; ObjectGuid holder, cover; bool holderCovers = false; };
+static std::map<ObjectGuid, NefFearCover> s_fearCover; // phase 2 boss -> decision of his current fear cast
+
+bool PartyBotAI::GetFearCover(Creature* pBoss, ObjectGuid& holder, ObjectGuid& cover, bool& holderCovers) const
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    SpellEntry const* pRage = m_spells.warrior.pBerserkerRage;
+    Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!ex.fearSpell || !pRage || !pCast || pCast->m_spellInfo->Id != ex.fearSpell)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    std::lock_guard<std::mutex> lock(s_fearCoverMutex);
+    NefFearCover& entry = s_fearCover[pBoss->GetObjectGuid()];
+    if (!entry.ms || WorldTimer::getMSTimeDiff(entry.ms, now) > PB_NEF_FEAR_COVER_KEEP_MS)
+    {
+        PartyBotTankSlotMap const& slots = GetTankSlots();
+        Player* pHolder = nullptr;
+        Unit* pVictim = pBoss->GetVictim();
+        if (pVictim && pVictim->IsPlayer() && pVictim->IsAlive() && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+            pHolder = static_cast<Player*>(pVictim);
+        else
+            pHolder = GetNefSpotMtHolder(); // 19:3x: the tank on spot mt (the MT, OT1 after the MT died)
+        // Holder's Rage: active or ready now = 0, on cooldown = ms left, no Berserker Rage (not a warrior) = -1.
+        int32 readyIn = -1;
+        if (pHolder && pHolder->HasSpell(pRage->Id))
+        {
+            readyIn = 0;
+            if (!pHolder->HasAura(pRage->Id) && !pHolder->IsSpellReady(pRage))
+            {
+                readyIn = INT32_MAX;
+                auto const cd = pHolder->GetCooldownMap().FindBySpellId(pRage->Id);
+                TimePoint expire;
+                if (cd != pHolder->GetCooldownMap().end() && cd->second->GetSpellCDExpireTime(expire))
+                    readyIn = int32(std::max<int64>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                        expire - sWorld.GetCurrentClockTime()).count()));
+            }
+        }
+        int32 const castLeft = int32(pCast->GetCastedTime());
+        ObjectGuid const holderGuid = pHolder ? pHolder->GetObjectGuid() : ObjectGuid();
+        // 21:3x (self-test 1: OT1 still on side drakes had less threat than a healer, he went to the healer): the cover tank is the
+        // living off-tank (not the holder) with the most threat on him: the one he takes while the holder is feared (damage dealers
+        // stay below the top off-tank: threat cap reference).
+        Player* pCover = nullptr;
+        float best = -1.0f;
+        // 22:1x: OT1 (on spot mt behind the MT, phase 2) first while it lives; else the top-threat off-tank.
+        // 2026-11-19 19:3x: the fear cover tank (GetNefCoverTank: OT1, OT2 once OT1 holds him after the MT died, ..).
+        if (!m_gatherPhase)
+            if (Player* pTank = GetNefCoverTank())
+                if (pTank->GetObjectGuid() != holderGuid)
+                {
+                    pCover = pTank;
+                    best = 1e30f;
+                }
+        for (auto const& slot : slots)
+            if (slot.second >= PB_TANK_SLOT_OT1 && slot.first != holderGuid)
+                if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+                    if (pTank->IsAlive() && pTank->IsInMap(me) && pBoss->GetThreatManager().getThreat(pTank) > best)
+                    {
+                        best = pBoss->GetThreatManager().getThreat(pTank);
+                        pCover = pTank;
+                    }
+        entry.ms = now ? now : 1;
+        entry.holder = holderGuid;
+        entry.cover = pCover ? pCover->GetObjectGuid() : ObjectGuid();
+        entry.holderCovers = readyIn >= 0 && readyIn + PB_NEF_FEAR_REACT_MS <= castLeft;
+        if (entry.holderCovers)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] his fear cast (%.1f s left): %s (tank he hits) uses Berserker Rage (ready in %.1f s), %s keeps its own",
+                castLeft / 1000.0f, pHolder->GetName(), readyIn / 1000.0f, pCover ? pCover->GetName() : "no cover tank");
+        else
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] his fear cast (%.1f s left): %s %s -> %s uses Berserker Rage%s",
+                castLeft / 1000.0f, pHolder ? pHolder->GetName() : "no holder", readyIn < 0 ? "has no Berserker Rage" : "Rage on cooldown",
+                pCover ? pCover->GetName() : "NOBODY", pHolder && pHolder->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN) ? ", holder Will of the Forsaken" : "");
+    }
+    holder = entry.holder;
+    cover = entry.cover;
+    holderCovers = entry.holderCovers;
+    return true;
+}
+
+// The tank whose job in his fear cast is Berserker Rage / Will of the Forsaken starts no other global-cooldown spell during the
+// cast (a Sunder Armor would make the Rage wait 1.5 s = after the fear lands).
+bool PartyBotAI::IsFearGcdHeld(SpellEntry const* pSpell) const
+{
+    if (m_role != ROLE_TANK || me->GetClass() != CLASS_WARRIOR || pSpell->StartRecoveryCategory != 133 || m_phase2Guid.IsEmpty() ||
+        !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    SpellEntry const* pRage = m_spells.warrior.pBerserkerRage;
+    if (!m_planCache.fearSpell || !pRage || pSpell->Id == pRage->Id || pSpell->Id == PB_SPELL_WILL_OF_THE_FORSAKEN ||
+        me->HasAura(pRage->Id) || me->HasAura(PB_SPELL_WILL_OF_THE_FORSAKEN))
+        return false;
+    Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+    ObjectGuid holder, cover;
+    bool holderCovers = false;
+    if (!pBoss || !GetFearCover(pBoss, holder, cover, holderCovers))
+        return false;
+    if (holder == me->GetObjectGuid())
+        return holderCovers || me->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN);
+    return cover == me->GetObjectGuid() && !holderCovers;
+}
+
+// Plan line fearcast. Tanks (user, try 11): at his fear cast start, see GetFearCover. Damage dealers (user D3, unchanged): Berserker
+// Rage <ahead> s before his next cast (first <first> s after he landed, then <every> s after each cast start; the script adds 0-5 s
+// at random), else as soon as its cooldown allows inside that window. Not in Berserker Stance: stance first; the tank rotation goes
+// back to Defensive Stance at once (Tactical Mastery 5/5 keeps 25 rage per change).
+bool PartyBotAI::UpdateFearPrep()
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    SpellEntry const* pRage = m_spells.warrior.pBerserkerRage;
+    if (!ex.fearSpell || me->GetClass() != CLASS_WARRIOR || !pRage || !me->IsInCombat() || !m_nefLandMs)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    SpellEntry const* pStance = m_spells.warrior.pBerserkerStance;
+    // Berserker Rage, with the stance first when needed (the rotation goes back to Defensive Stance after it).
+    auto castRage = [&](char const* why) -> bool
+    {
+        bool stanced = false;
+        if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
+        {
+            if (!pStance || !CanTryToCastSpell(me, pStance) || DoCastSpell(me, pStance) != SPELL_CAST_OK)
+                return false;
+            m_nefStanceDanceMs = now ? now : 1;
+            stanced = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Stance for Berserker Rage (rage %u, keeps max 25)", me->GetName(),
+                me->GetPower(POWER_RAGE) / 10);
+            if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
+                return true; // the stance applies on the next tick
+        }
+        if (!CanTryToCastSpell(me, pRage) || DoCastSpell(me, pRage) != SPELL_CAST_OK)
+            return stanced;
+        m_nefStanceDanceMs = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Rage (%s), rage %u", me->GetName(), why, me->GetPower(POWER_RAGE) / 10);
+        return true;
+    };
+
+    if (GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE)
+    {
+        Creature* pBoss = m_phase2Guid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_phase2Guid);
+        ObjectGuid holder, cover;
+        bool holderCovers = false;
+        if (pBoss && GetFearCover(pBoss, holder, cover, holderCovers) && !me->HasAura(pRage->Id) &&
+            !me->HasAura(PB_SPELL_WILL_OF_THE_FORSAKEN))
+        {
+            Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            uint32 const castLeft = pCast ? pCast->GetCastedTime() : 0;
+            bool const isHolder = holder == me->GetObjectGuid();
+            char why[96];
+            snprintf(why, sizeof(why), "his fear cast, %.1f s left, %s", castLeft / 1000.0f, isHolder ? "tank he hits" : "cover tank");
+            // Undead holder: Will of the Forsaken when its Rage does not cover this fear or has not gone off near the cast end.
+            if (isHolder && (!holderCovers || castLeft <= PB_NEF_FEAR_LAST_MS) && me->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN))
+                if (SpellEntry const* pWill = sSpellMgr.GetSpellEntry(PB_SPELL_WILL_OF_THE_FORSAKEN))
+                    if (me->IsSpellReady(pWill) && me->CastSpell(me, pWill, false) == SPELL_CAST_OK)
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Will of the Forsaken (%s)", me->GetName(), why);
+                        return true;
+                    }
+            bool const rageJob = isHolder ? holderCovers : (cover == me->GetObjectGuid() && !holderCovers);
+            if (rageJob && me->IsSpellReady(pRage) && castRage(why))
+                return true;
+        }
+    }
+    else
+    {
+        uint32 const last = m_nefFearCastMs ? m_nefFearCastMs : m_nefLandMs;
+        uint32 const wait = (m_nefFearCastMs ? ex.fearEvery : ex.fearFirst) * IN_MILLISECONDS;
+        uint32 const since = WorldTimer::getMSTimeDiff(last, now);
+        if (since + ex.fearAhead * IN_MILLISECONDS >= wait && since <= wait + PB_NEF_FEAR_WINDOW_MS && !me->HasAura(pRage->Id) &&
+            me->IsSpellReady(pRage))
+        {
+            char why[96];
+            snprintf(why, sizeof(why), "%.1f s after the %s, fear due in %.1f-%.1f s", since / 1000.0f, m_nefFearCastMs ? "last fear" : "landing",
+                (int32(wait) - int32(since)) / 1000.0f, (int32(wait) + 5000 - int32(since)) / 1000.0f);
+            if (castRage(why))
+                return true;
+        }
+    }
+    // In Berserker Stance for the rage (global cooldown): the rotation must not switch back to Defensive Stance yet.
+    if (m_nefStanceDanceMs && me->GetShapeshiftForm() == FORM_BERSERKERSTANCE &&
+        WorldTimer::getMSTimeDiff(m_nefStanceDanceMs, now) < PB_NEF_STANCE_DANCE_MS)
+        return true;
+    m_nefStanceDanceMs = 0;
+    return false;
+}
+
+// 2026-11-18 20:xx (user, try 11: "one shaman in the MT's party stands within 20 yd of the MT (melee side, not in front, not behind)
+// and keeps Tremor Totem down all phase 2"): the lowest-numbered living shaman of the MT's party, the same shaman ChooseTotem gives
+// the party's Tremor Totem (Tremor 8143: party members only, 30 yd, every 4 s). Its phase 2 spot: tremor (user saves it).
+bool PartyBotAI::IsNefTremorShaman() const
+{
+    if (me->GetClass() != CLASS_SHAMAN || !me->IsAlive() || !me->HasSpell(PB_SPELL_TREMOR_TOTEM) || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    Group* pGroup = me->GetGroup();
+    if (!m_planCache.fearSpell || !m_planCache.tremorOn || !pGroup)
+        return false;
+    // 2026-11-19 19:3x: the party of the tank on spot mt (OT1 after the MT died), else the MT's.
+    Player const* pMt = GetNefSpotMtHolder();
+    if (!pMt)
+        for (auto const& slot : GetTankSlots())
+            if (slot.second == PB_TANK_SLOT_MT)
+                pMt = ObjectAccessor::FindPlayer(slot.first);
+    if (!pMt || pMt->GetSubGroup() != me->GetSubGroup())
+        return false;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                if (pMember != me && pMember->GetSubGroup() == me->GetSubGroup() && pMember->GetClass() == CLASS_SHAMAN &&
+                    pMember->IsAlive() && pAI->GetClassNumber() < GetClassNumber())
+                    return false;
+    return true;
+}
+
+// Plan line mc (user D7): the mind-controlled member is never attacked (IsForbiddenTarget); one mage polymorphs him: the
+// lowest-numbered mage that can cast it now (range, sight). Nobody reaches him: nothing (the healers cover).
+// 2026-11-18 14:47 (try 1: 6 mages polymorphed the same mind-controlled bot in one tick): one mage claims a target for
+// PB_NEF_POLY_CLAIM_MS (cast + travel); another mage only takes it after that or when the claimer is dead.
+// 2026-11-19 17:5x (wipes 14:44, 17:16: 6 Polymorphs on one mind-controlled warrior in 13 s, half "did not land": on players the
+// core's diminishing returns give 100% / 50% / 25% duration, then immune (Unit::IncrDiminishing); Polymorph breaks on any damage):
+// at most PB_NEF_POLY_MAX Polymorphs per target per PB_NEF_POLY_WINDOW_MS; then (or while no mage can) a warlock's Death Coil
+// (instant, 30 yd, 3 s horror, its own diminishing group) under the same claim.
+#define PB_NEF_POLY_CLAIM_MS 3000
+#define PB_NEF_POLY_MAX 3
+#define PB_NEF_POLY_WINDOW_MS 20000
+static std::mutex s_mcPolyMutex;
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_mcPolyClaims; // target -> mage, claim time
+static std::map<ObjectGuid, std::pair<uint32, uint32>> s_mcPolyCount;       // target -> Polymorphs cast, window start
+
+bool PartyBotAI::UpdateMcPolymorph()
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    Group* pGroup = me->GetGroup();
+    bool const mage = me->GetClass() == CLASS_MAGE && m_spells.mage.pPolymorph;
+    bool const warlock = me->GetClass() == CLASS_WARLOCK && m_spells.warlock.pDeathCoil;
+    SpellEntry const* pPoly = mage ? m_spells.mage.pPolymorph : warlock ? m_spells.warlock.pDeathCoil : nullptr;
+    if (!ex.mcAura || !pPoly || !pGroup || !me->IsInCombat() || me->IsNonMeleeSpellCasted(false))
+        return false;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pTarget = itr->getSource();
+        if (!pTarget || pTarget == me || !pTarget->IsAlive() || !pTarget->HasAura(ex.mcAura) ||
+            pTarget->HasAuraType(SPELL_AURA_MOD_CONFUSE) || pTarget->HasAuraType(SPELL_AURA_MOD_STUN) ||
+            pTarget->HasAuraType(SPELL_AURA_MOD_FEAR) || !pTarget->IsInMap(me))
+            continue;
+        if (!CanTryToCastSpell(pTarget, pPoly) || !me->IsWithinLOSInMap(pTarget))
+            continue;
+        uint32 const now = WorldTimer::getMSTime();
+        {
+            std::lock_guard<std::mutex> lock(s_mcPolyMutex);
+            // Polymorphs used up on this target (the next would be immune): mages leave it to the warlocks' Death Coil. A warlock
+            // only steps in once no mage can (claims expired) or the Polymorphs are used up.
+            auto const count = s_mcPolyCount.find(pTarget->GetObjectGuid());
+            bool const polyUsedUp = count != s_mcPolyCount.end() && WorldTimer::getMSTimeDiff(count->second.second, now) < PB_NEF_POLY_WINDOW_MS &&
+                count->second.first >= PB_NEF_POLY_MAX;
+            if (mage && polyUsedUp)
+                continue;
+            auto const claim = s_mcPolyClaims.find(pTarget->GetObjectGuid());
+            if (claim != s_mcPolyClaims.end() && claim->second.first != me->GetObjectGuid() &&
+                WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_NEF_POLY_CLAIM_MS)
+            {
+                Player const* pClaimer = ObjectAccessor::FindPlayer(claim->second.first);
+                if (pClaimer && pClaimer->IsAlive())
+                    continue;
+            }
+            s_mcPolyClaims[pTarget->GetObjectGuid()] = { me->GetObjectGuid(), now };
+        }
+        if (DoCastSpell(pTarget, pPoly) == SPELL_CAST_OK)
+        {
+            uint32 used = 0;
+            if (mage)
+            {
+                std::lock_guard<std::mutex> lock(s_mcPolyMutex);
+                auto& count = s_mcPolyCount[pTarget->GetObjectGuid()];
+                if (!count.first || WorldTimer::getMSTimeDiff(count.second, now) >= PB_NEF_POLY_WINDOW_MS)
+                    count = { 0, now };
+                used = ++count.first;
+            }
+            if (mage)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: Polymorph on mind-controlled %s (%u of %u in %u s)", me->GetName(),
+                    pTarget->GetName(), used, PB_NEF_POLY_MAX, PB_NEF_POLY_WINDOW_MS / IN_MILLISECONDS);
+            else
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: Death Coil on mind-controlled %s", me->GetName(), pTarget->GetName());
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(s_mcPolyMutex); // the cast failed: the claim is free again
+        s_mcPolyClaims.erase(pTarget->GetObjectGuid());
+    }
+    return false;
+}
+
+// A ranged weapon in the bags (backpack or bag) of this entry that is not broken.
+static Item* FindSpareItem(Player const* pPlayer, uint32 itemId, bool broken)
+{
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        if (Item* pItem = pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            if (pItem->GetEntry() == itemId && pItem->IsBroken() == broken)
+                return pItem;
+    for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+        if (Bag* pBag = dynamic_cast<Bag*>(pPlayer->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+            for (uint8 slot = 0; slot < pBag->GetBagSize(); ++slot)
+                if (Item* pItem = pBag->GetItemByPos(slot))
+                    if (pItem->GetEntry() == itemId && pItem->IsBroken() == broken)
+                        return pItem;
+    return nullptr;
+}
+
+// 2026-11-19 (user: "keep Rhok'delar, unequip it right before every class call and requip shortly after (not too fast) so it never
+// breaks; while waiting Feign Death and a Frost Trap where they stand, once; Feign Death resisted: stand up and wait; after the
+// requip shoot like normal"): plan line bowoff <before> <after>. The time to his next class call is read from his script
+// (GetData PB_NEF_DATA_CLASS_CALL_MS, his own 25-35 s timer); the call came when that time jumps up again.
+#define PB_NEF_DATA_CLASS_CALL_MS 77001     // boss_nefarian.cpp GetData: time left to his next class call + 1 (0 = not running)
+#define PB_BOWOFF_MAX_WAIT_MS 15000         // bow off but no call seen this long (phase change, wipe): bow back on
+#define PB_BOWOFF_FD_CHECK_MS 1000          // Feign Death still in combat this long after it = resisted: stand up
+bool PartyBotAI::UpdateBowOff()
+{
+    PartyBotPlanExtras const ex = GetBossExtras(m_leaderGuid);
+    uint32 const now = WorldTimer::getMSTime();
+    Item* pRanged = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+    auto bowBackOn = [&](char const* why)
+    {
+        m_bowOffPhase = 0;
+        if (me->HasAuraType(SPELL_AURA_FEIGN_DEATH))
+            me->RemoveSpellsCausingAura(SPELL_AURA_FEIGN_DEATH);
+        Item* pBow = m_bowOffEntry ? FindSpareItem(me, m_bowOffEntry, false) : nullptr;
+        if (!pBow || me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: bow back on: %s", me->GetName(),
+                pBow ? "a ranged weapon is on already" : "BOW NOT IN THE BAGS");
+            return;
+        }
+        me->SwapItem(pBow->GetPos(), (INVENTORY_SLOT_BAG_0 << 8) | EQUIPMENT_SLOT_RANGED);
+        Item const* pNow = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: %s %s (%s), shoots again", me->GetName(),
+            pNow ? pNow->GetProto()->Name1 : "bow", pNow ? "back on" : "NOT back on", why);
+        if (Unit* pVictim = me->GetVictim())
+            if (pNow && me->IsWithinDist(pVictim, 35.0f))
+                me->CastSpell(pVictim, PB_SPELL_AUTO_SHOT, false);
+    };
+    Creature* pBoss = m_phase2Guid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_phase2Guid);
+    uint32 const left = pBoss && pBoss->IsAlive() && pBoss->AI() ? pBoss->AI()->GetData(PB_NEF_DATA_CLASS_CALL_MS) : 0;
+    if (!me->IsAlive())
+        return false; // a dead hunter keeps its state; alive again, the bow goes back on below
+    // His fight, not the hunter's combat state (Feign Death drops the hunter's combat while it waits).
+    if (!ex.bowOffBeforeMs || me->GetClass() != CLASS_HUNTER || !left || !pBoss->IsInCombat())
+    {
+        if (m_bowOffPhase)
+            bowBackOn("no class call timer any more");
+        m_bowOffLastLeft = 0;
+        return false;
+    }
+    // The call came: his timer jumped up (a new 25-35 s).
+    bool const called = m_bowOffLastLeft && left > m_bowOffLastLeft + 5000;
+    m_bowOffLastLeft = left;
+    switch (m_bowOffPhase)
+    {
+        case 0:
+        {
+            if (left - 1 > ex.bowOffBeforeMs || !pRanged)
+                return false;
+            // 2026-11-19 10:31 (Mif was in a 3 s Aimed Shot when the window came, did not take the bow off, it broke): a cast stops.
+            if (me->IsNonMeleeSpellCasted(false))
+                me->InterruptNonMeleeSpells(false);
+            // Bow off into a free bag slot.
+            uint16 freePos = 0;
+            for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END && !freePos; ++slot)
+                if (!me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                    freePos = (INVENTORY_SLOT_BAG_0 << 8) | slot;
+            for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END && !freePos; ++bag)
+                if (Bag const* pBag = dynamic_cast<Bag const*>(me->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                    for (uint8 slot = 0; slot < pBag->GetBagSize() && !freePos; ++slot)
+                        if (!pBag->GetItemByPos(slot))
+                            freePos = (bag << 8) | slot;
+            if (!freePos)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: bow stays on before the class call: NO FREE BAG SLOT", me->GetName());
+                return false;
+            }
+            m_bowOffEntry = pRanged->GetEntry();
+            std::string const name = pRanged->GetProto()->Name1;
+            me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
+            me->SwapItem(pRanged->GetPos(), freePos);
+            if (me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: %s could not be taken off (swap refused)", me->GetName(), name.c_str());
+                return false;
+            }
+            m_bowOffPhase = 1;
+            m_bowOffMs = now ? now : 1;
+            m_bowOffFdMs = 0;
+            m_bowOffTrapDone = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: %s off, his class call in %.1f s", me->GetName(), name.c_str(),
+                (left - 1) / 1000.0f);
+            return true;
+        }
+        case 1:
+        {
+            if (called)
+            {
+                m_bowOffPhase = 2;
+                m_bowOffCallMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: class call came, bow back on in %.1f s", me->GetName(),
+                    ex.bowOffAfterMs / 1000.0f);
+                return true;
+            }
+            if (WorldTimer::getMSTimeDiff(m_bowOffMs, now) > PB_BOWOFF_MAX_WAIT_MS)
+            {
+                bowBackOn("no class call seen in 15 s");
+                return false;
+            }
+            // While waiting: Feign Death once; the Frost Trap goes down where it lies once Feign Death dropped the combat and it stands
+            // up after PB_THREAT_FEIGN_MS (UpdateAI m_feignTrapPending / m_threatFeignTime: a feigned bot skips this code).
+            // Resisted (no Feign Death aura, still in combat): no trap, it just waits for the call.
+            SpellEntry const* pFeign = m_spells.hunter.pFeignDeath;
+            SpellEntry const* pTrap = m_spells.hunter.pFrostTrap;
+            if (!m_bowOffTrapDone && pFeign && pTrap)
+            {
+                if (!m_bowOffFdMs)
+                {
+                    if (me->IsSpellReady(pFeign) && me->IsSpellReady(pTrap) && CanTryToCastSpell(me, pFeign) &&
+                        DoCastSpell(me, pFeign) == SPELL_CAST_OK)
+                    {
+                        m_bowOffFdMs = now ? now : 1;
+                        m_feignTrapPending = true;
+                        m_threatFeignTime = now ? now : 1;
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: Feign Death while the bow is off (Frost Trap where it lies)", me->GetName());
+                    }
+                    else
+                        m_bowOffTrapDone = true; // not ready: just wait
+                }
+                else if (WorldTimer::getMSTimeDiff(m_bowOffFdMs, now) > PB_BOWOFF_FD_CHECK_MS)
+                {
+                    m_bowOffTrapDone = true;
+                    if (m_feignTrapPending && !me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && me->IsInCombat())
+                    {
+                        m_feignTrapPending = false;
+                        m_threatFeignTime = 0;
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: Feign Death resisted, no trap, waits for the call", me->GetName());
+                    }
+                }
+            }
+            return true;
+        }
+        case 2:
+            if (WorldTimer::getMSTimeDiff(m_bowOffCallMs, now) < ex.bowOffAfterMs)
+                return true;
+            bowBackOn("the class call is over");
+            return false;
+        default:
+            m_bowOffPhase = 0;
+            return false;
+    }
+}
+
+// 2026-11-19 (user, kill 09:34: "some fear near the end, the MT moves a little, Nefarian moves and his tail faces the raid; I moved
+// the MT to his left by hand to make him face straight toward the edge"; his design: "save a spot left and right of the MT spot,
+// the MT moves within these 3 only as much as needed, not over-sensitive"): fearcast plans, the MT he attacks keeps his nose on
+// the line from his landing point to the MT's own point on spot mt. Facing more than PB_NEF_FACE_START off: the MT's hold point
+// goes to where he would face that way (same distance), clamped to the line MT left - spot mt - MT right; at most one step per
+// PB_NEF_FACE_EVERY_MS, never while he casts (his Shadow Flame cone stays where it is), only while the MT has him.
+// 13:3x (try 13:09: he faced 11 deg off and nothing moved; user: "the cone must point STRAIGHT out from the balcony, not sideways,
+// not inside"): starts at 5 deg (was 15).
+#define PB_NEF_FACE_START (5.0f * M_PI_F / 180.0f)
+#define PB_NEF_FACE_EVERY_MS 3000
+#define PB_NEF_FACE_MIN_STEP 1.0f
+bool PartyBotAI::UpdateNefFacing()
+{
+    if (m_role != ROLE_TANK || m_roleSpotName != "mt" || !m_planCache.fearSpell || !m_nefLandMs || m_phase2Guid.IsEmpty() ||
+        !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+    if (!pBoss || !pBoss->IsAlive() || pBoss->GetVictim() != me || pBoss->IsNonMeleeSpellCasted(false))
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_nefFaceMoveMs && WorldTimer::getMSTimeDiff(m_nefFaceMoveMs, now) < PB_NEF_FACE_EVERY_MS)
+        return false;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pMt = FindSpot(spots, "mt");
+    PartyBotSpot const* pLeft = FindSpot(spots, "mtleft");
+    PartyBotSpot const* pRight = FindSpot(spots, "mtright");
+    if (!pMt || !pLeft || !pRight)
+    {
+        if (!m_nefFaceMissingLogged)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Face] %s: spots MT left / MT right not saved: no facing correction", me->GetName());
+        m_nefFaceMissingLogged = true;
+        return false;
+    }
+    m_nefFaceMissingLogged = false;
+    float cx = pMt->x, cy = pMt->y, cz = pMt->z;
+    GetOwnSpotPoint(*pMt, cx, cy, cz);
+    float const want = std::atan2(cy - m_nefLandY, cx - m_nefLandX);
+    float const err = std::remainder(pBoss->GetOrientation() - want, 2.0f * M_PI_F);
+    if (std::fabs(err) < PB_NEF_FACE_START)
+        return false;
+    // Where the MT must stand for that facing (his centre, the MT's distance now), then the nearest point of the fence.
+    float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
+    float const dist = std::sqrt((me->GetPositionX() - bx) * (me->GetPositionX() - bx) + (me->GetPositionY() - by) * (me->GetPositionY() - by));
+    float const px = bx + dist * std::cos(want), py = by + dist * std::sin(want);
+    float bestX = cx, bestY = cy, bestZ = cz, bestD = 1e9f;
+    auto nearest = [&](float ax, float ay, float az, float qx, float qy, float qz)
+    {
+        float const vx = qx - ax, vy = qy - ay, len2 = vx * vx + vy * vy;
+        float t = len2 > 0.0f ? ((px - ax) * vx + (py - ay) * vy) / len2 : 0.0f;
+        t = std::max(0.0f, std::min(1.0f, t));
+        float const ox = ax + t * vx, oy = ay + t * vy, d = (ox - px) * (ox - px) + (oy - py) * (oy - py);
+        if (d < bestD)
+        {
+            bestD = d;
+            bestX = ox;
+            bestY = oy;
+            bestZ = az + t * (qz - az);
+        }
+    };
+    nearest(pLeft->x, pLeft->y, pLeft->z, cx, cy, cz);
+    nearest(cx, cy, cz, pRight->x, pRight->y, pRight->z);
+    float const step = std::sqrt((bestX - me->GetPositionX()) * (bestX - me->GetPositionX()) + (bestY - me->GetPositionY()) * (bestY - me->GetPositionY()));
+    if (step < PB_NEF_FACE_MIN_STEP)
+        return false;
+    me->UpdateAllowedPositionZ(bestX, bestY, bestZ);
+    m_holdX = bestX;
+    m_holdY = bestY;
+    m_holdZ = bestZ;
+    m_nefFaceMoveMs = now ? now : 1;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Face] %s: his facing %.0f deg off, steps %.1f yd (%s)", me->GetName(), err * 180.0f / M_PI_F, step,
+        std::sqrt(bestD) > 0.5f ? "end of the MT left - MT right line" : "he faces the edge again");
+    return false;
+}
+
+// 2026-11-19 (user E: "Nefarian too close to the edge after a fear"): fight report only, nobody moves. The MT (fearcast plans,
+// on spot mt, after he landed) notes when he stands out of his place, his landing point: more than PB_NEF_PLACE_OFF_YD closer to
+// spot mt on the line spot mt -> landing point (toward the edge) or to the side of that line; back once on the line in his place.
+// (The MT drag built 11:0x was removed 12:3x on the user's word: "if mt can grab nef FAST the drag is not needed".)
+#define PB_NEF_PLACE_OFF_YD 5.0f
+#define PB_NEF_PLACE_BACK_YD 3.0f
+#define PB_NEF_PLACE_MIN_LAND_YD 7.0f      // landing point this close to spot mt: no line to tell
+
+template <typename F>
+static void NoteNefPlace(ObjectGuid leaderGuid, F f)
+{
+    std::lock_guard<std::mutex> lock(s_fightMutex);
+    auto const itr = s_fights.find(leaderGuid);
+    if (itr != s_fights.end() && itr->second.active)
+        f(itr->second);
+}
+
+void PartyBotAI::UpdateNefPlace()
+{
+    if (m_role != ROLE_TANK || m_roleSpotName != "mt" || !m_planCache.fearSpell || !m_nefLandMs || m_phase2Guid.IsEmpty())
+    {
+        m_nefOffPlace = false;
+        return;
+    }
+    Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pMt = FindSpot(spots, "mt");
+    if (!pBoss || !pBoss->IsAlive() || !pMt)
+        return;
+    uint32 const now = WorldTimer::getMSTime();
+    float mx = pMt->x, my = pMt->y, mz = pMt->z;
+    GetOwnSpotPoint(*pMt, mx, my, mz);
+    float const landDist = std::sqrt((m_nefLandX - mx) * (m_nefLandX - mx) + (m_nefLandY - my) * (m_nefLandY - my));
+    if (landDist < PB_NEF_PLACE_MIN_LAND_YD)
+        return;
+    float const ux = (m_nefLandX - mx) / landDist, uy = (m_nefLandY - my) / landDist;
+    float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
+    float const depth = (bx - mx) * ux + (by - my) * uy; // his distance into the room from spot mt; his place = landDist
+    float const side = (by - my) * ux - (bx - mx) * uy;   // his distance to the side of that line
+    float const offYd = std::sqrt((bx - m_nefLandX) * (bx - m_nefLandX) + (by - m_nefLandY) * (by - m_nefLandY));
+    if (!m_nefOffPlace && (depth < landDist - PB_NEF_PLACE_OFF_YD || std::fabs(side) > PB_NEF_PLACE_OFF_YD))
+    {
+        m_nefOffPlace = true;
+        m_nefOffSinceMs = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Place] %s: %s out of his place (%.1f yd from his landing point: %.1f yd closer to "
+            "spot mt, %.1f yd to the side), on %s", me->GetName(), pBoss->GetName(), offYd, landDist - depth, std::fabs(side),
+            pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody");
+        NoteNefPlace(m_leaderGuid, [](PartyBotFightRecord& rec) { rec.nefPlaceSeen = true; ++rec.nefPlaceLeft; });
+    }
+    if (!m_nefOffPlace)
+    {
+        NoteNefPlace(m_leaderGuid, [](PartyBotFightRecord& rec) { rec.nefPlaceSeen = true; });
+        return;
+    }
+    NoteNefPlace(m_leaderGuid, [offYd](PartyBotFightRecord& rec) { rec.nefPlaceMaxYd = std::max(rec.nefPlaceMaxYd, offYd); });
+    if (depth >= landDist - PB_NEF_PLACE_BACK_YD && std::fabs(side) <= PB_NEF_PLACE_BACK_YD)
+    {
+        m_nefOffPlace = false;
+        uint32 const offMs = WorldTimer::getMSTimeDiff(m_nefOffSinceMs, now);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Place] %s: %s back in his place (%.1f s off it)", me->GetName(), pBoss->GetName(),
+            offMs / 1000.0f);
+        NoteNefPlace(m_leaderGuid, [offMs](PartyBotFightRecord& rec) { rec.nefPlaceOffMs += offMs; });
+    }
+}
+
+// spareranged: the ranged weapon (bow, gun, crossbow) of the hunter's pre-raid outfit (gear level 1); none: the worn one.
+uint32 PartyBotAI::GetSpareRangedEntry() const
+{
+    if (PlayerPremadeGearTemplate const* pOutfit = FindGearLevelOutfit(me->GetClass(), m_role, me->GetLevel(), 1))
+        for (auto const& item : pOutfit->items)
+            if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(item.itemId))
+                if (pProto->Class == ITEM_CLASS_WEAPON && (pProto->SubClass == ITEM_SUBCLASS_WEAPON_BOW ||
+                    pProto->SubClass == ITEM_SUBCLASS_WEAPON_GUN || pProto->SubClass == ITEM_SUBCLASS_WEAPON_CROSSBOW))
+                    return item.itemId;
+    Item const* pRanged = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+    return pRanged ? pRanged->GetEntry() : 0;
+}
+
+// Class calls (user D9, D12, D14): mage call -> Ice Block at once, cancelled once the call aura is gone; druid call ->
+// stands on its spot, does nothing; hunter call -> the spare ranged weapon (pre-raid outfit's; created out of a fight, the broken
+// one repaired and the main one put back after the fight). Priest call: IsDirectHealPaused.
+bool PartyBotAI::UpdateClassCalls()
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    uint32 const now = WorldTimer::getMSTime();
+    SpellEntry const* pIce = m_spells.mage.pIceBlock;
+    if (ex.callIceBlockAura && me->GetClass() == CLASS_MAGE && pIce)
+    {
+        bool const call = me->HasAura(ex.callIceBlockAura);
+        bool const iced = me->HasAura(pIce->Id);
+        if (call && !iced && CanTryToCastSpell(me, pIce))
+        {
+            me->InterruptNonMeleeSpells(false);
+            if (DoCastSpell(me, pIce) == SPELL_CAST_OK)
+            {
+                m_nefIceBlockMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: Ice Block against the mage call", me->GetName());
+                return true;
+            }
+        }
+        if (m_nefIceBlockMs)
+        {
+            if (iced && !call && WorldTimer::getMSTimeDiff(m_nefIceBlockMs, now) >= 500)
+            {
+                me->RemoveAurasDueToSpellByCancel(pIce->Id);
+                m_nefIceBlockMs = 0;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: mage call removed by Ice Block, Ice Block cancelled, fights on",
+                    me->GetName());
+            }
+            else if (!iced)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: Ice Block ended, mage call %s", me->GetName(),
+                    call ? "STILL ON (Ice Block did not remove it)" : "gone");
+                m_nefIceBlockMs = 0;
+            }
+        }
+    }
+
+    if (ex.callHoldAura && me->HasAura(ex.callHoldAura))
+    {
+        if (!m_nefHoldLogged)
+        {
+            m_nefHoldLogged = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: druid call, stands on its spot until it ends", me->GetName());
+        }
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (!m_roleSpotName.empty() && m_holdPosition && !IsOnHoldSpot())
+            ReturnToHoldSpot();
+        else if (me->IsMoving() && m_roleSpotName.empty())
+            me->StopMoving();
+        return true;
+    }
+    if (m_nefHoldLogged)
+    {
+        m_nefHoldLogged = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: druid call over, back to its duty", me->GetName());
+    }
+
+    // 2026-11-18 20:3x (user: "just let them use the ranged weapon from the level 1 gear aka pre raid gear"; try 11 fight 20:04: the
+    // hunter call broke Rhok'delar at 20:11:30, it is Unique so no copy was in the bags, no hunter shot again): the spare is the
+    // ranged weapon of the hunter's pre-raid outfit (GetSpareRangedEntry). Broken bow in the fight -> spare on. Out of the fight:
+    // repair, the main weapon back on, the spare added when missing.
+    if (ex.spareRanged && me->GetClass() == CLASS_HUNTER &&
+       (!m_nefSpareCheckMs || WorldTimer::getMSTimeDiff(m_nefSpareCheckMs, now) >= IN_MILLISECONDS))
+    {
+        m_nefSpareCheckMs = now ? now : 1;
+        Item* pRanged = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+        uint32 const spareEntry = GetSpareRangedEntry();
+        if (pRanged && pRanged->IsBroken())
+        {
+            if (Item* pSpare = spareEntry ? FindSpareItem(me, spareEntry, false) : nullptr)
+            {
+                std::string const name = pRanged->GetProto()->Name1;
+                uint32 const mainEntry = pRanged->GetEntry();
+                me->SwapItem(pSpare->GetPos(), pRanged->GetPos());
+                Item const* pNow = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+                bool const ok = pNow && !pNow->IsBroken();
+                if (ok && mainEntry != spareEntry)
+                    m_nefMainRanged = mainEntry;
+                if (ok || !m_nefSpareFailLogged)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Call] %s: %s broke, spare %s %s", me->GetName(), name.c_str(),
+                        pNow ? pNow->GetProto()->Name1 : "?", ok ? "equipped" : "NOT equipped (swap refused, tries again)");
+                m_nefSpareFailLogged = !ok;
+                return ok;
+            }
+        }
+        else if (pRanged && !me->IsInCombat())
+        {
+            bool const brokenInBags = (spareEntry && FindSpareItem(me, spareEntry, true)) ||
+                (m_nefMainRanged && FindSpareItem(me, m_nefMainRanged, true));
+            if (brokenInBags)
+                RepairGear("ranged weapon broken in the hunter call");
+            else if (m_nefMainRanged && pRanged->GetEntry() != m_nefMainRanged)
+            {
+                if (Item* pMain = FindSpareItem(me, m_nefMainRanged, false))
+                {
+                    me->SwapItem(pMain->GetPos(), pRanged->GetPos());
+                    Item const* pNow = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+                    if (pNow && pNow->GetEntry() == m_nefMainRanged)
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: %s back on, spare to the bags", me->GetName(),
+                            pNow->GetProto()->Name1);
+                        m_nefMainRanged = 0;
+                    }
+                }
+                else
+                    m_nefMainRanged = 0; // main weapon gone (sold, destroyed): keep the spare on
+            }
+            else if (spareEntry && !m_nefSpareAddTried && !FindSpareItem(me, spareEntry, false))
+            {
+                m_nefSpareAddTried = true;
+                // Weapon skill of the spare (a bow hunter may never have learned Guns); skills to the level's maximum.
+                if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(spareEntry))
+                {
+                    uint32 const skillSpell = pProto->SubClass == ITEM_SUBCLASS_WEAPON_GUN ? 266 :
+                        pProto->SubClass == ITEM_SUBCLASS_WEAPON_CROSSBOW ? 5011 : pProto->SubClass == ITEM_SUBCLASS_WEAPON_BOW ? 264 : 0;
+                    if (skillSpell && !me->HasSpell(skillSpell))
+                    {
+                        me->LearnSpell(skillSpell, false, false);
+                        me->UpdateSkillsToMaxSkillsForLevel();
+                    }
+                }
+                bool const added = AddItemToInventory(spareEntry);
+                ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(spareEntry);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: spare %s %s", me->GetName(), pProto ? pProto->Name1 : "?",
+                    added ? "added to the bags" : "NOT added (bags full or unique)");
+            }
+        }
+    }
+    return false;
+}
+
+// Plan line gather (user D15): off-tanks 3 + 4 are free while gather adds (Bone Constructs) fight: they grab them (tank
+// duty), use Challenging Shout once PB_NEF_GATHER_SHOUT_MIN of them within its radius hit someone else, and walk back to
+// spot adds (when saved) once no gather add hits a non-tank; the adds follow them there.
+bool PartyBotAI::UpdateGatherAdds()
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    if (!IsGatherTank() || !m_gatherPhase || !me->IsInCombat())
+        return false;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    std::list<Creature*> adds;
+    me->GetCreatureListWithEntryInGrid(adds, ex.gatherEntry, PB_NEF_GATHER_SEARCH);
+    uint32 nearLoose = 0, loose = 0;
+    for (Creature const* pAdd : adds)
+    {
+        if (!pAdd->IsAlive() || !pAdd->IsInCombat())
+            continue;
+        Unit const* pVictim = pAdd->GetVictim();
+        if (pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+            continue;
+        ++loose;
+        if (me->IsWithinDist(pAdd, PB_NEF_GATHER_SHOUT_YD))
+            ++nearLoose;
+    }
+    // 2026-11-19 (user: "when the skeletons spawn, tanks grabbing them could use Shield Wall / Last Stand before AoE taunting
+    // them"): right before the Challenging Shout (each when ready; a failed one does not hold the shout back).
+    if (nearLoose >= PB_NEF_GATHER_SHOUT_MIN && me->GetClass() == CLASS_WARRIOR)
+        for (SpellEntry const* pSpell : { m_spells.warrior.pShieldWall, m_spells.warrior.pLastStand })
+            if (pSpell && !me->HasAura(pSpell->Id) && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: %s before the Challenging Shout (%u gather adds near, health %.0f%%)",
+                    me->GetName(), pSpell->SpellName[0].c_str(), nearLoose, me->GetHealthPercent());
+    if (nearLoose >= PB_NEF_GATHER_SHOUT_MIN)
+        for (auto const& pSpell : m_spellListTaunt)
+            if (pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: %s on %u gather adds (%u loose in all)", me->GetName(),
+                    pSpell->SpellName[0].c_str(), nearLoose, loose);
+                return true;
+            }
+    if (loose)
+        return false;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, "adds");
+    if (!pSpot || me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) <= PB_NEF_GATHER_SPOT_YD)
+        return false;
+    if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+    {
+        me->GetMotionMaster()->MovePoint(0, pSpot->x, pSpot->y, pSpot->z, PathMoveFlags(pSpot->x, pSpot->y, pSpot->z));
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: brings the gather adds to spot adds (%.1f yd)", me->GetName(),
+            me->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None));
+    }
+    return true;
 }

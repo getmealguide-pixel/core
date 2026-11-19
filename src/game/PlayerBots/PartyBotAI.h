@@ -262,6 +262,34 @@ struct PartyBotPlanExtras
     bool shimmerOn = true;                // "shimmer off" / panel: damage dealers keep their normal spells
     uint32 breathData = 0;                // "breaths <data> <spell> x5": instance data of the boss's 2 breaths (Boss info)
     std::vector<uint32> breathSpells;
+    // 2026-11-18 Nefarian (user brief section D):
+    std::vector<uint32> ignoreEntries;    // "ignore <entry> ..": never attacked, no boss (Nefarius behind his Barrier)
+    uint32 phase2Entry = 0;               // "phase2 <entry>": phase 2 boss (Nefarian); once he is up the side spots end
+    bool sidesOn = false;                 // "sides <ax> <ay> <bx> <by> [<class> a|b ..]": phase 1 split in two sides by add spawn
+    float sideX[2] = { 0.0f, 0.0f }, sideY[2] = { 0.0f, 0.0f };
+    std::vector<std::pair<uint8, uint8>> sideClasses; //     class -> side (0 = a, 1 = b), e.g. "mage a"
+    std::vector<std::pair<std::string, std::vector<uint32>>> killFor; // "killfor melee|hunter|caster <entry> ..": per group
+    uint32 mcAura = 0;                    // "mc <aura>": never attacked; the nearest mage that reaches him polymorphs him
+    uint32 fearSpell = 0, fearFirst = 0, fearEvery = 0; // "fearcast <spell> first <s> every <s> ahead <s>": warriors Berserker
+    uint8 fearAhead = 2;                  //     Rage <ahead> s before (first after he landed), Tremor Totem, Will of the Forsaken
+    bool tremorOn = true;                 // "tremor off": shamans keep their normal earth totem
+    uint32 callNoHealAura = 0;            // "callheal <aura>": a healer with it casts no direct heals (HoTs, shields only)
+    uint32 callIceBlockAura = 0;          // "calliceblock <aura>": a mage with it casts Ice Block at once
+    uint32 callHoldAura = 0;              // "callhold <aura>": a bot with it stands on its spot and does nothing
+    bool spareRanged = false;             // "spareranged on": hunters carry a copy of their ranged weapon, equip it when broken
+    uint32 bowOffBeforeMs = 0, bowOffAfterMs = 0; // "bowoff <s> <s>": hunters take the bow off <s> before his class call, back <s> after it
+    bool pauseCallOn = true;              // "pausecall <pct> <aura> .. [add <entry> ..]" / "pausecall off": damage dealers stop at
+    uint8 pauseCallPct = 0;               //     <pct> boss health until a class call (one of the auras, or a new add) came
+    std::vector<uint32> pauseCallAuras;
+    std::vector<uint32> pauseCallAdds;
+    uint32 gatherEntry = 0;               // "gather <entry>": off-tanks 3 + 4 gather these with Challenging Shout on spot adds
+    // 2026-11-18 Nefarian try 4 (user paste 17:2x):
+    bool tankNoShoot = false;             // "noshoot on": tanks never shoot (no ranged weapon spell for tanks)
+    bool trapsLine = false;               // "traps on|off": side hunters keep a Frost Trap at their side's spawn point (phase 1)
+    bool trapsOn = false;                 //     panel "Nef traps"
+    uint8 mtHealers = 0;                  // "mthealers <n>": when the phase 2 boss appears n healers go with the MT, heal it first
+    uint8 manaRunePct = 0;                // "manarune <pct>": mana users use a Demonic Rune at or below pct mana (health 50%+)
+    std::vector<uint32> noDispelAuras;    // "nodispel <aura> ..": never dispelled (Brood Power debuffs come back at once)
 };
 
 struct PartyBotBossProfile
@@ -664,6 +692,8 @@ public:
     // 20b: after a tank pull timer each bot holds its saved role spot (melee, ranged, healer, mt/ot1..).
     void GoToRoleSpot();
     std::string GetRoleSpotName() const;          // melee, ranged, healer; tanks their slot (mt, ot1, ..); "" = none
+    std::string GetFightSpotName() const;         // 2026-11-18: GetRoleSpotName without the plan's phase rules (Nefarian sides)
+    std::vector<std::string> GetRoleSpotNames() const; // 2026-11-18: every spot the bot uses in any phase of the active plan
     // 28 (user 2026-11-16): bots are numbered per role (healer1, ranged3, melee2; tanks keep mt/ot1..) and per class
     // (hunter1, mage2) by join order (guid) among the leader's bots: the same roster file gives the same numbers.
     // Per-bot spots are saved under the role number, never under the (random) bot name.
@@ -698,6 +728,9 @@ public:
     void SetPullTargets(std::vector<ObjectGuid> const& guids) { m_pullTargetGuids = guids; }
     void ReleaseHomeSpotsHold() { m_homeHoldInFight = false; } // 25: last egg: everyone fights freely
     bool IsLeashTargetNear() const;               // melee on its role spot: target close enough to step out
+    bool IsNefSideMeleeReach(Unit const* pAdd) const; // phase 1 melee: drake within side leash and an own-side healer's reach
+    bool HasMeleeAttacker() const;                // an enemy hits this bot from within its melee reach
+    bool IsTankBusyInMelee(Unit const* pVictim) const; // tank: target comes at it or an enemy hits it (no ranged shot)
     void UpdateMeleeLeash();
     void UpdateBombWalk();                        // 23: bombed (Burning Adrenaline) non-target walks to spot bomb
     bool m_bombSpotMissingLogged = false;
@@ -713,7 +746,116 @@ public:
     bool HealHoldAtPull() const;                  // 2026-11-18: lever plans: no heals until the MT has 2000 threat
     mutable bool m_pullHealHoldLogged = false;
     mutable bool m_dpsCdHoldLogged = false;
-    uint32 m_burstPrepMs = 0;                     // 28 stage 4: last burst this bot prepared for
+    // 2026-11-18 Nefarian (user brief section D; plan lines ignore, phase2, sides, killfor, mc, fearcast, callheal,
+    // calliceblock, callhold, spareranged, pausecall, gather; all off without those lines). PartyBotAI.cpp "Nefarian".
+    void RefreshPlanCache() const;                // every PB_PLAN_CACHE_MS: plan extras copy, phase 2 boss, own side
+    int8 ComputeSide() const;                     // 0 = side a, 1 = side b, -1 = no sides
+    int8 GetEnemySide(Unit const* pUnit) const;   // nearest side spawn point to where the enemy was summoned (-1 = unknown)
+    bool IsPhase2AddsFirst(Unit const* pUnit) const; // damage dealers: phase 2 boss while drakes / Bone Constructs fight
+    bool IsNefHolder() const;                      // the tank that holds the phase 2 boss now (MT once free)
+    bool IsNefBossTank() const;                    // a tank that may fight the phase 2 boss now (sides plans; else true)
+    Unit* GetNefAddTarget(char const*& reason) const; // damage dealers: adds by victim (MT, healers, rest)
+    mutable bool m_nefAnyAddsAlive = false;        // phase 2 boss up and side adds (any side) or gather adds fight
+    mutable bool m_ownSideAddNow = false;          // an add of this bot's side fights (any phase)
+    mutable bool m_nefSideAddsAnyAlive = false;    // phase 2 boss up and side adds (any side) fight (no constructs)
+    bool IsNefOffSideAdd(Unit const* pUnit) const; // phase 1, melee + tanks: other side's add while the own side has one (not on own members)
+    mutable uint32 m_nefAddTargetMs = 0;           // GetNefAddTarget cache
+    mutable ObjectGuid m_nefAddTargetGuid;
+    bool IsPlanIgnored(Unit const* pUnit) const;  // plan line ignore
+    bool IsSideSpawned(Creature const* pCreature) const; // summoned at a side spawn point
+    bool IsSidePhase() const;                     // phase 1 for this bot (side spots, side rules)
+    bool IsPhase2Flying(Unit const* pUnit) const; // phase 2 boss not landed yet: no target
+    bool IsNefEarlyMtHit(Unit const* pUnit) const; // MT on spot mt: he walks on the floor in its reach before he landed
+    bool IsNefBossLeftToHolder(Unit const* pUnit) const; // tank that is no phase 2 boss tank: leaves him (not picked again)
+    bool IsNefSpotInReach(Unit const* pBoss) const; // fearcast phase 2: own spot point within his melee reach (walk there)
+    bool IsNefTotemTank() const;                  // off-tank free for the corrupted totems (user D)
+    Unit* GetNefTotemTarget(char const*& reason) const; // user D: own corrupted totem (spread by group place)
+    bool UpdateNefTotemAttack();                  // user D: tanks auto-attack only, casters wand a totem
+    uint32 PathMoveFlags(float x, float y, float z) const; // boss plan: straight line when sight + floor are clear
+    uint32 PathMoveFlags() const;                 // bot walks: straight path while a boss plan is on (no navmesh zig-zag)
+    bool IsPartyEarthShaman() const;              // fearcast plans: the party's earth totem shaman (Earthbind P1, Tremor after landing)
+    mutable bool m_flightHealHoldLogged = false;  // healer paused (heal threat on Nefarian before he lands)
+    mutable uint32 m_nefTotemMs = 0;              // GetNefTotemTarget cache
+    mutable ObjectGuid m_nefTotemGuid;
+    bool m_nefEarlyHitLogged = false;
+    bool IsPhase2DpsHeld(Unit const* pUnit) const; // phase 2 boss before the MT held him dpsdelay s (damage dealers)
+    uint32 GetPlanBossEntry(PartyBotBossProfile const& profile) const; // phase 2 boss when he is up, else the plan entry
+    bool UpdateNefarian();                        // phase spots, mc polymorph, fear prep, class calls, gather; true = tick used
+    bool UpdateFearPrep();                        // warriors: Berserker Rage before the boss's fear cast (stance dance)
+    bool GetFearCover(Creature* pBoss, ObjectGuid& holder, ObjectGuid& cover, bool& holderCovers) const; // his fear cast: who stops it
+    bool IsFearGcdHeld(SpellEntry const* pSpell) const; // tank with a job in his fear cast: no other global-cooldown spell
+    bool IsNefTremorShaman() const;               // fearcast: the Tremor shaman of the MT's party (spot tremor)
+    uint32 GetSpareRangedEntry() const;           // spareranged: the ranged weapon of the pre-raid outfit (else the worn one)
+    bool UpdateBowOff();                          // bowoff: bow off before his class call, Feign Death + Frost Trap, bow back after
+    bool UpdateNefFacing();                       // MT: keeps his nose on the line landing point -> spot mt (within MT left/right)
+    void UpdateNefPlace();                        // MT: fight report, Nefarian out of his place (edge or side); moves nobody
+    bool UpdateMcPolymorph();                     // mage: polymorph a mind-controlled group member
+    bool UpdateClassCalls();                      // Ice Block (mage call), hold spot (druid call), spare ranged weapon
+    bool UpdateGatherAdds();                      // off-tanks 1+2: Challenging Shout on the gather adds, back to spot adds
+    bool IsGatherTank() const;
+    bool IsGatherPhase() const;
+    mutable uint32 m_planCacheMs = 0;
+    mutable PartyBotPlanExtras m_planCache;
+    mutable int8 m_planSide = -1;
+    mutable ObjectGuid m_phase2Guid;              // the phase 2 boss (alive), empty = phase 1
+    bool IsHoldingTank(PartyBotTankSlotMap const& slots, Unit const* pUnit) const; // slotted tank holding adds (sides: MT leaving = no)
+    static bool HasDispellableAuraBesides(Unit const* pTarget, uint32 mask, std::vector<uint32> const& skip); // plan line nodispel
+    bool UseManaRune();                            // plan line manarune: Demonic Rune at or below pct mana
+    bool UpdateNefTraps();                         // plan line traps: side hunters keep a Frost Trap on spot trapa / trapb
+    bool IsNefTrapper() const;                     // one of the first 2 hunters of its side
+    bool UpdateNefMtHeal();                        // plan line mthealers: an MT healer heals the MT first in phase 2
+    bool IsNefLeftoverTank() const;                // side tank with adds on it after its side left: brings them to spot adds
+    mutable bool m_nefMtHealer = false;            // one of the plan's MT healers (healer numbers 1..n)
+    bool m_nefTrapsArmed = false;                  // boss go happened: traps may go down out of combat
+    bool m_nefTrapsFought = false;                 // a fight ran since boss go (its end disarms)
+    uint8 m_nefTrapJob = 0;                        // 0 idle, 1 walking to spot trapa/trapb, 2 on it, 3 feigned, 4 trap cast running
+    uint32 m_nefTrapJobMs = 0;
+    bool m_nefTrapSpotMissingLogged = false;
+    bool UpdateCombatRebirth();                    // boss plan fight: a druid healer casts Rebirth on a dead tank
+    ObjectGuid m_rebirthFailLoggedGuid;
+    bool UpdateNefEarthbind();                     // phase 1: the side's Earthbind shaman keeps Earthbind Totem on spot earthbinda/b
+    bool IsNefEarthbindShaman() const;             // lowest-numbered living shaman of its side, its side's Earthbind spot saved
+    mutable bool m_nefWhiteHit = false;            // OT3/OT4 without adds white-hit the landed phase 2 boss (UpdateTankDuty)
+    Player* GetNefSpotMtHolder() const;            // fearcast phase 2: the MT alive, else the tank bot on spot mt
+    Player* GetNefCoverTank() const;               // fearcast phase 2: lowest-slot living off-tank that is not the holder
+    bool IsNefFearCoverTank() const;
+    bool m_nefWasCover = false;
+    uint32 m_nefWayMs = 0;                         // walking through spot sidebway to the phase 2 spot since
+    uint8 m_nefBindJob = 0;                        // 0 idle, 1 walking to its side's Earthbind spot, 2 totem cast running
+    uint32 m_nefBindJobMs = 0;
+    void ArmNefTraps() { m_nefTrapsArmed = true; m_nefTrapsFought = false; }
+    mutable bool m_gatherPhase = false;
+    mutable bool m_sideAddsAlive = false;         // side adds still fight while the phase 2 boss is up
+    std::string m_nefSpotPhase;                   // phase the spot logic last saw: "1", "2", "gather" ("" = not yet)
+    bool m_nefLeftSpot = false;                   // the phase change took the bot off its spot (no spot for that phase)
+    uint32 m_nefStanceDanceMs = 0;                // tank switched to Berserker Stance for Berserker Rage
+    bool m_nefSpareAddTried = false;              // hunter: spare ranged weapon added once (failures not retried)
+    uint32 m_nefMainRanged = 0;                   // hunter: main ranged weapon in the bags while the spare is worn
+    uint8 m_bowOffPhase = 0;                      // bowoff: 0 bow on, 1 off waiting for the call, 2 call came (back on soon)
+    uint32 m_bowOffEntry = 0, m_bowOffMs = 0, m_bowOffCallMs = 0, m_bowOffLastLeft = 0, m_bowOffFdMs = 0;
+    bool m_bowOffTrapDone = false;
+    float m_nefLandX = 0.0f, m_nefLandY = 0.0f;   // where the phase 2 boss landed (facing reference)
+    uint32 m_nefFaceMoveMs = 0;                   // MT facing correction: last step
+    bool m_nefFaceMissingLogged = false;
+    bool m_nefOffPlace = false;                   // he stands out of his place (fight report)
+    uint32 m_nefOffSinceMs = 0;
+    ObjectGuid m_dispelWalkGuid;                  // plan dispel: walking into dispel range of this tank (spot return paused)
+    uint32 m_dispelWalkMs = 0;
+    uint32 m_holdRetryMs = 0;                     // boss plans: no progress to the saved spot: retry walking after this time
+    bool m_nefSideLogged = false;                 // fearcast: "in his front/tail" logged for this step
+    bool m_nefSpareFailLogged = false;
+    uint32 m_nefLandMs = 0;                       // phase 2 boss started chasing (landed)
+    uint32 m_nefFearCastMs = 0;                   // his last fear cast start
+    Spell const* m_nefFearCast = nullptr;
+    uint32 m_nefFlameStartMs = 0;                 // his last breath (plan burst spell) cast start / end (manarune)
+    uint32 m_nefFlameEndMs = 0;
+    Spell const* m_nefFlameCast = nullptr;
+    uint32 m_nefMtSinceMs = 0;                    // since when the MT is his target (dpsdelay)
+    uint32 m_nefIceBlockMs = 0;                   // mage call: Ice Block cast (cancelled once the call aura is gone)
+    bool m_nefHoldLogged = false;
+    uint32 m_nefSpareCheckMs = 0;
+    mutable uint32 m_nefDpsHeldLogMs = 0;
+    uint32 m_burstPrepMs = 0;                   // 28 stage 4: last burst this bot prepared for
     bool m_burstPotionDone = false, m_burstCooldownDone = false; // 28 stage 4: tank, this cast
     ObjectGuid m_burstHealGuid;                   // 28 stage 4: pre-heal target (not cancelled as wasted)
     uint32 m_burstHealUntilMs = 0;

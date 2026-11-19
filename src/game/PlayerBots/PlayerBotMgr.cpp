@@ -10,6 +10,7 @@
 #include "Chat.h"
 #include "Player.h"
 #include "Group.h"
+#include "Bag.h"
 #include "PlayerBotAI.h"
 #include "PartyBotAI.h"
 #include "BattleBotAI.h"
@@ -1584,6 +1585,21 @@ static bool SaveSpotHere(Player* pPlayer, std::string const& name, bool close, f
     return true;
 }
 
+// 2026-11-18 (user, Nefarian spot saving): a bot uses one of these spots in some phase of the plan (prepare: its pre_ spot).
+// A class spot (warlock, ..) counts for every non-tank bot of that class before it is saved (it beats the role spot once saved).
+static bool UsesAnySpot(PartyBotAI const* pAI, std::vector<std::string> const& names, bool prepare)
+{
+    std::vector<std::string> own = pAI->GetRoleSpotNames();
+    std::string className = pAI->GetClassNumberName();
+    className.erase(std::find_if(className.begin(), className.end(), ::isdigit), className.end());
+    if (pAI->GetRole() != ROLE_TANK && !className.empty())
+        own.push_back(className);
+    for (std::string const& name : own)
+        if (std::find(names.begin(), names.end(), prepare ? "pre_" + name : name) != names.end())
+            return true;
+    return false;
+}
+
 bool ChatHandler::HandlePartyBotSpotCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -1691,7 +1707,7 @@ bool ChatHandler::HandlePartyBotSpotCommand(char* args)
             for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                 if (Player* pMember = itr->getSource())
                     if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                        if (std::find(names.begin(), names.end(), pAI->GetRoleSpotName()) != names.end())
+                        if (UsesAnySpot(pAI, names, false))
                             ++needed;
         std::string const group = PartyBotAI::JoinSpotGroup(names);
         if (!needed)
@@ -3618,6 +3634,11 @@ struct BossProfileState
     bool fought = false;                    // 28: the boss fought in this activation (wipe detection)
     bool prepare = true;                    // 28 stage 2: phase Prepare (before the boss fights), else phase 1
     uint32 quietStart = 0;                  // 28: since when he and the group are out of combat after a fight (0 = no)
+    uint8 pauseCall = 0;                    // 2026-11-18 plan line pausecall: 0 = not yet, 1 = DPS paused, 2 = done (this try)
+    uint32 pauseCallStart = 0;
+    std::set<std::pair<ObjectGuid, uint32>> pauseCallAuras; // call auras already on members when the pause began
+    std::set<ObjectGuid> pauseCallAdds;     // call adds already up when the pause began
+    uint32 pauseCallBroken = 0;             // broken hunter ranged weapons when the pause began
 };
 static std::map<ObjectGuid, BossProfileState> s_bossStates;   // leader -> active profile
 #define PB_WIPE_QUIET_MS 5000               // 28: boss and group this long out of combat after a fight = wipe/reset
@@ -3886,19 +3907,43 @@ static std::string ApplyMainTank(Player* pLeader, std::string const& mainTank)
         PartyBotAI::SetPlayerTankSlotChoice(pLeader->GetObjectGuid(), true, PB_TANK_SLOT_MT);
         return "Main tank: you.";
     }
+    // 2026-11-18 21:2x (user, Nefarian try 11 item 2: "main tank for Nefarian = an Undead warrior tank"; the roster's names change
+    // with every Add Raid): maintank undead = the first Undead tank bot (group order). It takes the MT slot; the old MT takes its
+    // slot, so every other tank keeps its slot (Nefarian: its phase 1 side).
+    bool const undead = mainTank == "undead";
     for (auto const& bot : GetLeaderBots(pLeader))
     {
         std::string name = bot.first->GetName();
         std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-        if (name != mainTank)
+        if (undead ? (bot.first->GetRace() != RACE_UNDEAD || bot.second->GetRole() != ROLE_TANK) : name != mainTank)
             continue;
         if (bot.second->GetRole() != ROLE_TANK)
             return "Main tank: " + std::string(bot.first->GetName()) + " is not a tank bot, stays automatic.";
+        PartyBotTankSlotMap before;
+        PartyBotAI::ResolveTankSlots(pGroup, before);
+        auto const mine = before.find(bot.first->GetObjectGuid());
+        uint8 const oldSlot = mine != before.end() ? mine->second : uint8(PB_TANK_SLOT_NONE);
+        std::pair<Player*, PartyBotAI*> oldMt(nullptr, nullptr);
+        if (undead)
+            for (auto const& other : GetLeaderBots(pLeader))
+                if (other.first != bot.first && before.count(other.first->GetObjectGuid()) &&
+                    before.at(other.first->GetObjectGuid()) == PB_TANK_SLOT_MT)
+                    oldMt = other;
         PartyBotAI::ClearManualTankSlot(pGroup, PB_TANK_SLOT_MT);
         bot.second->m_tankSlotManual = true;
         bot.second->m_tankSlotChoice = PB_TANK_SLOT_MT;
-        return "Main tank: " + std::string(bot.first->GetName()) + ".";
+        std::string swap;
+        if (oldMt.second && oldSlot != PB_TANK_SLOT_NONE && oldSlot != PB_TANK_SLOT_MT)
+        {
+            PartyBotAI::ClearManualTankSlot(pGroup, oldSlot);
+            oldMt.second->m_tankSlotManual = true;
+            oldMt.second->m_tankSlotChoice = oldSlot;
+            swap = " " + std::string(oldMt.first->GetName()) + " takes its slot " + PartyBotAI::GetTankSlotName(oldSlot) + ".";
+        }
+        return "Main tank: " + std::string(bot.first->GetName()) + "." + swap;
     }
+    if (undead)
+        return "Main tank undead: no Undead tank bot in your raid, stays as it is.";
     return "Main tank: " + mainTank + " is not in your raid, stays as it is.";
 }
 
@@ -4104,6 +4149,130 @@ static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile
     }
 }
 
+// 2026-11-18 Nefarian (plan line pausecall, user D15 "Nef pause at %", panel Advanced -> Fight): the boss (phase 2 boss
+// when the plan has one) at or below <pct>: damage dealers pause (the Pause DPS switch) until a class call came: a call
+// aura new on a member, a new call add (infernal), or a new broken hunter ranged weapon; at the latest after
+// PB_PAUSE_CALL_MAX_MS. Once per try (a wipe resets it).
+#define PB_PAUSE_CALL_MAX_MS 60000
+static uint32 CountBrokenHunterRanged(Player* pLeader)
+{
+    uint32 count = 0;
+    auto isRanged = [](Item const* pItem)
+    {
+        uint32 const type = pItem->GetProto()->InventoryType;
+        return pItem->IsBroken() && (type == INVTYPE_RANGED || type == INVTYPE_RANGEDRIGHT || type == INVTYPE_THROWN);
+    };
+    if (Group* pGroup = pLeader->GetGroup())
+        for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+            if (Player* pMember = ref->getSource())
+                if (pMember->GetClass() == CLASS_HUNTER)
+                {
+                    if (Item* pItem = pMember->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED))
+                        count += isRanged(pItem);
+                    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+                        if (Item* pItem = pMember->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                            count += isRanged(pItem);
+                    for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+                        if (Bag* pBag = dynamic_cast<Bag*>(pMember->GetItemByPos(INVENTORY_SLOT_BAG_0, bag)))
+                            for (uint8 slot = 0; slot < pBag->GetBagSize(); ++slot)
+                                if (Item* pItem = pBag->GetItemByPos(slot))
+                                    count += isRanged(pItem);
+                }
+    return count;
+}
+
+static void UpdatePauseCall(Player* pLeader, BossProfileState& state)
+{
+    PartyBotPlanExtras const ex = PartyBotAI::GetBossExtras(pLeader->GetObjectGuid());
+    if (!ex.pauseCallPct || state.pauseCall == 2)
+        return;
+    auto setPause = [pLeader](bool on)
+    {
+        PartyBotPlanSwitches switches = PartyBotAI::GetPlanSwitches(pLeader->GetObjectGuid());
+        switches.dpsPause = on;
+        PartyBotAI::SetPlanSwitches(pLeader->GetObjectGuid(), switches);
+        for (auto const& bot : GetLeaderBots(pLeader))
+            if (bot.second->GetRole() == ROLE_MELEE_DPS || bot.second->GetRole() == ROLE_RANGE_DPS)
+                bot.second->SetDpsPause(on);
+    };
+    if (!ex.pauseCallOn)
+    {
+        if (state.pauseCall == 1)
+        {
+            state.pauseCall = 2;
+            setPause(false);
+            BossMessage(pLeader, "Nef pause switched off: damage dealers attack again.");
+        }
+        return;
+    }
+    Creature* pBoss = pLeader->FindNearestCreature(ex.phase2Entry ? ex.phase2Entry : state.entry, 250.0f, true);
+    if (!pBoss || !pBoss->IsInCombat())
+        return;
+    Group* pGroup = pLeader->GetGroup();
+    if (!pGroup)
+        return;
+    auto newCall = [&](bool snapshot) -> std::string
+    {
+        std::string what;
+        for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+            if (Player* pMember = ref->getSource())
+                for (uint32 aura : ex.pauseCallAuras)
+                    if (pMember->HasAura(aura))
+                    {
+                        if (snapshot)
+                            state.pauseCallAuras.insert({ pMember->GetObjectGuid(), aura });
+                        else if (!state.pauseCallAuras.count({ pMember->GetObjectGuid(), aura }))
+                            what = "aura " + std::to_string(aura) + " on " + pMember->GetName();
+                    }
+        for (uint32 entry : ex.pauseCallAdds)
+        {
+            std::list<Creature*> adds;
+            pLeader->GetCreatureListWithEntryInGrid(adds, entry, 150.0f);
+            for (Creature const* pAdd : adds)
+                if (pAdd->IsAlive())
+                {
+                    if (snapshot)
+                        state.pauseCallAdds.insert(pAdd->GetObjectGuid());
+                    else if (!state.pauseCallAdds.count(pAdd->GetObjectGuid()))
+                        what = std::string(pAdd->GetName()) + " up";
+                }
+        }
+        uint32 const broken = CountBrokenHunterRanged(pLeader);
+        if (snapshot)
+            state.pauseCallBroken = broken;
+        else if (broken > state.pauseCallBroken)
+            what = "a hunter ranged weapon broke";
+        return what;
+    };
+    if (state.pauseCall == 0)
+    {
+        if (pBoss->GetHealthPercent() > ex.pauseCallPct)
+            return;
+        state.pauseCall = 1;
+        state.pauseCallStart = WorldTimer::getMSTime();
+        state.pauseCallAuras.clear();
+        state.pauseCallAdds.clear();
+        newCall(true);
+        setPause(true);
+        char text[200];
+        snprintf(text, sizeof(text), "Nef pause: %s at %.0f%% (pause at %u%%): damage dealers stop until the next class call.",
+            pBoss->GetName(), pBoss->GetHealthPercent(), uint32(ex.pauseCallPct));
+        BossMessage(pLeader, text);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s", text);
+        return;
+    }
+    std::string const what = newCall(false);
+    bool const timeout = WorldTimer::getMSTimeDiffToNow(state.pauseCallStart) >= PB_PAUSE_CALL_MAX_MS;
+    if (what.empty() && !timeout)
+        return;
+    state.pauseCall = 2;
+    setPause(false);
+    std::string const text = "Nef pause over (" + (what.empty() ? std::string("no class call in 60 s") : "class call: " + what) +
+        "): damage dealers attack again.";
+    BossMessage(pLeader, text);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s", text.c_str());
+}
+
 // World tick: activation near a boss, boss death, map change, opening waiting for the sweep.
 static void UpdateBossProfiles(uint32 diff)
 {
@@ -4198,6 +4367,7 @@ static void UpdateBossProfiles(uint32 diff)
                     state.quietStart = 0;
                     state.goSweep = false;
                     state.prepare = true;
+                    state.pauseCall = 0;
                     PartyBotAI::SetPlanSwitches(leaderGuid, PartyBotPlanSwitches());
                     SendPlanPhase(pLeader, state.mapId, state.name, "prepare");
                     uint32 count = 0;
@@ -4210,6 +4380,8 @@ static void UpdateBossProfiles(uint32 diff)
                         std::to_string(count) + " bot(s) follow you. Plan " + state.name + " stays on (phase Prepare) for the next try.");
                 }
             }
+            if (pBoss && state.fought)
+                UpdatePauseCall(pLeader, state);
             if (state.goSweep)
             {
                 PartyBotBossProfile profile;
@@ -4333,8 +4505,8 @@ bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
             bot.second->QueueConsumes("your order");
         ++count;
     }
-    char const* text = effective == PB_CONSUMES_FULL ? "ON (flask, protection potions)" :
-        effective == PB_CONSUMES_NOFLASK ? "ON without flasks (protection potions)" : "OFF (buffs removed)";
+    char const* text = effective == PB_CONSUMES_FULL ? "ON (flask, elixirs, food, protection potions)" :
+        effective == PB_CONSUMES_NOFLASK ? "ON without flasks (elixirs, food, protection potions)" : "OFF (buffs removed)";
     PSendSysMessage("Consumables %s for %u bot(s).", text, count);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s order), %u bots", pPlayer->GetName(), text, word.c_str(), count);
     return true;
@@ -4659,6 +4831,14 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             SendSysMessage(gear.c_str());
 
         std::string done;
+        // 2026-11-18 17:2x (user, Nefarian try 4 item 1: "first trap at Boss Go"): plan line traps on: the side hunters lay their
+        // Frost Traps at the spawn points now (out of combat).
+        if (profile.extras.trapsLine && profile.extras.trapsOn)
+        {
+            for (auto const& bot : GetLeaderBots(pPlayer))
+                bot.second->ArmNefTraps();
+            done += "side hunters lay Frost Traps at the spawn points; ";
+        }
         for (auto const& step : profile.opening)
         {
             if (step == "comestay")
@@ -4929,6 +5109,23 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         flag("shimmer", ex.shimmerOn, "School switch (Shimmer)");
     if (plan.pull == PB_BOSS_PULL_TANK && plan.pullOnSpot)
         num("dpsdelay", int32(ex.dpsDelaySeconds), 0, 60, "DPS start after s (pull)");
+    // 2026-11-18 Nefarian (user: every value I may change in the panel).
+    if (ex.phase2Entry)
+        num("dpsdelay", int32(ex.dpsDelaySeconds), 0, 30, "DPS start after s (landing)");
+    if (ex.pauseCallPct)
+    {
+        flag("pausecall", ex.pauseCallOn, "Nef pause");
+        num("pausecallpct", int32(ex.pauseCallPct), 1, 99, "Nef pause at %");
+    }
+    if (ex.fearSpell)
+    {
+        num("fearahead", int32(ex.fearAhead), 1, 10, "Berserker Rage s before Roar");
+        flag("tremor", ex.tremorOn, "Tremor Totem (Roar)");
+    }
+    if (ex.trapsLine)
+        flag("traps", ex.trapsOn, "Nef traps");
+    if (ex.sidesOn && ex.phase2Entry)
+        num("mthealers", int32(ex.mtHealers), 0, 10, "MT healers");
     // 2026-11-18 (user round 2: "low HP cooldowns at a panel %, default 20"): plan line lowhp; 0 = off.
     if (ex.lowHpPct || !ex.hideCastSpells.empty())
         num("lowhp", int32(ex.lowHpPct), 0, 50, "Low HP cooldowns at %");
@@ -5397,6 +5594,124 @@ static std::string ClearGroupTargetSpots(Player* pLeader, uint32 mapId, std::str
     return cleared;
 }
 
+// 2026-11-18 15:4x (user, Nefarian: "I put the raid further away and it is too far, the other way too close, I don't know what to
+// do"; he cannot measure yards): after a quick save, sides / phase 2 plans say whether the saved spot is in reach.
+// Side raid spot vs its side tank spot: every bot place PB_REACH_SIDE_MIN..PB_REACH_SIDE_MAX yd from the middle of the tank points
+// (drake Brood Power 15 yd around a drake held there; casters 30 yd). Phase 2 Healer spot: every place within
+// PB_REACH_HEAL_MAX of the MT spot (heal range 40 yd).
+#define PB_REACH_SIDE_MIN 17.0f
+#define PB_REACH_SIDE_MAX 33.0f
+#define PB_REACH_HEAL_MAX 39.0f
+#define PB_REACH_TREMOR_MAX 20.0f    // 2026-11-18 20:xx (user, try 11): the Tremor shaman within 20 yd of the MT (Tremor reaches 30 yd)
+static void SpotMiddle(PartyBotSpot const& spot, float& x, float& y)
+{
+    x = spot.x;
+    y = spot.y;
+    if (spot.points.empty())
+        return;
+    x = y = 0.0f;
+    for (PartyBotSpotPoint const& point : spot.points)
+    {
+        x += point.x;
+        y += point.y;
+    }
+    x /= spot.points.size();
+    y /= spot.points.size();
+}
+
+static void SpotRange(PartyBotSpot const& spot, float fx, float fy, float& nearest, float& farthest)
+{
+    std::vector<PartyBotSpotPoint> places = spot.points;
+    if (places.empty())
+        places.push_back({ spot.x, spot.y, spot.z });
+    nearest = 1.0e9f;
+    farthest = 0.0f;
+    for (PartyBotSpotPoint const& place : places)
+    {
+        float const d = std::sqrt((place.x - fx) * (place.x - fx) + (place.y - fy) * (place.y - fy));
+        nearest = std::min(nearest, d);
+        farthest = std::max(farthest, d);
+    }
+}
+
+static std::vector<std::string> DescribeSpotReach(Player* pLeader, uint32 mapId, std::string const& planName,
+    std::vector<std::string> const& names)
+{
+    std::vector<std::string> lines;
+    PartyBotBossProfile plan;
+    std::string problems;
+    if (!PartyBotAI::LoadBossProfile(mapId, planName, plan, problems) || (!plan.extras.sidesOn && !plan.extras.phase2Entry))
+        return lines;
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(pLeader->GetObjectGuid(), mapId, planName);
+    auto const find = [&spots](char const* name) -> PartyBotSpot const*
+    {
+        for (PartyBotSpot const& spot : spots)
+            if (spot.name == name)
+                return &spot;
+        return nullptr;
+    };
+    auto const saved = [&names](char const* a, char const* b)
+    {
+        return std::find(names.begin(), names.end(), a) != names.end() || std::find(names.begin(), names.end(), b) != names.end();
+    };
+    char line[320];
+    if (plan.extras.sidesOn)
+        for (int side = 0; side < 2; ++side)
+        {
+            char const* const raidName = side ? "sideb" : "sidea";
+            char const* const tankName = side ? "sideb_tank" : "sidea_tank";
+            char const* const label = side ? "Side B" : "Side A";
+            if (!saved(raidName, tankName))
+                continue;
+            PartyBotSpot const* pRaid = find(raidName);
+            PartyBotSpot const* pTank = find(tankName);
+            if (!pRaid || !pTank)
+                continue;
+            float tx, ty, nearest, farthest;
+            SpotMiddle(*pTank, tx, ty);
+            SpotRange(*pRaid, tx, ty, nearest, farthest);
+            if (nearest < PB_REACH_SIDE_MIN)
+                snprintf(line, sizeof(line), "%s raid: TOO CLOSE to %s tank (nearest bot %.0f yd, needs %.0f+: the drakes' Brood Power hits "
+                    "them). Save %s raid again a few steps farther from the tank.", label, label, nearest, PB_REACH_SIDE_MIN, label);
+            else if (farthest > PB_REACH_SIDE_MAX)
+                snprintf(line, sizeof(line), "%s raid: TOO FAR from %s tank (farthest bot %.0f yd, max %.0f: casters and healers cannot "
+                    "reach). Save %s raid again a few steps closer to the tank.", label, label, farthest, PB_REACH_SIDE_MAX, label);
+            else
+                snprintf(line, sizeof(line), "%s raid: OK, %.0f-%.0f yd from %s tank (in reach, outside Brood Power).", label, nearest,
+                    farthest, label);
+            lines.push_back(line);
+        }
+    if (plan.extras.phase2Entry && saved("healer", "mt"))
+        if (PartyBotSpot const* pHealer = find("healer"))
+            if (PartyBotSpot const* pMt = find("mt"))
+            {
+                float mx, my, nearest, farthest;
+                SpotMiddle(*pMt, mx, my);
+                SpotRange(*pHealer, mx, my, nearest, farthest);
+                if (farthest > PB_REACH_HEAL_MAX)
+                    snprintf(line, sizeof(line), "Healer: TOO FAR from MT (farthest healer %.0f yd, max %.0f: heals reach 40). Save Healer "
+                        "again a few steps closer to the MT spot.", farthest, PB_REACH_HEAL_MAX);
+                else
+                    snprintf(line, sizeof(line), "Healer: OK, every healer within %.0f yd of the MT spot.", farthest);
+                lines.push_back(line);
+            }
+    if (plan.extras.fearSpell && saved("tremor", "mt"))
+        if (PartyBotSpot const* pTremor = find("tremor"))
+            if (PartyBotSpot const* pMt = find("mt"))
+            {
+                float mx, my, nearest, farthest;
+                SpotMiddle(*pMt, mx, my);
+                SpotRange(*pTremor, mx, my, nearest, farthest);
+                if (farthest > PB_REACH_TREMOR_MAX)
+                    snprintf(line, sizeof(line), "Tremor shaman: TOO FAR from MT (%.0f yd, max %.0f). Save Tremor shaman again a few steps "
+                        "closer to the MT spot.", farthest, PB_REACH_TREMOR_MAX);
+                else
+                    snprintf(line, sizeof(line), "Tremor shaman: OK, %.0f yd from the MT spot.", farthest);
+                lines.push_back(line);
+            }
+    return lines;
+}
+
 // true = the click was a quick save (no move-here order).
 static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
 {
@@ -5425,11 +5740,15 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
         uint32 count = quick.single ? 1 : 0;
         if (!quick.single)
             for (auto const& bot : GetLeaderBots(pLeader))
-            {
-                std::string const name = quick.prepare ? "pre_" + bot.second->GetRoleSpotName() : bot.second->GetRoleSpotName();
-                if (std::find(quick.names.begin(), quick.names.end(), name) != quick.names.end())
+                if (UsesAnySpot(bot.second, quick.names, quick.prepare))
                     ++count;
-            }
+        // 2026-11-18 (user, Nefarian): a spot no bot stands on in any phase (boss, adds) is saved as one point; the error
+        // only without bots in the raid.
+        if (!count && !GetLeaderBots(pLeader).empty())
+        {
+            count = 1;
+            text = " (no bot stands on it in any phase: one point).";
+        }
         if (!count)
         {
             PlanReply(pLeader, "Quick save " + group + ": not saved, no bot in your raid uses these spots (add the raid first).");
@@ -5459,6 +5778,9 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
         text = quick.shape == "close" ? "close around the marker, " + FormatYards(quick.yards) + " apart." : "stacked on the marker.";
     }
     PlanReply(pLeader, title + ": " + group + (quick.prepare ? " (Prepare)" : "") + " saved: " + text);
+    if (!quick.prepare)
+        for (std::string const& reach : DescribeSpotReach(pLeader, quick.mapId, quick.plan, quick.names))
+            PlanReply(pLeader, title + ": " + reach);
     if (!quick.single)
         for (std::string const& name : quick.names)
         {
@@ -5854,7 +6176,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(spotName);
             uint32 needed = 0;
             for (auto const& bot : GetLeaderBots(pPlayer))
-                if (std::find(names.begin(), names.end(), bot.second->GetRoleSpotName()) != names.end())
+                if (UsesAnySpot(bot.second, names, false))
                     ++needed;
             if (!needed)
             {
@@ -6077,6 +6399,17 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             else if (key == "shimmer" && !p.extras.shimmer.empty() && onOff) { p.extras.shimmerOn = value == "on"; shown = value; }
             else if (key == "dpsdelay" && p.pull == PB_BOSS_PULL_TANK && p.pullOnSpot && range(0, 60)) { p.extras.dpsDelaySeconds = uint32(number); shown = value + " s"; }
+            else if (key == "dpsdelay" && p.extras.phase2Entry && range(0, 30)) { p.extras.dpsDelaySeconds = uint32(number); shown = value + " s"; }
+            else if (key == "pausecall" && p.extras.pauseCallPct && onOff) { p.extras.pauseCallOn = value == "on"; shown = value; }
+            else if (key == "pausecallpct" && p.extras.pauseCallPct && range(1, 99)) { p.extras.pauseCallPct = uint8(number); shown = value + "%"; }
+            else if (key == "fearahead" && p.extras.fearSpell && range(1, 10)) { p.extras.fearAhead = uint8(number); shown = value + " s"; }
+            else if (key == "tremor" && p.extras.fearSpell && onOff) { p.extras.tremorOn = value == "on"; shown = value; }
+            else if (key == "traps" && p.extras.trapsLine && onOff) { p.extras.trapsOn = value == "on"; shown = value; }
+            else if (key == "mthealers" && p.extras.sidesOn && p.extras.phase2Entry && range(0, 10))
+            {
+                p.extras.mtHealers = uint8(number);
+                shown = value;
+            }
             else if (key == "lowhp" && range(0, 50)) { p.extras.lowHpPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
             else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
             {
@@ -6184,6 +6517,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             SetSentErrorMessage(true); // 28 stage 4: a guided step sees the failure
             return false;
         }
+        // 2026-11-18 21:2x: the plan's main tank again here (the raid is added after the plan went on).
+        if (active.mainTank != "auto")
+            PlanReply(pPlayer, ApplyMainTank(pPlayer, active.mainTank));
         uint32 onPrepare = 0, onFight = 0;
         std::string without;
         for (auto const& bot : GetLeaderBots(pPlayer))
@@ -7003,6 +7339,9 @@ struct SelfTestState
     uint32 botsAtStart = 0, minAlive = 0;
     ObjectGuid bossGuid;            // found alive once, then followed (dead = kill)
     std::vector<std::string> setup; // request lines 2..: commands run as the leader before the steps (e.g. findhide)
+    // 2026-11-18 21:0x (Nefarian self-test: the encounter starts on Nefarius' gossip option, which the leader cannot click): request
+    // lines "aftergo <command>" run as the leader right after the last step (Boss Go), e.g. "aftergo .instance setdata 6045 1".
+    std::vector<std::string> afterGo;
     // 2026-11-17 (user watches self-tests as GM "Watcher"): request line "watcher <name>" logs that character in too
     // (its account must be offline), puts it in GM mode, invisible, into the leader's raid copy (.goname) before the
     // steps, and logs it out at the end. Proves a GM watcher changes nothing.
@@ -7059,7 +7398,7 @@ static void UpdateSelfTest(uint32 diff)
         char line[256] = {};
         if (!fgets(line, sizeof(line), pFile))
             line[0] = 0;
-        std::vector<std::string> setup;
+        std::vector<std::string> setup, afterGo;
         std::string watcherName;
         for (char more[256] = {}; fgets(more, sizeof(more), pFile);)
         {
@@ -7067,6 +7406,8 @@ static void UpdateSelfTest(uint32 diff)
             command.erase(command.find_last_not_of("\r\n ") + 1);
             if (!command.empty() && command[0] == '.')
                 setup.push_back(command);
+            else if (ToLowerText(command).compare(0, 8, "aftergo ") == 0)
+                afterGo.push_back(command.substr(8));
             else if (ToLowerText(command).compare(0, 8, "watcher ") == 0)
                 watcherName = command.substr(8);
         }
@@ -7075,6 +7416,7 @@ static void UpdateSelfTest(uint32 diff)
         std::istringstream in(line);
         st = SelfTestState();
         st.setup = setup;
+        st.afterGo = afterGo;
         st.watcherName = watcherName;
         in >> st.leaderName >> st.mapId >> st.plan;
         st.plan = ToLowerText(st.plan);
@@ -7200,6 +7542,8 @@ static void UpdateSelfTest(uint32 diff)
                 SelfTestLine("FINDING: Spots step refused; the test goes on with the spots as saved");
             if (last)
             {
+                for (auto const& command : st.afterGo)
+                    SelfTestCommand(pLeader, command);
                 SelfTestCommand(pLeader, ".gm on"); // the passive leader is no target
                 st.phase = PB_ST_PULL;
                 st.phaseStart = now;
@@ -7243,6 +7587,12 @@ static void UpdateSelfTest(uint32 diff)
                 return;
             }
             uint32 const fightSec = WorldTimer::getMSTimeDiff(st.fightStart, now) / 1000;
+            // 2026-11-18 21:3x (Nefarian self-test 2 "KILL in 268 s, 1 of 39 alive": Nefarius despawns on a wipe too): with a phase 2
+            // boss in the plan the kill is his corpse; the plan boss gone without it = wipe.
+            if ((!pBoss || !pBoss->IsAlive()) && profile.extras.phase2Entry &&
+                !pLeader->FindNearestCreature(profile.extras.phase2Entry, 250.0f, false))
+                return SelfTestEnd(("WIPE after " + std::to_string(fightSec) + " s (" + std::to_string(alive) +
+                    " bots alive, plan boss gone, no " + std::to_string(profile.extras.phase2Entry) + " corpse)").c_str());
             if (!pBoss || !pBoss->IsAlive())
             {
                 char text[160];

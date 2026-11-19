@@ -126,6 +126,15 @@ struct boss_nefarianAI : ScriptedAI
         m_vPossibleCalls.emplace_back(CLASS_DRUID,    SAY_DRUID);
     }
 
+    // 2026-11-18 (playerbots, plan line bowoff: hunters take their bow off just before a class call): read-only, the time left
+    // to his next class call + 1 ms (0 = his class call timer does not run yet: before he landed).
+    uint32 GetData(uint32 uiType) override
+    {
+        if (uiType == 77001) // NEFARIAN_DATA_CLASS_CALL_MS (PartyBotAI.cpp PB_NEF_DATA_CLASS_CALL_MS)
+            return m_bTransitionDone ? m_uiClassCallTimer + 1 : 0;
+        return 0;
+    }
+
     void KilledUnit(Unit* pVictim) override
     {
         if (urand(0, 4))
