@@ -2402,6 +2402,42 @@ bool CombatBotBaseAI::IsValidBuffTarget(Unit const* pTarget, SpellEntry const* p
     return true;
 }
 
+// 2026-11-19 23:3x (Twins test 23:29: all 5 priests cast Prayer of Spirit on the same member in the same second, member after member;
+// 15 members still had no Shadow Protection after 20 s): a bot that picks a buff target claims it for PB_BUFF_CLAIM_MS (the
+// target's party for party-wide spells); the other bots of the group pick another target meanwhile.
+#define PB_BUFF_CLAIM_MS 2500
+static std::mutex s_buffClaimMutex;
+static std::map<std::pair<uint64, uint32>, std::pair<ObjectGuid, uint32>> s_buffClaims; // (member or party, first rank) -> (bot, time)
+
+static std::pair<uint64, uint32> GetBuffClaimKey(Player const* pMember, SpellEntry const* pSpellEntry)
+{
+    uint32 const firstRank = sSpellMgr.GetFirstSpellInChain(pSpellEntry->Id);
+    bool party = false;
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+        if (pSpellEntry->EffectImplicitTargetA[i] == TARGET_UNIT_FRIEND_AND_PARTY || // Prayer of Fortitude / Spirit / Shadow Protection
+            pSpellEntry->EffectImplicitTargetA[i] == TARGET_ENUM_UNITS_PARTY_WITHIN_CASTER_RANGE ||
+            pSpellEntry->EffectImplicitTargetA[i] == TARGET_ENUM_UNITS_PARTY_AOE_AT_SRC_LOC)
+            party = true;
+    Group const* pGroup = pMember->GetGroup();
+    uint64 const who = party && pGroup ? (uint64(pGroup->GetId()) << 8) | pMember->GetSubGroup() | (uint64(1) << 63) :
+        pMember->GetObjectGuid().GetRawValue();
+    return { who, firstRank ? firstRank : pSpellEntry->Id };
+}
+
+static bool IsBuffClaimedByOther(Player const* pMember, SpellEntry const* pSpellEntry, ObjectGuid me)
+{
+    std::lock_guard<std::mutex> lock(s_buffClaimMutex);
+    auto const itr = s_buffClaims.find(GetBuffClaimKey(pMember, pSpellEntry));
+    return itr != s_buffClaims.end() && itr->second.first != me &&
+        WorldTimer::getMSTimeDiff(itr->second.second, WorldTimer::getMSTime()) < PB_BUFF_CLAIM_MS;
+}
+
+static void ClaimBuff(Player const* pMember, SpellEntry const* pSpellEntry, ObjectGuid me)
+{
+    std::lock_guard<std::mutex> lock(s_buffClaimMutex);
+    s_buffClaims[GetBuffClaimKey(pMember, pSpellEntry)] = { me, WorldTimer::getMSTime() };
+}
+
 Player* CombatBotBaseAI::SelectBuffTarget(SpellEntry const* pSpellEntry) const
 {
     // Pull/attack order (target but not yet in combat): fight first, buff the group later.
@@ -2419,8 +2455,12 @@ Player* CombatBotBaseAI::SelectBuffTarget(SpellEntry const* pSpellEntry) const
                    !pMember->IsGameMaster() &&
                     IsValidBuffTarget(pMember, pSpellEntry) &&
                     me->IsWithinLOSInMap(pMember) &&
-                    me->IsWithinDist(pMember, 30.0f))
+                    me->IsWithinDist(pMember, 30.0f) &&
+                   !IsBuffClaimedByOther(pMember, pSpellEntry, me->GetObjectGuid()))
+                {
+                    ClaimBuff(pMember, pSpellEntry, me->GetObjectGuid());
                     return pMember;
+                }
             }
         }
     }
@@ -2461,7 +2501,9 @@ Player* CombatBotBaseAI::SelectBuffTarget(SpellEntry const* pSingleSpellEntry, S
                     !me->IsWithinLOSInMap(pMember) ||
                     !me->IsWithinDist(pMember, 30.0f) ||
                     !IsValidBuffTarget(pMember, pSingleSpellEntry) ||
-                    !IsValidBuffTarget(pMember, pGroupSpellEntry))
+                    !IsValidBuffTarget(pMember, pGroupSpellEntry) ||
+                    IsBuffClaimedByOther(pMember, pGroupSpellEntry, me->GetObjectGuid()) ||
+                    IsBuffClaimedByOther(pMember, pSingleSpellEntry, me->GetObjectGuid()))
                     continue;
 
                 if (!pFirstMissingMember)
@@ -2471,6 +2513,7 @@ Player* CombatBotBaseAI::SelectBuffTarget(SpellEntry const* pSingleSpellEntry, S
                 if (missingMemberCount > 1)
                 {
                     pSelectedSpellEntry = pGroupSpellEntry;
+                    ClaimBuff(pFirstMissingMember, pGroupSpellEntry, me->GetObjectGuid());
                     return pFirstMissingMember;
                 }
             }
@@ -2478,7 +2521,10 @@ Player* CombatBotBaseAI::SelectBuffTarget(SpellEntry const* pSingleSpellEntry, S
     }
 
     if (missingMemberCount == 1)
+    {
         pSelectedSpellEntry = pSingleSpellEntry;
+        ClaimBuff(pFirstMissingMember, pSingleSpellEntry, me->GetObjectGuid());
+    }
 
     return pFirstMissingMember;
 }
@@ -2546,9 +2592,14 @@ void CombatBotBaseAI::SummonPetIfNeeded()
         if (me->GetPetGuid() || me->GetCharmGuid())
             return;
 
-        std::vector<uint32> vSummons;
+        // 2026-11-21 (user: "They should Always default to IMP for stamina buff, but change only when mechanic scripting for boss
+        // fights wants"): the Imp (Blood Pact) whenever it is known; a plan that needs another demon summons it itself.
         if (me->HasSpell(SPELL_SUMMON_IMP))
-            vSummons.push_back(SPELL_SUMMON_IMP);
+        {
+            me->CastSpell(me, SPELL_SUMMON_IMP, true);
+            return;
+        }
+        std::vector<uint32> vSummons;
         if (me->HasSpell(SPELL_SUMMON_VOIDWALKER))
             vSummons.push_back(SPELL_SUMMON_VOIDWALKER);
         if (me->HasSpell(SPELL_SUMMON_FELHUNTER))

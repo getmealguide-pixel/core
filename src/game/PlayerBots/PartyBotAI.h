@@ -222,6 +222,8 @@ inline char const* GetGearSwapName(PartyBotGearSwap swap)
 #define PB_CAST_HIDE_CASTING "breath cast" // 2026-11-17 CastHideDue: the boss casts a hidecast spell now
 #define PB_SPELL_SUMMON_FELHUNTER 691     // 2026-11-17 plan line dispel: warlocks bring the felhunter
 #define PB_NPC_FELHUNTER 417
+#define PB_SPELL_SUMMON_IMP 688           // 2026-11-21 user: warlocks default to the Imp (Blood Pact)
+#define PB_NPC_IMP 416
 enum { PB_LEVER_JOB_NONE = 0, PB_LEVER_JOB_WALK = 1, PB_LEVER_JOB_WAIT = 2, PB_LEVER_JOB_RUN = 3, PB_LEVER_JOB_HIDE = 4 };
 
 // 28 Boss Planner: one spot button of a boss plan ("planspot" line). name = the spot, or for spread the
@@ -247,6 +249,24 @@ struct PartyBotItemCure
 };
 
 // 2026-11-17 Chromaggus: plan lines read by the bots each tick (one small copy instead of the whole plan).
+// 2026-11-19 23:xx (user: "I only save 3 anchors: center, left, right; everything else is placed automatically"): plan lines
+// anchors / layout / place / limit. Anchors are saved spots named anchor_<name>; place lines compute the other spots from them.
+struct PartyBotPlace
+{
+    std::string spot;                     // computed spot name
+    bool group = false;                   // group spot (layout spacing) or single (exact point)
+    std::string from, toward;             // base point and direction point (an anchor_<name> spot or an earlier placed spot)
+    float yards = 0.0f;                   // distance from the base
+    bool full = false;                    // "full": the distance to the direction point, kept inside the range
+    float angle = 0.0f;                   // degrees, turned from the direction (positive = counter-clockwise)
+    float minYards = 0.0f, maxYards = 0.0f; // allowed distances from the base
+};
+struct PartyBotLimit
+{
+    std::string a, b;                     // two spots (anchor or computed)
+    float minYards = 0.0f, maxYards = 0.0f;
+};
+
 struct PartyBotPlanExtras
 {
     // "hidecast <spell> .. first <s> every <s> ahead <s>": everyone except the tank on spot mt walks to its hide spot
@@ -308,6 +328,11 @@ struct PartyBotPlanExtras
     uint8 twinsAhead = 5;                 //     melee and casters change sides <s> before the teleport (server timer)
     std::vector<uint32> clearEntries;     // "clear <entry> ..": .partybot boss clear kills these (B-Teleport)
     std::string roster;                   // "roster <name>": the Add Raid step adds raid_<name>.txt
+    std::vector<std::string> anchors;     // "anchors <name> ..": the user saves only spots anchor_<name>
+    std::string layout = "close";         // "layout stack|close|spread": spacing of group spots (0 / 2 / 5 yd)
+    std::vector<PartyBotPlace> places;    // "place <spot> single|group from <p> toward <p> <yd>|full [angle <deg>] [range <min> <max>]"
+    std::vector<PartyBotLimit> limits;    // "limit <spot> <spot> <min> <max>"
+    std::map<std::string, float> spacing; // "spacing <yd> <spot> ..": these group spots use <yd> between bots (else the layout's)
 };
 
 struct PartyBotBossProfile
@@ -366,6 +391,7 @@ struct PartyBotBossProfile
                                           //     highest tank threat on the boss (default: the best tank he does not hit)
     int32 healWaitSeconds = -1;           // 27: "healwait <s>": on a tank pull healers wait only <s> (-1 = whole timer)
     std::vector<PartyBotPlanSpot> planSpots; // 28: the plan's spot buttons (Boss Planner panel, Check)
+    std::vector<PartyBotPlanSpot> computedPlanSpots; // 2026-11-19 anchor plans: planspots of computed spots (file only)
     std::vector<std::pair<std::string, std::string>> actions; // 28: panel boss buttons: label, commands (";" between)
     std::string mainTank = "auto";        // 28 stage 2: "maintank auto|me|<bot name>" (applied while the plan is on)
     std::vector<std::string> healMelee;   // 28 stage 4: "healgroup melee <healerN|classN> ..": melee-side healers (melee spot,
@@ -622,6 +648,12 @@ public:
     static std::string GetBossProfileFile(uint32 mapId, std::string const& name);
     static bool LoadBossProfile(uint32 mapId, std::string const& name, PartyBotBossProfile& profile, std::string& problems);
     static bool WriteBossProfile(PartyBotBossProfile const& profile);
+    // 2026-11-19 anchor spots: computes the plan's place lines from its anchors (floor, sight, walkable, limits), saves them as
+    // the plan's spots; notes = anchors moved into range, problems = rules not met (both in plain words). false = not computed.
+    static bool ComputeAnchorSpots(Player* pLeader, std::string const& planName, std::vector<std::string>& notes,
+        std::vector<std::string>& problems, uint32* pPlaced = nullptr);
+    static bool SetAnchorLayout(Player* pLeader, std::string const& planName, std::string const& layout);
+    static std::string GetSpotLabel(std::string const& name); // boss_a -> "Boss A", anchor_left -> "Left"
     static std::vector<std::string> ListBossProfiles(uint32 mapId);
     static std::vector<std::pair<uint32, std::string>> ListAllBossProfiles(); // 28: every map: (map, name)
     // 28: the spots of a plan of this map: the active copy when it is the leader's active profile, else its file.
@@ -865,9 +897,13 @@ public:
         bool fight = false;               // an emperor fights
         bool preTeleport = false;         // the teleport comes within the plan's ahead seconds
         uint8 ahead = 5;
+        bool justTeleported = false;      // the last teleport was less than PB_TWINS_AFTER_TELE_MS ago
     };
+    static uint32 GetTwinsFlipMs(ObjectGuid const& meleeGuid); // when Vek'nilash's side last flipped (teleport), 0 = never
     bool IsTwinsPlan() const;
     bool GetTwinsView(TwinsView& view) const;
+    static int8 UpdateTwinsMeleeSide(Creature const* pMelee, Creature const* pCaster, std::vector<PartyBotSpot> const& spots,
+        bool fight);                                     // shared side of Vek'nilash, flips when he teleports (jump)
     int8 GetTwinsSideOf(WorldObject const* pObj) const; // nearer to spot boss_a (0) or boss_b (1); -1 = spots missing
     uint8 GetTwinsSeat(Player const* pPlayer) const;    // effective seat (a backup covers a dead seat), PB_TANK_SLOT_NONE = none
     Player* GetTwinsSeatHolder(uint8 seat) const;       // living player acting in that seat
@@ -883,14 +919,61 @@ public:
     bool UpdateTwins();                                  // seats, healers, spots, pets; true = tick used
     bool UpdateTwinsWarrior(TwinsView const& view, uint8 seat);
     bool UpdateTwinsWarlock(TwinsView const& view, uint8 seat);
+    bool WalkAroundTwinsCaster(Creature const* pLor, float toX, float toY, float toZ, float safe = 14.0f); // around an emperor
+    bool IsTwinsCounterspellVictim(Creature const* pLor, Player const* pVictim) const; // mages Counterspell his Shadow Bolt on it
+    bool TryTwinsCounterspell(TwinsView const& view);
+    // 2026-11-20 pull catch (user: warlock head start + a healer, warrior near Vek'lor ready for the teleport): the warlock seat,
+    // warrior seat and the pull priest of Vek'lor's side hold him at his platform until the first teleport.
+    static void SetTwinsCatch(ObjectGuid leaderGuid, int8 catchSide, int8 meleeSide); // catchSide -1 = off
+    bool GetTwinsCatch(TwinsView const& view, int8& catchSide) const;
+    bool UpdateTwinsCatch(TwinsView const& view, uint8 seat);
+    bool GetTwinsCatchPoint(Creature const* pLor, int8 side, float dist, bool low, float& x, float& y, float& z) const;
+    bool TryTwinsWarriorRush(Unit* pTarget);             // Intercept (Berserker Stance for it) toward its emperor
+    bool HasTwinsStairs() const;                         // spots stairs_a + stairs_b saved: healers 50/50 on them
+    bool TryTwinsSoulstone();                            // before the pull: warlock n soulstones its assigned tank
     bool UpdateTwinsHeal(TwinsView const& view);
-    int8 GetTwinsHealSide() const;                       // healer numbers: odd side a, even side b
+    int8 GetTwinsHealSide() const;
+    void GetTwinsHealers(std::vector<std::pair<Player*, uint32>>& healers) const; // living healers in the map + healer number
+    static int8 GetTwinsHealSideOf(uint32 number, std::vector<std::pair<Player*, uint32>> const& healers, int8 casterSide,
+        bool* pKeeper = nullptr);
+    Unit* GetTwinsGuardBug(char const*& zone) const;     // backup / spare warrior tanks: the Mutated bug to take; zone = where (log)
     void AddTwinsDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Explode bugs (15 yd, 3 s)
     bool m_twinsPullJob = false;                         // twins pull: walks to its pull spot (boss_x / wl_x)
+    bool m_twinsPullPriest = false;                      // twins pull: the priest that heals the catching warlock
+    bool m_twinsPullHealer = false;                      // twins pull: the healer that follows the pulling warrior (pocket healer)
+    uint32 m_twinsPullHealerMs = 0;                      // .. since the emperors fight
+    uint32 m_twinsPocketMoveMs = 0;                      // .. its last walk order
+    uint32 m_twinsPullBackMs = 0;                        // pulling warrior: builds threat on Vek'nilash before walking back, since
+    uint32 m_twinsPullMeleeMs = 0;                       // .. in melee reach of him since
+    bool m_twinsPullBackTeleport = false;                // .. started by a teleport landing him far from its boss spot (melee time only)
+    bool m_twinsHoldBackDone = false;                    // .. its walk back of this hold started (no second fight-first)
+    bool m_twinsBackPaused = false;                      // .. walk back paused at low health: fights him facing him
+    bool UpdateTwinsPullHealer(TwinsView const& view);
+    void MoveNextToTwinsCaster(Creature const* pLor);   // point walk next to Vek'lor (before a teleport)
+    void GetTwinsWarlockStand(Creature const* pLor, float& x, float& y, float& z) const; // warlock seat: outside Burst, in reach
+    float m_twinsStandX = 0.0f, m_twinsStandY = 0.0f;  // .. its last stand order
+    uint32 m_twinsCatchPains = 0;                        // pull catch warlock: Searing Pains cast in this pull
+    bool m_twinsRunBack = false;                         // .. catch over: walks back to its spot first
+    bool m_twinsRunBackDone = false;                     // .. that walk was started in this pull
+    bool m_twinsPainPending = false;                     // .. a catch Searing Pain is being cast (counted when it hit)
+    float m_twinsPainThreat = 0.0f;                      // .. its threat on Vek'lor when that cast started
+    bool m_twinsFireStay = false;                        // twins: stepped out of fire with its duty kept: stays there
+    std::string m_twinsFireStaySpot;                     // .. while its spot is still this one
+    bool m_twinsRearLogged = false;                      // twins melee: "steps behind him" logged for this step
+    bool m_twinsCatchMember = false;                     // twins pull: in the catch at Vek'lor's platform (this tick)
+    float m_twinsCatchRefX = 0.0f, m_twinsCatchRefY = 0.0f; // where Vek'lor stood when the catch point was computed
+    float m_twinsCatchX = 0.0f, m_twinsCatchY = 0.0f, m_twinsCatchZ = 0.0f;
+    float m_twinsCatchDist = 0.0f;                       // the catch point's distance (0 = none computed)
+    bool m_twinsCatchOk = false;                         // a catch point was found at that distance
+    uint32 m_twinsSafeWalkMs = 0;                        // pull priest: walking to its stair around both emperors since
+    bool m_twinsSafeRouted = false;                      // .. its current walk was checked against both emperors
     bool m_twinsSlotSet = false;                         // its tank slot was set by the twins seat assignment
-    bool m_twinsDrag = false;                            // warrior: brings Vek'nilash back (he is on someone else)
+    bool m_twinsDrag = false;
+    uint32 m_twinsPullWalkMs = 0;                        // warrior puller: last walk order to Vek'nilash                            // warrior: brings Vek'nilash back (he is on someone else)
     mutable uint32 m_twinsViewMs = 0;
-    mutable int8 m_twinsMeleeSide = -1;                  // Vek'nilash's side (changes on a teleport only)
+    mutable int8 m_twinsHealSide = -1;                   // healer side cache (GetTwinsHealSide) ..
+    mutable uint32 m_twinsHealSideMs = 0;                // .. computed at
+    mutable int8 m_twinsHealKeeper = -1;                 // last logged keeper state (1 keeper, 0 follows Vek'lor)
     mutable ObjectGuid m_twinsMeleeGuid, m_twinsCasterGuid;
     uint32 m_twinsSpotLogMs = 0;
     std::string m_twinsJobLogged;                        // last logged job (log on change)

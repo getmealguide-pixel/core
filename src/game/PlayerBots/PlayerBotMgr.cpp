@@ -4148,9 +4148,12 @@ static std::string AssignTwinsSlots(Player* pLeader)
 // The twins seats end with the plan (the warlocks are no tanks elsewhere).
 static void ClearTwinsSlots(Player* pLeader)
 {
+    PartyBotAI::SetTwinsCatch(pLeader->GetObjectGuid(), -1, -1); // 2026-11-20: the pull catch ends with the plan
     for (auto const& bot : GetLeaderBots(pLeader))
     {
         bot.second->m_twinsPullJob = false;
+        bot.second->m_twinsPullPriest = false;
+        bot.second->m_twinsPullHealer = false;
         if (!bot.second->m_twinsSlotSet)
             continue;
         bot.second->m_twinsSlotSet = false;
@@ -4176,74 +4179,9 @@ static int8 TwinsSideOf(std::vector<PartyBotSpot> const& spots, WorldObject cons
     return pObj->GetDistance(pA->x, pA->y, pA->z, SizeFactor::None) <= pObj->GetDistance(pB->x, pB->y, pB->z, SizeFactor::None) ? 0 : 1;
 }
 
-// Spot rules from the server's numbers (Heal Brother 60 yd, Arcane Burst 10 yd, spells 30 yd, heals 40 yd, pull 50 yd); "" = fine.
-static std::string TwinsSpotProblems(PartyBotPlanExtras const& ex, std::vector<PartyBotSpot> const& spots, Player* pPlayer)
-{
-    char const* const names[] = { "boss_a", "boss_b", "war_wait_a", "war_wait_b", "wl_a", "wl_b", "melee_a", "melee_b",
-        "caster_a", "caster_b", "center" };
-    for (char const* name : names)
-        if (!FindTwinsSpot(spots, name))
-            return "";
-    auto const dist = [&](char const* a, char const* b)
-    {
-        PartyBotSpot const* pA = FindTwinsSpot(spots, a);
-        PartyBotSpot const* pB = FindTwinsSpot(spots, b);
-        return std::sqrt((pA->x - pB->x) * (pA->x - pB->x) + (pA->y - pB->y) * (pA->y - pB->y) + (pA->z - pB->z) * (pA->z - pB->z));
-    };
-    std::string text;
-    char line[256];
-    auto const add = [&](char const* format, char const* side, float value)
-    {
-        snprintf(line, sizeof(line), format, side, value);
-        text += (text.empty() ? "" : " ") + std::string(line);
-    };
-    float const apart = dist("boss_a", "boss_b");
-    if (apart <= 65.0f)
-        add("Boss A and Boss B%s are too close (%.0f yd; the emperors heal each other within 60 yd): save one farther away.", "", apart);
-    for (int side = 0; side < 2; ++side)
-    {
-        std::string const s = side ? "b" : "a";
-        char const* const S = side ? "B" : "A";
-        float const war = dist(("war_wait_" + s).c_str(), ("boss_" + s).c_str());
-        float const wl = dist(("wl_" + s).c_str(), ("boss_" + s).c_str());
-        float const melee = dist(("melee_" + s).c_str(), ("boss_" + s).c_str());
-        float const caster = dist(("caster_" + s).c_str(), ("boss_" + s).c_str());
-        float const center = dist("center", ("boss_" + s).c_str());
-        if (war <= 11.0f)
-            add("War wait %s is inside Arcane Burst range of its boss spot (%.0f yd): save it a few steps farther out.", S, war);
-        if (wl <= war || wl <= 11.0f)
-            add("Warlock %s must be farther from its boss spot than War wait (now %.0f yd).", S, wl);
-        if (wl > 28.0f)
-            add("Warlock %s is too far from its boss spot for Searing Pain (%.0f yd).", S, wl);
-        if (melee <= war)
-            add("Melee %s must be farther from its boss spot than War wait (now %.0f yd).", S, melee);
-        if (caster <= war || caster <= 11.0f)
-            add("Caster %s must be farther from its boss spot than War wait (now %.0f yd).", S, caster);
-        if (caster > 28.0f)
-            add("Caster %s is too far from its boss spot for spells (%.0f yd).", S, caster);
-        if (center > 38.0f)
-            add("Center is too far from Boss %s for heals (%.0f yd).", S, center);
-        float const centerWar = dist("center", ("war_wait_" + s).c_str());
-        float const centerWl = dist("center", ("wl_" + s).c_str());
-        if (centerWar > 38.0f)
-            add("Center is too far from War wait %s for heals (%.0f yd).", S, centerWar);
-        if (centerWl > 38.0f)
-            add("Center is too far from Warlock %s for heals (%.0f yd).", S, centerWl);
-        if (center <= war)
-            add("Center must be farther from Boss %s than War wait (now %.0f yd).", S, center);
-    }
-    if (pPlayer && pPlayer->IsInWorld())
-        if (PartyBotSpot const* pCenter = FindTwinsSpot(spots, "center"))
-            for (uint32 entry : { ex.twinsMelee, ex.twinsCaster })
-                if (Creature* pEmperor = pPlayer->FindNearestCreature(entry, 300.0f, true))
-                    if (!pEmperor->IsInCombat() && pEmperor->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None) <= 52.0f)
-                    {
-                        snprintf(line, sizeof(line), "Center is within 50 yd of %s (%.0f yd): he would attack before the pull.",
-                            pEmperor->GetName(), pEmperor->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None));
-                        text += (text.empty() ? "" : " ") + std::string(line);
-                    }
-    return text;
-}
+// 2026-11-19 anchor spots (defined with the panel code below).
+static bool ReportAnchorSpots(Player* pPlayer, uint32 mapId, std::string const& planName, std::string const& prefix,
+    std::string* pProblems = nullptr);
 
 // Plan line clear: kills the listed creatures near the leader and near the plan boss (B-Teleport, boss go). Returns the count.
 static uint32 ClearPlanCreatures(Player* pLeader, PartyBotBossProfile const& profile)
@@ -4364,11 +4302,68 @@ static bool StartTwinsPull(Player* pLeader, PartyBotBossProfile const& profile, 
     }
     uint32 const duration = profile.pullSeconds * IN_MILLISECONDS;
     uint32 waiting = 0;
+    // 2026-11-20 pull catch (user: a healer for the warlock's pull): one priest goes with the catching warlock; a healer number above
+    // the 4 keepers first (they stay on their sides), else the lowest-numbered priest.
+    Player* pPriest = nullptr;
+    uint32 priestNumber = 0;
+    for (auto const& bot : bots)
+        if (bot.first->IsAlive() && bot.first->GetClass() == CLASS_PRIEST && bot.second->GetRole() == ROLE_HEALER)
+        {
+            uint32 const number = bot.second->GetRoleNumber();
+            // 2026-11-20 08:3x: a healer of Vek'lor's side first (odd numbers side a, even side b): after the catch its stair is the
+            // near one; then a non-keeper (number above 4).
+            auto const rank = [casterSide](uint32 n) { return (n > 4 ? n : n + 1000) + (int8((n - 1) % 2) == casterSide ? 0 : 2000); };
+            if (number && (!pPriest || rank(number) < rank(priestNumber)))
+            {
+                pPriest = bot.first;
+                priestNumber = number;
+            }
+        }
+    // 2026-11-20 10:4x (user: "Give him a pocket healer who runs back when in position"): one healer follows the pulling warrior;
+    // a healer of Vek'nilash's side first, then a non-keeper (number above 4); never the catching warlock's priest.
+    Player* pPocket = nullptr;
+    uint32 pocketNumber = 0;
+    for (auto const& bot : bots)
+        if (bot.first->IsAlive() && bot.first != pPriest && bot.second->GetRole() == ROLE_HEALER)
+        {
+            uint32 const number = bot.second->GetRoleNumber();
+            auto const rank = [meleeSide](uint32 n) { return (n > 4 ? n : n + 1000) + (int8((n - 1) % 2) == meleeSide ? 0 : 2000); };
+            if (number && (!pPocket || rank(number) < rank(pocketNumber)))
+            {
+                pPocket = bot.first;
+                pocketNumber = number;
+            }
+        }
+    Player* pGuard = nullptr;
+    uint8 const guardSeat = casterSide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT;
+    for (auto const& slot : slots)
+        if (slot.second == guardSeat)
+            if (Player* pMember = ObjectAccessor::FindPlayer(slot.first))
+                if (pMember->IsAlive())
+                    pGuard = pMember;
     for (auto const& bot : bots)
     {
         PartyBotAI* pAI = bot.second;
         if (!bot.first->IsAlive())
             continue;
+        pAI->m_twinsPullPriest = false;
+        pAI->m_twinsPullHealer = false;
+        pAI->m_twinsPullHealerMs = 0;
+        pAI->m_twinsPocketMoveMs = 0;
+        if (bot.first == pPocket)
+        {
+            pAI->EndPullWait("twins pull healer");
+            pAI->m_twinsPullJob = false;
+            pAI->m_twinsPullHealer = true;
+            continue; // follows the pulling warrior (UpdateTwinsPullHealer)
+        }
+        if (bot.first == pPriest)
+        {
+            pAI->EndPullWait("twins pull priest");
+            pAI->m_twinsPullJob = false;
+            pAI->m_twinsPullPriest = true;
+            continue; // walks to its catch point (UpdateTwinsCatch)
+        }
         if (bot.first == pWarrior || bot.first == pWarlock)
         {
             pAI->EndPullWait("twins pull");
@@ -4384,16 +4379,22 @@ static bool StartTwinsPull(Player* pLeader, PartyBotBossProfile const& profile, 
         else if (pAI->GetRole() == ROLE_MELEE_DPS || pAI->GetRole() == ROLE_RANGE_DPS || pAI->GetRole() == ROLE_HEALER)
         {
             pAI->m_twinsPullJob = false;
-            pAI->StartPullWait(duration, true, pMelee->GetObjectGuid());
+            // 2026-11-19 23:5x (user: "rules are boss dependent, make your own that fits"): healers wait only the plan's healwait
+            // (Twins 3 s: the warrior carries Vek'nilash ~100 yd under his hits).
+            bool const healerShort = pAI->GetRole() == ROLE_HEALER && profile.healWaitSeconds > 0;
+            pAI->StartPullWait(healerShort ? std::min(duration, uint32(profile.healWaitSeconds) * IN_MILLISECONDS) : duration, true,
+                pMelee->GetObjectGuid());
             pAI->GoToRoleSpot(); // a move order keeps the wait
             ++waiting;
         }
     }
-    char text[400];
-    snprintf(text, sizeof(text), "%s pulls %s to spot boss_%c, %s Searing Pains %s from spot wl_%c (both start now). %u bot(s) wait %u s "
-        "from the moment the emperors fight; no heals before.", pWarrior == pLeader ? "You" : pWarrior->GetName(), pMelee->GetName(),
-        meleeSide ? 'b' : 'a', pWarlock == pLeader ? "you" : pWarlock->GetName(), pCaster->GetName(), casterSide ? 'b' : 'a',
-        waiting, profile.pullSeconds);
+    PartyBotAI::SetTwinsCatch(pLeader->GetObjectGuid(), casterSide, meleeSide);
+    char text[600];
+    snprintf(text, sizeof(text), "%s pulls %s to spot boss_%c; %s Searing Pains %s from below his platform and holds him there until the "
+        "first teleport, with priest %s and warrior %s (outside his Arcane Burst, nearest to him). %u bot(s) wait %u s from the moment "
+        "the emperors fight; no heals before.", pWarrior == pLeader ? "You" : pWarrior->GetName(), pMelee->GetName(),
+        meleeSide ? 'b' : 'a', pWarlock == pLeader ? "you" : pWarlock->GetName(), pCaster->GetName(),
+        pPriest ? pPriest->GetName() : "(none)", pGuard ? pGuard->GetName() : "(none)", waiting, profile.pullSeconds);
     reply = text;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: %s", pLeader->GetName(), text);
     return true;
@@ -4442,14 +4443,8 @@ static void UpdateTwinsMonitor(Player* pLeader, BossProfileState& state, PartyBo
     }
     float const since = WorldTimer::getMSTimeDiff(state.twinsFightStart, now) / 1000.0f;
     std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
-    // Same side rule as the bots: Vek'nilash changes sides only within 25 yd of the other boss spot (teleport).
-    int8 side = state.twinsMeleeSide;
-    if (side < 0)
-        side = TwinsSideOf(spots, pMelee);
-    else if (pMelee)
-        if (PartyBotSpot const* pOther = FindTwinsSpot(spots, side ? "boss_a" : "boss_b"))
-            if (pMelee->GetDistance(pOther->x, pOther->y, pOther->z, SizeFactor::None) <= 25.0f)
-                side = 1 - side;
+    // The bots' shared side (flips when Vek'nilash teleports).
+    int8 const side = PartyBotAI::UpdateTwinsMeleeSide(pMelee, pCaster, spots, true);
     if (state.twinsMeleeSide >= 0 && side >= 0 && side != state.twinsMeleeSide)
     {
         if (!state.twinsTakeover)
@@ -4485,7 +4480,7 @@ static void UpdateTwinsMonitor(Player* pLeader, BossProfileState& state, PartyBo
                 pLeader->GetName(), state.twinsTeleports, pVictim->GetName(), pCaster->GetName(), elapsed / 1000.0f,
                 state.twinsHolder.empty() ? "-" : state.twinsHolder.c_str(), state.twinsHolderMinHp);
         }
-        else if (pVictim)
+        else if (pVictim && pCaster->GetThreatManager().getThreat(pVictim) > 0.0f) // 0 threat = his old target during the 2 s freeze
         {
             if (state.twinsHolder != pVictim->GetName())
             {
@@ -5056,6 +5051,30 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         PSendSysMessage("Clear: %u creature(s) killed (none left alive near you or the boss).", killed);
         return true;
     }
+    // 2026-11-19 anchor plans (panel Layout buttons): group spots stack / close (2 yd) / spread (5 yd); spots computed again.
+    if (word == "layout")
+    {
+        std::string mode;
+        if (char* arg = ExtractArg(&args))
+            mode = arg;
+        std::transform(mode.begin(), mode.end(), mode.begin(), ::tolower);
+        if (!active || profile.extras.anchors.empty() || (mode != "stack" && mode != "close" && mode != "spread"))
+        {
+            SendSysMessage(!active ? "No boss profile is active (B-Profile first)." : profile.extras.anchors.empty() ?
+                "This plan has no anchors line." : "Usage: .partybot boss layout stack|close|spread");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        if (!PartyBotAI::SetAnchorLayout(pPlayer, profile.name, mode))
+        {
+            SendSysMessage("Could not write the plan file.");
+            SetSentErrorMessage(true);
+            return false;
+        }
+        PSendSysMessage("Layout %s: group spots %s.", mode.c_str(), mode == "stack" ? "stacked" : mode == "close" ? "2 yd apart" : "5 yd apart");
+        ReportAnchorSpots(pPlayer, profile.mapId, profile.name, "Layout " + mode + ": ");
+        return true;
+    }
     if (word == "evade")
     {
         if (!active)
@@ -5379,6 +5398,10 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
                     tank.c_str(), bomb.c_str(), uint32(healers.size() - picked.size()));
             }
         }
+        // 2026-11-19 23:2x (test: B-Teleport turned the plan on before Add Raid: "Twins seats: no group", the warlocks got no seats
+        // and no sr gear): boss go assigns the twins seats again (bots added since), before the gear.
+        if (profile.extras.twinsMelee)
+            SendSysMessage(AssignTwinsSlots(pPlayer).c_str());
         std::string const gear = ApplyProfileGear(pPlayer, *pState); // bots added or revived since the activation
         if (!gear.empty())
             SendSysMessage(gear.c_str());
@@ -6077,6 +6100,12 @@ static void SendPlanSync(Player* pPlayer)
             PlanReply(pPlayer, "BP~spot~" + prefix + planSpot.name + "~" + PlanStyleName(planSpot.style) + "~" +
                 (saved ? "ok" : "missing") + "~" + planSpot.label);
         }
+        // 2026-11-19 anchor plans: the computed spots (panel: teleport buttons).
+        for (PartyBotPlace const& place : plan.extras.places)
+        {
+            bool const saved = std::any_of(spots.begin(), spots.end(), [&place](PartyBotSpot const& s) { return s.name == place.spot; });
+            PlanReply(pPlayer, "BP~gospot~" + prefix + place.spot + "~" + PartyBotAI::GetSpotLabel(place.spot) + "~" + (saved ? "ok" : "missing"));
+        }
         for (size_t i = 0; i < plan.actions.size(); ++i)
             PlanReply(pPlayer, "BP~action~" + prefix + std::to_string(i + 1) + "~" + plan.actions[i].first);
         for (size_t i = 0; i < plan.steps.size(); ++i)
@@ -6281,6 +6310,43 @@ static std::vector<std::string> DescribeSpotReach(Player* pLeader, uint32 mapId,
     return lines;
 }
 
+// 2026-11-19 23:xx (user: "I only save 3 anchors ... tell me in plain words which anchor to move and roughly how far"): the
+// plan's spots computed again from its anchors (after an anchor save, a layout change, Check, the Spots step). Notes yellow
+// (an anchor out of range, the spot moved into it), problems red; markers shown again. true = every rule met.
+static bool ReportAnchorSpots(Player* pPlayer, uint32 mapId, std::string const& planName, std::string const& prefix,
+    std::string* pProblems)
+{
+    if (pPlayer->GetMapId() != mapId)
+    {
+        PlanReply(pPlayer, prefix + "spots not computed: go into the boss's map first.");
+        if (pProblems)
+            *pProblems = "Go into the boss's map first.";
+        return false;
+    }
+    std::vector<std::string> notes, problems;
+    uint32 placed = 0;
+    bool const computed = PartyBotAI::ComputeAnchorSpots(pPlayer, planName, notes, problems, &placed);
+    for (std::string const& note : notes)
+        PlanReply(pPlayer, prefix + "|cffffd100" + note + "|r");
+    std::string joined;
+    for (std::string const& problem : problems)
+    {
+        PlanReply(pPlayer, prefix + "|cffff5050" + problem + "|r");
+        joined += (joined.empty() ? "" : " ") + problem;
+    }
+    if (computed && problems.empty())
+        PlanReply(pPlayer, prefix + "|cff40ff40" + std::to_string(placed) + " spots computed from the anchors, every rule met.|r");
+    else if (computed)
+        PlanReply(pPlayer, prefix + "|cffff5050" + std::to_string(placed) + " spots computed, " + std::to_string(problems.size()) +
+            " rule(s) not met (above).|r");
+    if (pProblems)
+        *pProblems = joined;
+    auto const shown = s_planMarkers.find(pPlayer->GetObjectGuid());
+    if (computed && shown != s_planMarkers.end() && shown->second.plan == planName)
+        ShowPlanMarkers(pPlayer, planName);
+    return computed && problems.empty();
+}
+
 // true = the click was a quick save (no move-here order).
 static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
 {
@@ -6362,6 +6428,10 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
     std::string problems;
     if (PartyBotAI::LoadBossProfile(quick.mapId, quick.plan, plan, problems))
     {
+        // 2026-11-19: an anchor saved: every other spot of the plan is computed again.
+        if (!plan.extras.anchors.empty() && std::any_of(quick.names.begin(), quick.names.end(),
+            [](std::string const& name) { return name.compare(0, 7, "anchor_") == 0; }))
+            ReportAnchorSpots(pLeader, quick.mapId, quick.plan, title + ": ");
         std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(pLeader->GetObjectGuid(), quick.mapId, quick.plan);
         for (PartyBotPlanSpot const& planSpot : plan.planSpots)
             PlanReply(pLeader, PlanStateLine(quick.mapId, quick.plan, planSpot.name, IsPlanSpotSaved(planSpot, spots, nullptr)));
@@ -6524,7 +6594,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 std::vector<std::string> const names = PartyBotAI::SplitSpotGroup(p.name);
                 return std::find(names.begin(), names.end(), spot.name) != names.end();
             });
-            if (!inPlan)
+            bool const computedSpot = std::any_of(plan.extras.places.begin(), plan.extras.places.end(),
+                [&spot](PartyBotPlace const& place) { return place.spot == spot.name; });
+            if (!inPlan && !computedSpot)
                 others += (others.empty() ? "" : ", ") + spot.name;
         }
         PlanReply(pPlayer, "Check " + title + ": spots OK: " + (ok.empty() ? "none" : ok) + ".");
@@ -6536,11 +6608,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
         if (!onHide.empty())
             PlanReply(pPlayer, "Check " + title + ": WRONG PLACE: " + onHide + ". Save it again.");
-        if (plan.extras.twinsMelee) // 2026-11-19 Twin Emperors spot rules
-        {
-            std::string const twinsProblems = TwinsSpotProblems(plan.extras, spots, inMap ? pPlayer : nullptr);
-            PlanReply(pPlayer, "Check " + title + ": twins spots: " + (twinsProblems.empty() ? std::string("OK") : twinsProblems));
-        }
+        if (!plan.extras.anchors.empty()) // 2026-11-19 anchor spots: computed again, rules in plain words
+            ReportAnchorSpots(pPlayer, mapId, planName, "Check " + title + ": ");
         PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
             PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": reach: " + PlanSpotReach(spots, inMap ? pPlayer->GetMap() : nullptr,
@@ -6791,6 +6860,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
             RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, spotName);
+            // 2026-11-19: an anchor saved: every other spot of the plan is computed again (markers too).
+            if (!plan.extras.anchors.empty() && spotName.compare(0, 7, "anchor_") == 0)
+                ReportAnchorSpots(pPlayer, mapId, planName, title + ": ");
             // Markers shown for this plan: shown again with the new place.
             auto const shown = s_planMarkers.find(leaderGuid);
             if (shown != s_planMarkers.end() && shown->second.plan == planName)
@@ -6883,11 +6955,18 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 if (!IsPlanSpotSaved(planSpot, spots, nullptr))
                     missing += (missing.empty() ? "" : ", ") + planSpot.label;
             std::string const onHide = PlanSpotsOnHide(plan, spots, inMap ? pPlayer->GetMap() : nullptr, PlanBossEyeHeight(pPlayer, plan, inMap));
-            std::string const twinsProblems = plan.extras.twinsMelee ? TwinsSpotProblems(plan.extras, spots, inMap ? pPlayer : nullptr) : "";
+            // 2026-11-19 anchor plans: the anchors saved, the other spots computed again; a rule not met stops the step.
+            std::string anchorProblems;
+            bool const anchors = !plan.extras.anchors.empty();
+            if (anchors && missing.empty())
+                ReportAnchorSpots(pPlayer, mapId, planName, title + ": ", &anchorProblems);
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
-            else if (!twinsProblems.empty()) // 2026-11-19 Twin Emperors spot rules
-                answer(false, twinsProblems);
+            else if (!anchorProblems.empty())
+                answer(false, anchorProblems);
+            else if (anchors)
+                answer(true, "All " + std::to_string(plan.planSpots.size()) + " anchors saved; " + std::to_string(plan.extras.places.size()) +
+                    " spots computed, every rule met.");
             // 2026-11-17 (user Chromaggus: "remove all of this red text"): placement remarks never block the Spots step of a
             // breath-hiding plan (Check still lists them).
             else if (!onHide.empty() && plan.extras.hideCastSpells.empty())
@@ -7097,6 +7176,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         // 2026-11-18 21:2x: the plan's main tank again here (the raid is added after the plan went on).
         if (active.mainTank != "auto")
             PlanReply(pPlayer, ApplyMainTank(pPlayer, active.mainTank));
+        // 2026-11-20 08:2x: the twins seats already here (soulstones, shadow resistance gear and the warlock tanks' Flask of the Titans
+        // need them before the pull); boss go assigns them again.
+        if (active.extras.twinsMelee)
+            PlanReply(pPlayer, AssignTwinsSlots(pPlayer));
         uint32 onPrepare = 0, onFight = 0;
         std::string without;
         for (auto const& bot : GetLeaderBots(pPlayer))
@@ -7203,6 +7286,24 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         PlanReply(pPlayer, "Quick save " + PartyBotAI::JoinSpotGroup(quick.names) + " (" + shape +
             (shape == "stack" ? "" : " " + FormatYards(yards)) + (quick.prepare ? ", Prepare" : hidePhase ? ", hide" : ", fight") +
             "): click the ground with the marker now (60 s)." + (hidePhase ? " This bot hides there instead of its group's hide spot." : ""));
+        return true;
+    }
+
+    // 2026-11-19 (user: "Show spots: teleport button per computed spot so I can look"): you go to a saved spot of the plan.
+    if (action == "teleport")
+    {
+        in >> spotName;
+        spotName = ToLowerText(spotName);
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetPlanSpots(leaderGuid, mapId, planName);
+        auto const spot = std::find_if(spots.begin(), spots.end(), [&spotName](PartyBotSpot const& s) { return s.name == spotName; });
+        if (!inMap || spot == spots.end())
+        {
+            PlanReply(pPlayer, !inMap ? "Teleport: go into " + title + "'s map first." : "Teleport: " + PartyBotAI::GetSpotLabel(spotName) +
+                " is not computed yet (save the anchors).");
+            return true;
+        }
+        pPlayer->NearTeleportTo(spot->x, spot->y, spot->z + 0.5f, pPlayer->GetOrientation());
+        PlanReply(pPlayer, "You stand on " + PartyBotAI::GetSpotLabel(spotName) + ".");
         return true;
     }
 

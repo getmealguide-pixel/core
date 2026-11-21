@@ -233,6 +233,7 @@ enum PartyBotSpells
 #define PB_HOLD_NO_PROGRESS_TIMEOUT (5 * IN_MILLISECONDS)
 #define PB_BOMB_SPOT "bomb"          // 23: Burning Adrenaline walk-out spot (.partybot spot save bomb)
 #define PB_LAST_STAND_HEALTH_PCT 25.0f // 23 (was 20): tank Last Stand below this health
+#define PB_TWINS_MELEE_REAR (100.0f * M_PI_F / 180.0f) // 2026-11-21 Twins melee: this far off the target's facing = behind it
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
@@ -577,6 +578,9 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
 
     // 2026-11-19 Twin Emperors (user brief "Never: AoE (room bugs)"): no harmful area or chain spell while the twins plan is on.
     if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) && IsTwinsPlan())
+        return false;
+    // 2026-11-19 22:4x (user): no Blade Flurry during Twins (its second hit would land on a normal bug next to Vek'nilash).
+    if (me->GetClass() == CLASS_ROGUE && pSpellEntry == m_spells.rogue.pBladeFlurry && IsTwinsPlan())
         return false;
 
     // 20b: no damaging area spells on or beside a boss unless "aoe on" (forced): Arcane Explosion and
@@ -3975,6 +3979,20 @@ bool PartyBotAI::UpdateGroundFire()
         return false;
     }
 
+    // 2026-11-20 08:0x (user: "tank grab is so slow"; fight 08:03:50: warrior A stepped out of an Explode bug at the teleport, Vek'nilash
+    // gave his 3000 threat to a healer, ran 24 yd toward center = Heal Brother, the healer died): the warrior seat waiting for
+    // Vek'nilash dodges nothing in the last <ahead> s before the teleport (it must be the nearest player).
+    if (twins && m_role == ROLE_TANK)
+    {
+        uint8 const seat = GetTwinsSeat(me);
+        TwinsView view;
+        if (IsTwinsWarriorSeat(seat) && GetTwinsView(view) && ((view.preTeleport && view.meleeSide != GetTwinsSeatSide(seat)) || view.justTeleported))
+        {
+            m_fireDodging = false;
+            return false;
+        }
+    }
+
     // Walking out: let it finish.
     if (m_fireDodging)
     {
@@ -4007,6 +4025,43 @@ bool PartyBotAI::UpdateGroundFire()
             me->GetMotionMaster()->MoveIdle();
         }
         return false;
+    }
+
+    // 2026-11-21 (user: "Running back and forth"; fight 08:19:56: melee crossing a Blizzard on the way to the other side stepped out
+    // 5 times in 3 s): Twins, a bot walking to its spot more than 10 yd away runs through burning ground fire (not one about to land,
+    // never Vek'lor's Arcane Burst ring, not when the spot itself burns: it waits beside it).
+    if (twins && !pFire->landing && pFire->spellName != "Arcane Burst" && m_holdPosition && me->IsMoving() &&
+        me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE &&
+        me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > 10.0f &&
+        !GetGroundDangerAt(dangers, m_holdX, m_holdY, m_holdZ, 0.0f))
+        return false;
+
+    // 2026-11-20 10:1x (user: "Fix 1"; kill 10:07, teleport 6: warlock A stepped out of 3 Explode bugs in a row and cast nothing in
+    // between, Vek'lor stayed 20.4 s on warrior A, who fell to 19%): a Twins warlock seat first finishes / starts its Searing Pain
+    // (1.5 s) when the bug blows up later than that cast ends plus its walk out (run speed) plus 0.5 s.
+    if (twins && pFire->landing && pFire->spellName == "Explode Bug" && IsTwinsWarlockSeat(GetTwinsSeat(me)))
+    {
+        float const out = std::max(0.0f, pFire->radius + me->GetObjectBoundingRadius() + PB_FIRE_STEP_OUT -
+            me->GetDistance2d(pFire->x, pFire->y));
+        uint32 const walkMs = uint32(out / std::max(1.0f, me->GetSpeed(MOVE_RUN)) * 1000.0f) + 500;
+        Spell const* pCasting = me->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        uint32 const castMs = pCasting ? pCasting->GetCastedTime() : 1500;
+        // 11:5x (user: "Yes, all 4"): never while another fire (Blizzard, other ground fire) is on it too.
+        std::vector<PartyBotGroundDanger> others;
+        for (auto const& danger : dangers)
+            if (danger.spellName != "Explode Bug")
+                others.push_back(danger);
+        bool const otherFire = GetGroundDangerAt(others, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), 0.0f) != nullptr;
+        if (!otherFire && pFire->timeLeft > castMs + walkMs)
+        {
+            if (!m_fireNoSpotTime || WorldTimer::getMSTimeDiffToNow(m_fireNoSpotTime) > 2000)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock seat): casts before stepping out of Explode Bug (lands in %.1f s, "
+                    "cast %.1f s, walk out %.1f s)", me->GetName(), pFire->timeLeft / 1000.0f, castMs / 1000.0f, walkMs / 1000.0f);
+                m_fireNoSpotTime = WorldTimer::getMSTime();
+            }
+            return false;
+        }
     }
 
     // Straight out from the fire centre (away from the own target when standing on the centre),
@@ -4080,6 +4135,14 @@ bool PartyBotAI::UpdateGroundFire()
         bestX, bestY, m_holdPosition ? ", leaves its spot" : "",
         roleKept ? "" : (m_role == ROLE_HEALER ? ", no spot with all tanks in heal range" :
                          m_role == ROLE_RANGE_DPS ? ", no spot in range of its target" : ""));
+    // 2026-11-21 (user: "Running back and forth (to avoid aoe? only need to run to one spot...)"; fight 08:10: mages stepped out of a
+    // Blizzard on their spot, waited 9 s, walked back, stepped out of the next): Twins, a bot that was on its spot and keeps its duty at
+    // the new point (healer: tanks in reach, ranged: target in reach) stays there until its spot changes (teleport) or the duty is lost.
+    // Never a tank walking its target out (boss spots keep the emperors apart) or a warlock seat (its stand rule).
+    m_twinsFireStay = twins && roleKept && m_role != ROLE_MELEE_DPS && !pHeld && !IsTwinsWarlockSeat(GetTwinsSeat(me)) && m_holdPosition &&
+        me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= 5.0f;
+    if (m_twinsFireStay)
+        m_twinsFireStaySpot = m_roleSpotName;
     me->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, PathMoveFlags(bestX, bestY, bestZ));
     m_fireDodging = true;
     m_fireDodgeTime = WorldTimer::getMSTime();
@@ -4559,8 +4622,18 @@ bool PartyBotAI::UpdateSurvival()
         RefreshPlanCache();
         manaKeepsPotion = m_planCache.manaRunePct != 0;
     }
+    // 2026-11-20 (user: shadow protection potion for the warlock tanks, "decide whats best if they should re pop it or use healing
+    // pot"): a Twins warlock seat drinks Greater Shadow Protection Potion instead of the fire one, at the pull and again whenever its
+    // shield is gone and the potion is ready. Its 1950-3250 absorb is about one Shadow Bolt (average 2.6k on them), more than a Major
+    // Healing Potion heals, and it is up before the hit; warlocks get no healing potion here, the Healthstone below 35% stays.
+    bool const twinsWarlock = IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me));
+    if (twinsWarlock && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_SHADOW_PROTECTION) &&
+        UseSupplyItem(PB_ITEM_SHADOW_PROTECTION, "Twins warlock tank, shadow shield"))
+    {
+        return true;
+    }
     if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && !manaKeepsPotion &&
-        HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
+        !twinsWarlock && HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
         UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
         return true;
@@ -4761,12 +4834,27 @@ void PartyBotAI::QueueConsumes(char const* why)
     m_consumeQueue.clear();
     if (mode == PB_CONSUMES_OFF || me->GetLevel() < 50)
         return;
-    bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS;
+    // 2026-11-20 (user: "Make the warlock use flask of titan or wisdom?" -> Titans for the warlock tanks: +1200 health against the
+    // Shadow Bolts, about a quarter of their health in the shadow resistance set).
+    // 2026-11-21 07:4x (user: "let ALL warlock tanks use flask of titans when .consumes on"): every warlock in a tank slot (A, B and
+    // the backup, ot5), not only the seats in use; same for the shadow protection potion below.
+    bool const lockTank = IsTwinsPlan() && me->GetClass() == CLASS_WARLOCK && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE;
+    bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS || lockTank;
     if (mode == PB_CONSUMES_FULL)
         m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : PB_ITEM_FLASK_WISDOM);
+    // 2026-11-20 08:3x (pulls 00:33-08:31: the first bot drinking a protection potion at the pull got 30 threat on BOTH emperors and
+    // they ran to it - warlock B on center every time): on the Twins plan the protection potion is drunk before the pull (out of
+    // combat = no threat); its 2 min cooldown then keeps the in-fight rule from drinking at the pull.
+    // 2026-11-20 08:5x (user: "why is he not popping shadow prot pot when i tell to use consumes? why do they even start EATING AT B GO.
+    // you eat during break and before pulls"): on the Twins plan the protection potion comes with Get in position / your consumables
+    // order, and at boss go nobody eats (food sits the bot down while the emperors are pulled).
+    bool const bossGo = std::string(why) == "boss go";
+    if (IsTwinsPlan() && !bossGo)
+        m_consumeQueue.push_back(lockTank ? PB_ITEM_SHADOW_PROTECTION : PB_ITEM_FIRE_PROTECTION);
     for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass()))
-        if (sObjectMgr.GetItemPrototype(itemId))
-            m_consumeQueue.push_back(itemId);
+        if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
+            if (!(IsTwinsPlan() && bossGo && IsFoodItem(pProto)))
+                m_consumeQueue.push_back(itemId);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -4791,7 +4879,8 @@ bool PartyBotAI::UpdateConsumes()
         return false;
     uint32 const itemId = m_consumeQueue.front();
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
-    if (!pProto || me->HasAura(pProto->Spells[0].SpellId) || (IsFoodItem(pProto) && me->IsInCombat()))
+    // Twins pull catch members (warlock A / B, its priest, warrior) skip food: they must stand and act the moment the emperors fight.
+    if (!pProto || me->HasAura(pProto->Spells[0].SpellId) || (IsFoodItem(pProto) && (me->IsInCombat() || m_twinsCatchMember)))
     {
         m_consumeQueue.erase(m_consumeQueue.begin());
         return false;
@@ -4883,6 +4972,11 @@ bool PartyBotAI::ShouldBandage(char const*& why) const
         if (Player const* pLeader = GetPartyLeader())
             if (pLeader->IsMoving())
                 return false;
+
+    // 2026-11-20 11:4x (user: "Do the fixes"; kill 11:27, teleport 3: warlock B bandaged at 46% while taking Vek'lor back = no Searing
+    // Pain for ~4 s, takeover 20.5 s): a Twins warlock seat never bandages in a fight (healers heal it, it keeps casting).
+    if (IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me)))
+        return false;
 
     float const healthPct = me->GetHealthPercent();
     switch (m_role)
@@ -5124,6 +5218,14 @@ uint32 PartyBotAI::PathMoveFlags(float x, float y, float z) const
 
 bool PartyBotAI::ReturnToHoldSpot()
 {
+    // 2026-11-21: stepped out of fire with its duty kept (UpdateGroundFire, Twins): stays there while the spot is the same.
+    if (m_twinsFireStay)
+    {
+        if (IsTwinsPlan() && (me->IsInCombat() || m_groupFighting) && m_roleSpotName == m_twinsFireStaySpot &&
+            IsGoodFireEscapeSpot(me->GetPositionX(), me->GetPositionY(), me->GetPositionZ()))
+            return false;
+        m_twinsFireStay = false;
+    }
     // F6: the spot burns (or fire is about to land on it): wait beside it.
     if (HoldSpotInGroundFire())
         return false;
@@ -5267,6 +5369,23 @@ void PartyBotAI::UpdateOutOfCombatAI()
         {
             me->CastSpell(me, PB_SPELL_SUMMON_FELHUNTER, true);
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: summons the felhunter (Devour Magic)", me->GetName());
+            return;
+        }
+    }
+    // 2026-11-21 (user: "should Always default to IMP for stamina buff"): no plan asks for another demon -> a warlock with another
+    // demon out (summoned at random before) dismisses it; SummonPetIfNeeded brings the Imp (Blood Pact).
+    else if (me->GetClass() == CLASS_WARLOCK && me->HasSpell(PB_SPELL_SUMMON_IMP))
+    {
+        Pet* pPet = me->GetPet();
+        if (pPet && pPet->GetEntry() != PB_NPC_IMP)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: dismisses %s for the Imp (Blood Pact)", me->GetName(), pPet->GetName());
+            me->RemovePet(PET_SAVE_NOT_IN_SLOT);
+        }
+        if (!me->GetPet() && !me->GetPetGuid() && !me->GetCharmGuid() && !m_petDismissedForFight)
+        {
+            me->CastSpell(me, PB_SPELL_SUMMON_IMP, true);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: summons the Imp (Blood Pact)", me->GetName());
             return;
         }
     }
@@ -6284,6 +6403,8 @@ float PartyBotAI::GetHealAmount(Unit const* pTarget, SpellEntry const* pSpell, b
 // Missing health + one melee round of every attacker in reach (lands during the cast) - heals other group members
 // are casting on the target now. 27 (kill 23:45: priests 50-62% overheal on Greater Heal, out of mana from 2:07):
 // the melee round after the target's armor (raw weapon damage made tank needs 2-3x too big -> top ranks).
+#define PB_TWINS_BOLT_HEAL 2500.0f            // Twins: one Vek'lor Shadow Bolt (2000-4000 seen with 200 shadow resistance, kill 11:46) ..
+#define PB_TWINS_BOLT_HEAL_BELOW 85.0f        // .. added to the heal need only below this health (less overheal)
 int32 PartyBotAI::GetHealNeed(Unit const* pTarget) const
 {
     float incoming = 0.0f;
@@ -6291,6 +6412,16 @@ int32 PartyBotAI::GetHealNeed(Unit const* pTarget) const
         if (pAttacker->CanReachWithMeleeAutoAttack(pTarget))
             incoming += pAttacker->CalcArmorReducedDamage(pTarget,
                 uint32((pAttacker->GetFloatValue(UNIT_FIELD_MINDAMAGE) + pAttacker->GetFloatValue(UNIT_FIELD_MAXDAMAGE)) / 2));
+    // 2026-11-20 11:5x (user: "Yes, all 4"; kill 11:46: the warlock tanks got 104 Heal rank 2 (~535) / 37 Healing Wave rank 4 (~410)
+    // against Shadow Bolts of 2000-4000 = the need above counts melee only; 3 warlock deaths): on the Twins plan the player Vek'lor
+    // attacks also takes one Shadow Bolt during the cast.
+    if (IsTwinsPlan())
+    {
+        TwinsView view;
+        // 12:5x (fight 12:40: side A healers out of mana from 7:11, overheal 33%): only below PB_TWINS_BOLT_HEAL_BELOW% health.
+        if (GetTwinsView(view) && view.pCaster && view.pCaster->GetVictim() == pTarget && pTarget->GetHealthPercent() < PB_TWINS_BOLT_HEAL_BELOW)
+            incoming += PB_TWINS_BOLT_HEAL;
+    }
     return int32(pTarget->GetMaxHealth() - pTarget->GetHealth()) + int32(incoming) - GetIncomingHeals(pTarget);
 }
 
@@ -7747,7 +7878,8 @@ void PartyBotAI::UpdateInCombatAI()
     if (!CanMoveOnOwn() && (m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK))
         if (Unit* pVictim = me->GetVictim())
             if (!me->CanReachWithMeleeAutoAttack(pVictim) && (m_role != ROLE_TANK || !IsTankBusyInMelee(pVictim)) &&
-                !((m_role == ROLE_MELEE_DPS || IsNefTotem(pVictim)) && IsLeashTargetNear()) && ShootRangedWeapon(pVictim))
+                !((m_role == ROLE_MELEE_DPS || IsNefTotem(pVictim)) && IsLeashTargetNear()) &&
+                !(m_role == ROLE_MELEE_DPS && IsTwinsPlan()) && ShootRangedWeapon(pVictim)) // 2026-11-21 user: melee stood and shot
                 return;
 
     if (UpdateNefTotemAttack()) // 2026-11-19 (user D): tanks auto-attack only, casters wand a corrupted totem
@@ -8733,6 +8865,10 @@ bool PartyBotAI::IsSafeStepBackSpot(Unit const* pVictim, float x, float y, float
     {
         if (!pEnemy->IsAlive())
             continue;
+        // 2026-11-19 23:4x (Twins test 23:41: every Blizzard / Explode Bug step-out found "no safe spot": ~110 neutral bugs in the
+        // room counted as enemies about to be pulled): a neutral creature does not attack by itself; it never blocks a step.
+        if (!pEnemy->IsHostileTo(me) && !pEnemy->IsInCombat())
+            continue;
         float const distance = pEnemy->GetDistance(x, y, z);
         if (distance < PB_STEP_BACK_CC_CLEARANCE &&
            (pEnemy->HasBreakableByDamageCrowdControlAura() || IsForbiddenTarget(pEnemy)))
@@ -9461,6 +9597,84 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (profile.extras.clearEntries.empty())
                 problem("clear needs creature numbers");
         }
+        else if (key == "anchors")
+        {
+            for (std::string name; in >> name;)
+                profile.extras.anchors.push_back(ToLower(name));
+            if (profile.extras.anchors.empty())
+                problem("anchors needs anchor names (spots anchor_<name>)");
+        }
+        else if (key == "layout")
+        {
+            std::string mode;
+            in >> mode;
+            mode = ToLower(mode);
+            if (mode == "stack" || mode == "close" || mode == "spread")
+                profile.extras.layout = mode;
+            else
+                problem("layout needs stack, close or spread");
+        }
+        else if (key == "place")
+        {
+            // place <spot> single|group from <p> toward <p> <yards>|full [angle <deg>] [range <min> <max>]
+            PartyBotPlace place;
+            std::string kind, fromWord, towardWord, distance;
+            if (!(in >> place.spot >> kind >> fromWord >> place.from >> towardWord >> place.toward >> distance) ||
+               (ToLower(kind) != "single" && ToLower(kind) != "group") || ToLower(fromWord) != "from" || ToLower(towardWord) != "toward")
+                problem("place needs <spot> single|group from <spot> toward <spot> <yards>|full");
+            else
+            {
+                place.spot = ToLower(place.spot);
+                place.from = ToLower(place.from);
+                place.toward = ToLower(place.toward);
+                place.group = ToLower(kind) == "group";
+                place.full = ToLower(distance) == "full";
+                place.yards = place.full ? 0.0f : float(atof(distance.c_str()));
+                place.minYards = place.maxYards = place.yards;
+                bool ranged = false;
+                for (std::string word; in >> word;)
+                {
+                    word = ToLower(word);
+                    if (word == "angle")
+                        in >> place.angle;
+                    else if (word == "range" && in >> place.minYards >> place.maxYards)
+                        ranged = true;
+                    else
+                        problem("place " + place.spot + ": unknown word " + word);
+                }
+                if (place.full && !ranged)
+                {
+                    place.minYards = 0.0f;
+                    place.maxYards = 500.0f;
+                }
+                if (place.minYards > place.maxYards || place.yards < 0.0f)
+                    problem("place " + place.spot + ": range min above max");
+                else
+                    profile.extras.places.push_back(place);
+            }
+        }
+        else if (key == "spacing")
+        {
+            float yards = 0.0f;
+            std::string name;
+            if (!(in >> yards) || yards < 0.5f || yards > 15.0f)
+                problem("spacing needs <yd 0.5-15> <spot> ..");
+            else
+                while (in >> name)
+                    profile.extras.spacing[ToLower(name)] = yards;
+        }
+        else if (key == "limit")
+        {
+            PartyBotLimit limit;
+            if (in >> limit.a >> limit.b >> limit.minYards >> limit.maxYards && limit.minYards <= limit.maxYards)
+            {
+                limit.a = ToLower(limit.a);
+                limit.b = ToLower(limit.b);
+                profile.extras.limits.push_back(limit);
+            }
+            else
+                problem("limit needs <spot> <spot> <min yd> <max yd>");
+        }
         else if (key == "roster")
         {
             std::string name;
@@ -9787,6 +10001,17 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
     }
     if (!profile.entry)
         problems += std::string(problems.empty() ? "" : "; ") + "no entry line (boss creature number)";
+    // 2026-11-19 anchor plans: a planspot whose spot a place line computes is no save button (kept in the file, not shown).
+    if (!profile.extras.anchors.empty())
+        for (auto itr = profile.planSpots.begin(); itr != profile.planSpots.end();)
+            if (std::any_of(profile.extras.places.begin(), profile.extras.places.end(),
+                [&itr](PartyBotPlace const& place) { return place.spot == itr->name; }))
+            {
+                profile.computedPlanSpots.push_back(*itr);
+                itr = profile.planSpots.erase(itr);
+            }
+            else
+                ++itr;
     return true;
 }
 
@@ -9893,7 +10118,14 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# twins <melee emperor> <caster emperor> [ahead <s>]: Twin Emperors. Seats: mt warrior A, ot1 warrior B, ot2 warlock A,\n"
             "#   ot3 warlock B, ot4 backup warrior, ot5 backup warlock; sides by spots boss_a / boss_b. Melee and casters change\n"
             "#   sides <s> before the teleport (server timer). gear sr: only the warlock seats.\n"
-            "# clear <entry> ..: .partybot boss clear kills these creatures (Anubisath Defenders). roster <name>: Add Raid uses raid_<name>.txt.\n";
+            "# clear <entry> ..: .partybot boss clear kills these creatures (Anubisath Defenders). roster <name>: Add Raid uses raid_<name>.txt.\n"
+            "# anchors <name> ..: you save only the spots anchor_<name> (panel buttons); place lines compute every other spot from them\n"
+            "#   (on floor, in sight, walkable) each time an anchor is saved, the layout changes or Check runs. layout stack|close|spread:\n"
+            "#   group spots 0 / 2 / 5 yd between bots (.partybot boss layout <mode>).\n"
+            "# place <spot> single|group from <spot> toward <spot> <yd>|full [angle <deg>] [range <min> <max>]: <yd> from the first\n"
+            "#   spot in the direction of the second (turned by angle, counter-clockwise); full = as far as the second spot, kept in range.\n"
+            "# limit <spot> <spot> <min> <max>: distance rule between two spots; broken rules say which anchor to move.\n"
+            "# spacing <yd> <spot> ..: these computed group spots keep <yd> between bots (instead of the layout's 2 / 5 yd).\n";
     file.setf(std::ios::fixed);
     file.precision(2);
     file << "entry " << profile.entry << '\n';
@@ -10131,6 +10363,41 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     }
     if (!ex.roster.empty())
         file << "roster " << ex.roster << '\n';
+    if (!ex.anchors.empty())
+    {
+        file << "anchors";
+        for (std::string const& name : ex.anchors)
+            file << ' ' << name;
+        file << '\n' << "layout " << ex.layout << '\n';
+    }
+    for (PartyBotPlace const& place : ex.places)
+    {
+        file << "place " << place.spot << ' ' << (place.group ? "group" : "single") << " from " << place.from << " toward " <<
+            place.toward << ' ';
+        if (place.full)
+            file << "full";
+        else
+            file << place.yards;
+        if (place.angle != 0.0f)
+            file << " angle " << place.angle;
+        if (place.full ? place.maxYards < 500.0f : place.minYards != place.yards || place.maxYards != place.yards)
+            file << " range " << place.minYards << ' ' << place.maxYards;
+        file << '\n';
+    }
+    for (PartyBotLimit const& limit : ex.limits)
+        file << "limit " << limit.a << ' ' << limit.b << ' ' << limit.minYards << ' ' << limit.maxYards << '\n';
+    {
+        std::map<float, std::vector<std::string>> byYards; // one line per spacing value
+        for (auto const& entry : ex.spacing)
+            byYards[entry.second].push_back(entry.first);
+        for (auto const& entry : byYards)
+        {
+            file << "spacing " << entry.first;
+            for (std::string const& name : entry.second)
+                file << ' ' << name;
+            file << '\n';
+        }
+    }
     if (profile.healWaitSeconds > 0)
         file << "healwait " << profile.healWaitSeconds << '\n';
     if (!profile.killOrder.empty())
@@ -10157,7 +10424,9 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         WriteSpotStyle(file, spot);
         file << '\n';
     }
-    for (auto const& planSpot : profile.planSpots)
+    std::vector<PartyBotPlanSpot> allPlanSpots = profile.planSpots;
+    allPlanSpots.insert(allPlanSpots.end(), profile.computedPlanSpots.begin(), profile.computedPlanSpots.end());
+    for (auto const& planSpot : allPlanSpots)
     {
         file << "planspot " << planSpot.name << ' ' <<
             (planSpot.style == PB_SPOT_CLOSE ? "close" : planSpot.style == PB_SPOT_SPREAD ? "spread" : "stacked");
@@ -11001,6 +11270,7 @@ struct PartyBotSwapFill
     uint32 itemId;
     uint8 slot;
     uint32 enchantId;                   // 0 = the enchant of the worn item in that slot
+    uint32 replaces = 0;                // nr/sr ring or trinket: the worn item it replaces (that slot of the pair first)
 };
 // Gear level 1 (user 2026-11-14, option B without shoulders): pre-raid pieces only - no Molten Core gear (every
 // Dark Iron FR craft needs Fiery/Lava Core), no Onyxia items, normal items' enchants untouched.
@@ -11109,31 +11379,63 @@ static PartyBotSwapFill const s_shamanFireFill[] =
 // Gear level 3+ only (test pieces; real play uses owned items). Only these listed pieces are put on (no other owned
 // piece with that resistance). Enchant 0 = the piece takes the enchant of the item worn in that slot; a listed enchant
 // makes an extra copy of an owned item when no copy carries it (tank: a 2nd Pauldrons of Wrath with the Argent Dawn
-// +5 NR shoulder enchant). Nature: only tanks wear heavy NR; fury + healer shaman two pieces, rogue two leather;
-// everyone else none (range). Shadow: warlocks (Vek'lor tanks): 200 SR unbuffed with the worn Nemesis Skullcap 10.
+// +5 NR shoulder enchant). Shadow: warlocks (Vek'lor tanks): 200 SR unbuffed with the worn Nemesis Skullcap 10.
+// 2026-11-19 22:4x (user, Huhuran soak sets, replaces the first NR list): Poison Bolt Volley hits the closest targets, so
+// fury, rogues and hunters soak: >= 150 NR unbuffed, 200 where reachable (fury 205, hunter 201; rogue max 196 -> 151 with
+// damage gear kept); items <= patch 1.8 with a real source. Tanks: Tier 2 kept, NR only from a ring, the cloak and the
+// shoulder enchant (55). Shaman unchanged (45). Casters / healers none. Rings and trinkets name the worn item they replace.
 #define PB_ENCHANT_NR_SHOULDER 2486     // Nature Mantle of the Dawn: +5 nature resistance
 #define PB_ENCHANT_SR_CLOAK 804         // Enchant Cloak - Lesser Shadow Resistance: +10
 #define PB_FILL_SANDSTALKER_CHEST { 20478, EQUIPMENT_SLOT_CHEST, 0 }    // Sandstalker Breastplate 25 NR (craft)
 #define PB_FILL_SANDSTALKER_HANDS { 20477, EQUIPMENT_SLOT_HANDS, 0 }    // Sandstalker Gauntlets 20 NR (craft)
-static PartyBotSwapFill const s_tankNatureFill[] =               // warrior tanks: 120 NR
+#define PB_FILL_DRAGONSKIN_CLOAK  { 20579, EQUIPMENT_SLOT_BACK,  0 }    // Green Dragonskin Cloak 20 (Emerald dragons)
+#define PB_FILL_DARK_BOG_BELT     { 20625, EQUIPMENT_SLOT_WAIST, 0 }    // Belt of the Dark Bog 25 (Lethon)
+#define PB_FILL_DREAMSCALE_CHEST  { 20380, EQUIPMENT_SLOT_CHEST, 0 }    // Dreamscale Breastplate 30 (craft, Cenarion Hold)
+#define PB_ITEM_MALFURIONS_SIGNET 20600                               // Malfurion's Signet Ring 20 (Silithus quest)
+static PartyBotSwapFill const s_tankNatureFill[] =               // warrior tanks: 55 NR (Breastplate of Wrath 10 included)
 {
-    PB_FILL_SANDSTALKER_CHEST,
-    PB_FILL_SANDSTALKER_HANDS,
-    { 20476, EQUIPMENT_SLOT_WRISTS,    0 },                     // Sandstalker Bracers 15 (craft)
-    { 20625, EQUIPMENT_SLOT_WAIST,     0 },                     // Belt of the Dark Bog 25 (Lethon; user named it)
-    { 20600, EQUIPMENT_SLOT_FINGER1,   0 },                     // Malfurion's Signet Ring 20 (Silithus quest)
-    { 17744, EQUIPMENT_SLOT_TRINKET1,  0 },                     // Heart of Noxxion 10 (Maraudon)
+    { PB_ITEM_MALFURIONS_SIGNET, EQUIPMENT_SLOT_FINGER1, 0, 19376 }, // replaces Archimtiros' Ring of Reckoning (no defense)
+    PB_FILL_DRAGONSKIN_CLOAK,                                   // replaces Elementium Threaded Cloak (-2% dodge, approved)
     { 16961, EQUIPMENT_SLOT_SHOULDERS, PB_ENCHANT_NR_SHOULDER }, // Pauldrons of Wrath copy, +5 NR (Argent Dawn)
 };
-static PartyBotSwapFill const s_furyNatureFill[] =               // fury warriors, healer shamans: 45 NR
+static PartyBotSwapFill const s_furyNatureFill[] =               // fury warriors: 205 NR
+{
+    { 20637, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Acid Inscribed Pauldrons 25 (Emerald dragons)
+    PB_FILL_DRAGONSKIN_CLOAK,
+    PB_FILL_DREAMSCALE_CHEST,
+    PB_FILL_DARK_BOG_BELT,
+    { 20699, EQUIPMENT_SLOT_LEGS,      0 },                     // Cenarion Reservist's Legplates 25 (Silithus quest)
+    { 20619, EQUIPMENT_SLOT_FEET,      0 },                     // Acid Inscribed Greaves 25 (Emerald dragons)
+    { 17746, EQUIPMENT_SLOT_WRISTS,    0 },                     // Noxxion's Shackles 15 (Maraudon)
+    PB_FILL_SANDSTALKER_HANDS,
+    { PB_ITEM_MALFURIONS_SIGNET, EQUIPMENT_SLOT_FINGER1, 0, 18821 }, // replaces Quick Strike Ring
+};
+static PartyBotSwapFill const s_shamanNatureFill[] =             // healer shamans: 45 NR (unchanged)
 {
     PB_FILL_SANDSTALKER_CHEST,
-    PB_FILL_SANDSTALKER_HANDS,                                  // shaman: keeps Ten Storms 3 + Earthfury 3 (user)
+    PB_FILL_SANDSTALKER_HANDS,                                  // keeps Ten Storms 3 + Earthfury 3 (user)
 };
-static PartyBotSwapFill const s_rogueNatureFill[] =              // 41 NR
+static PartyBotSwapFill const s_rogueNatureFill[] =              // rogues: 151 NR (Bloodfang Chestpiece 10 included)
 {
+    { 20633, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Unnatural Leather Spaulders 25 (Emerald dragons)
+    PB_FILL_DRAGONSKIN_CLOAK,
+    PB_FILL_DARK_BOG_BELT,
     { 20703, EQUIPMENT_SLOT_LEGS,      0 },                     // Cenarion Reservist's Leggings 25 (Silithus quest)
     { 18344, EQUIPMENT_SLOT_HANDS,     0 },                     // Stonebark Gauntlets 16 (Dire Maul)
+    { PB_ITEM_MALFURIONS_SIGNET, EQUIPMENT_SLOT_FINGER1, 0, 18821 }, // replaces Quick Strike Ring
+    { 17744, EQUIPMENT_SLOT_TRINKET1,  0, 11815 },              // Heart of Noxxion 10 (Maraudon), replaces Hand of Justice
+};
+static PartyBotSwapFill const s_hunterNatureFill[] =             // hunters: 201 NR
+{
+    PB_FILL_DREAMSCALE_CHEST,
+    { 20633, EQUIPMENT_SLOT_SHOULDERS, 0 },                     // Unnatural Leather Spaulders 25 (Emerald dragons)
+    PB_FILL_DRAGONSKIN_CLOAK,
+    PB_FILL_DARK_BOG_BELT,
+    { 20702, EQUIPMENT_SLOT_LEGS,      0 },                     // Cenarion Reservist's Legguards 25, agility (Silithus quest)
+    { 20621, EQUIPMENT_SLOT_FEET,      0 },                     // Boots of the Endless Moor 25 (Emerald dragons)
+    { 20476, EQUIPMENT_SLOT_WRISTS,    0 },                     // Sandstalker Bracers 15 (craft)
+    { 18344, EQUIPMENT_SLOT_HANDS,     0 },                     // Stonebark Gauntlets 16 (Dire Maul)
+    { PB_ITEM_MALFURIONS_SIGNET, EQUIPMENT_SLOT_FINGER1, 0, 19325 }, // replaces Don Julio's Band
 };
 static PartyBotSwapFill const s_warlockShadowFill[] =            // 200 SR with the worn Nemesis Skullcap
 {
@@ -11163,10 +11465,14 @@ static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 
     {
         if (playerClass == CLASS_WARRIOR && role == ROLE_TANK)
             PB_ADD_LIST(s_tankNatureFill);
-        else if ((playerClass == CLASS_WARRIOR && role == ROLE_MELEE_DPS) || (playerClass == CLASS_SHAMAN && role == ROLE_HEALER))
+        else if (playerClass == CLASS_WARRIOR && role == ROLE_MELEE_DPS)
             PB_ADD_LIST(s_furyNatureFill);
+        else if (playerClass == CLASS_SHAMAN && role == ROLE_HEALER)
+            PB_ADD_LIST(s_shamanNatureFill);
         else if (playerClass == CLASS_ROGUE)
             PB_ADD_LIST(s_rogueNatureFill);
+        else if (playerClass == CLASS_HUNTER)
+            PB_ADD_LIST(s_hunterNatureFill);
     }
     else if (swap == PB_GEAR_SWAP_SR && playerClass == CLASS_WARLOCK)
         PB_ADD_LIST(s_warlockShadowFill);
@@ -11439,12 +11745,21 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
     // 21b: of a ring/trinket pair the slot whose worn item has less fire resistance is filled first, so a new
     // FR piece replaces a non-FR one, not a worn FR piece (tie: the listed order, second slot first). 30: nr/sr: their school.
     std::vector<uint8> slots(std::begin(s_fireSwapSlots), std::end(s_fireSwapSlots));
+    // 2026-11-19 22:4x (user NR soak sets): a listed ring/trinket names the worn item it replaces; that slot of the pair first.
+    std::set<uint32> replaceFirst;
+    for (auto const& piece : resistFill)
+        if (piece.replaces)
+            replaceFirst.insert(piece.replaces);
     for (size_t i = 0; i + 1 < slots.size(); ++i)
         if ((slots[i] == EQUIPMENT_SLOT_FINGER2 || slots[i] == EQUIPMENT_SLOT_TRINKET2))
         {
             Item const* pFirst = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i]);
             Item const* pSecond = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slots[i + 1]);
-            if ((pFirst ? GetItemResistance(pFirst, school) : 0) > (pSecond ? GetItemResistance(pSecond, school) : 0))
+            bool const firstNamed = pFirst && replaceFirst.count(pFirst->GetEntry());
+            bool const secondNamed = pSecond && replaceFirst.count(pSecond->GetEntry());
+            if (secondNamed && !firstNamed)
+                std::swap(slots[i], slots[i + 1]);
+            else if (!firstNamed && (pFirst ? GetItemResistance(pFirst, school) : 0) > (pSecond ? GetItemResistance(pSecond, school) : 0))
                 std::swap(slots[i], slots[i + 1]);
         }
     for (uint8 slot : slots)
@@ -12684,6 +12999,23 @@ void PartyBotAI::ResetBossOrders(char const* why)
 {
     m_prepareHold = false;
     m_twinsPullJob = false; // 2026-11-19 Twin Emperors: a wipe ends the pull walk (no new pull before boss go)
+    m_twinsPullPriest = false; // 2026-11-20: and the pull catch
+    m_twinsPullHealer = false; // 2026-11-20 10:4x: and the pull's pocket healer / the warrior's threat build
+    m_twinsPullHealerMs = 0;
+    m_twinsPullBackMs = 0;
+    m_twinsPullMeleeMs = 0;
+    m_twinsPullBackTeleport = false;
+    m_twinsHoldBackDone = false;
+    m_twinsBackPaused = false;
+    m_twinsCatchPains = 0;
+    m_twinsPainPending = false;
+    m_twinsRunBack = false;
+    m_twinsRunBackDone = false;
+    m_twinsFireStay = false;
+    m_twinsSafeWalkMs = 0;
+    m_twinsCatchMember = false;
+    m_twinsCatchDist = 0.0f;
+    SetTwinsCatch(m_leaderGuid, -1, -1);
     m_twinsDrag = false;
     EndSpotPull(why, true);
     ReleaseOffTankHold(why);
@@ -13425,6 +13757,12 @@ bool PartyBotAI::IsLeashTargetNear() const
     }
     else if (m_role == ROLE_MELEE_DPS && IsGatherPhase())
         leash = PB_NEF_MELEE_LEASH;
+    // 2026-11-19 23:5x (user: "some melee just stay behind, shoot sometimes"; their wait spot is 15 yd from the boss spot for Arcane
+    // Burst, Vek'nilash stands a few yd off it, 15 yd of leash was too short): Twins melee step out up to 24 yd.
+    // 2026-11-21 (user: "some melee stand and shoot while other run in"; fight 08:20:03: a rogue shot 27 s from spot melee_a, Vek'nilash
+    // stood beyond 24 yd: warrior A on boss_a 15 yd from the spot, his centre up to ~7 yd beyond it): 32 yd.
+    else if (m_role == ROLE_MELEE_DPS && IsTwinsPlan())
+        leash = 32.0f;
     // 2026-11-18 15:3x (Nefarian try 3: drakes on the side's raid 20-35 yd from the side tank spot were only shot at, Taunt
     // needs melee reach): phase 1 of a sides plan, a side tank nothing hits fetches its side's add up to PB_NEF_SIDE_TANK_LEASH
     // from its spot (the add then follows it back to the spot). A tank with enemies on it stays (they would follow it).
@@ -14079,6 +14417,11 @@ bool PartyBotAI::UpdateThreatCap()
     // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
     // hitting while the boss killed the ranged and the tanks ran him back).
     bool bossLoose = GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE || !pBoss->CanReachWithMeleeAutoAttack(pHolder);
+    // 2026-11-19 23:4x (test 23:41: casters held back "tank not in melee yet" while Vek'lor was on his warlock tank at 17 yd): the
+    // twins caster emperor is held by a warlock seat at range.
+    if (bossLoose && IsTwinsPlan() && pBoss->GetEntry() == m_planCache.twinsCaster && pHolder && pHolder->IsPlayer() &&
+        IsTwinsWarlockSeat(GetTwinsSeat(pHolder->ToPlayer())))
+        bossLoose = false;
     // 2026-11-17 (user Chromaggus: "DPS pause during Time Lapse until the MT has him back"): on hidecast plans damage dealers
     // also hold while a live MT is not the one he attacks.
     if (!bossLoose && !GetBossExtras(m_leaderGuid).hideCastSpells.empty())
@@ -14675,7 +15018,9 @@ void PartyBotAI::UpdateMeleeLeash()
         RefreshPlanCache();
         badSide = m_planCache.fearSpell && (sideAngle < PB_NEF_FRONT_HALF || sideAngle > PB_NEF_REAR_FROM);
     }
-    if ((me->CanReachWithMeleeAutoAttack(pVictim) && !badSide) ||
+    bool const twinsRear = m_role == ROLE_MELEE_DPS && pVictim->GetVictim() && pVictim->GetVictim() != me && pVictim->IsCreature() &&
+        IsTwinsPlan() && sideAngle < PB_TWINS_MELEE_REAR;
+    if ((me->CanReachWithMeleeAutoAttack(pVictim) && !badSide && !twinsRear) ||
        (me->IsMoving() && me->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE))
         return;
     // 23a: step straight in from the own place toward the target, only just into melee reach (no chase
@@ -14709,6 +15054,36 @@ void PartyBotAI::UpdateMeleeLeash()
     }
     else
         m_nefSideLogged = false;
+    // 2026-11-21 (user: "Melee dps ... Always go for rear of the target, to avoid Dodges and cleaves"; teleports: side b melee stood in
+    // Vek'nilash's front): Twins melee on a target that hits someone else stand behind it (behind = more than PB_TWINS_MELEE_REAR off
+    // its facing; no parry / block from behind); the point straight behind, else up to 60 deg to either side (floor, sight).
+    if (twinsRear)
+    {
+        bool placed = false;
+        for (float deg : { 0.0f, 30.0f, -30.0f, 60.0f, -60.0f })
+        {
+            float const a = pVictim->GetOrientation() + M_PI_F + deg * M_PI_F / 180.0f;
+            float const px = pVictim->GetPositionX() + reach * std::cos(a), py = pVictim->GetPositionY() + reach * std::sin(a);
+            float const pz = me->GetMap()->GetHeight(px, py, pVictim->GetPositionZ() + 3.0f);
+            if (pz <= INVALID_HEIGHT || std::fabs(pz - pVictim->GetPositionZ()) > 3.0f ||
+                !pVictim->IsWithinLOS(px, py, pz + 1.0f))
+                continue;
+            x = px;
+            y = py;
+            placed = true;
+            break;
+        }
+        if (placed && me->GetDistance2d(x, y) < 1.5f)
+            return;
+        if (placed && !m_twinsRearLogged)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: %.0f deg off %s's facing, steps behind him", me->GetName(),
+                sideAngle * 180.0f / M_PI_F, GetLogName(pVictim).c_str());
+            m_twinsRearLogged = true;
+        }
+    }
+    else
+        m_twinsRearLogged = false;
     float z = me->GetMap()->GetHeight(x, y, pVictim->GetPositionZ() + 3.0f);
     if (z <= INVALID_HEIGHT)
         z = pVictim->GetPositionZ();
@@ -18629,11 +19004,12 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
                 return;
         }
 
+        // 2026-11-21 (user: "use the intended purpose on new pet"): never the Imp (its Blood Pact) or the felhunter (plan dispel line).
         if (m_spells.warlock.pDemonicSacrifice)
         {
             if (Pet* pPet = me->GetPet())
             {
-                if (pPet->IsAlive() &&
+                if (pPet->IsAlive() && pPet->GetEntry() != PB_NPC_IMP && pPet->GetEntry() != PB_NPC_FELHUNTER &&
                     CanTryToCastSpell(pPet, m_spells.warlock.pDemonicSacrifice))
                 {
                     if (DoCastSpell(pPet, m_spells.warlock.pDemonicSacrifice) == SPELL_CAST_OK)
@@ -22011,15 +22387,50 @@ bool PartyBotAI::UpdateGatherAdds()
 #define PB_TWINS_BUG_SCORPION 15317
 #define PB_TWINS_EXPLODE_RADIUS 15.0f         // Explode (26059) radius
 #define PB_TWINS_EXPLODE_DELAY_MS 3000        // Explode Bug's first periodic tick
+#define PB_TWINS_BURST_RANGE 10.0f            // Vek'lor casts Arcane Burst (568, 10 yd) when a player is this close (+ both bounding radii)
+#define PB_TWINS_BURST_SAFE 14.0f             // a walking warlock seat keeps this far from Vek'lor (burst 10 + radii 1.9 + 2)
+#define PB_TWINS_CATCH_WARLOCK_YD 28.0f       // pull catch: the warlock stands this far from Vek'lor (Searing Pain reach)
+#define PB_TWINS_CATCH_WAIT_YD 34.0f          // pull catch: the warrior waits this far before the pull ..
+#define PB_TWINS_CATCH_GUARD_YD 15.0f         // .. and this far in the fight (nearest player, outside Arcane Burst)
+#define PB_TWINS_CATCH_PRIEST_YD 38.0f        // pull catch: the priest stands this far (10 yd behind the warlock)
+#define PB_TWINS_CATCH_LOW 7.5f               // before the pull: more than this below him (his aggro needs height <= 7)
+#define PB_TWINS_CATCH_SAFE_YD 55.0f          // before the pull: this far from him (his aggro: 50 yd, height <= 7 after body size)
 #define PB_TWINS_SEARCH 250.0f                // emperors looked for within this
 #define PB_TWINS_VIEW_MS 1000                 // emperor search cached this long
 #define PB_TWINS_HELD_MS 3000                 // melee in: Vek'nilash on a warrior seat this long ..
 #define PB_TWINS_HELD_THREAT 1.5f             // .. or that warrior has 1.5x the next threat on him
 #define PB_TWINS_FOCUS_HEALERS 3              // healers per side that focus the warrior holding Vek'lor after a teleport
+#define PB_TWINS_KEEP_HEALERS 2               // healers that stay on each side; the others stand on Vek'lor's side
+#define PB_TWINS_HEAL_SIDE_MS 500             // healer side cached this long
 #define PB_TWINS_FOCUS_THREAT_STOP 3300.0f    // a focus healer with this much threat on Vek'lor hands over (he switches at 3900)
 #define PB_TWINS_PRETOP_MS 3000               // before the teleport: the focus healers top up the warrior on Vek'nilash
 #define PB_TWINS_BUG_REACH 36.0f              // hunters / mages take bugs within this
-#define PB_TWINS_SIDE_SWITCH 25.0f            // Vek'nilash this close to the other boss spot = he teleported there
+#define PB_TWINS_BUG_GUARD 35.0f              // backup tanks take Mutated bugs this close to spot center
+#define PB_TWINS_BUG_FAR 150.0f               // the backup warrior also takes Mutated bugs outside every guard zone within this
+#define PB_TWINS_BUG_GUARD_STAIRS 30.0f      // a spare tank on a stair takes Mutated bugs this close to its stair
+#define PB_TWINS_SHADOW_BOLT 26006            // Vek'lor's Shadow Bolt
+#define PB_TWINS_PAIN_REACH 33.0f             // a warlock tank casts Searing Pain from this far (30 yd + Destructive Reach 20%)
+#define PB_TWINS_LOR_PLACED 6.0f              // Vek'lor this close to his boss spot = placed
+#define PB_TWINS_MANA_GAP 20.0f               // a healer this many mana points below its side's fullest healer saves mana ..
+#define PB_TWINS_SPARE_HEALTH 60.0f           // .. and heals tanks only below this health (the fuller healers take the rest) ..
+#define PB_TWINS_SPARE_ANY_HEALTH 40.0f       // .. and anyone else only below this health
+#define PB_TWINS_PULL_THREAT 1200.0f         // the pulling warrior fights Vek'nilash until this much threat ..
+#define PB_TWINS_PULL_MELEE_MS 5000           // .. or this long in melee, then walks back to its boss spot
+#define PB_TWINS_BACK_PAUSE_HP 50.0f          // walking back with Vek'nilash behind it: below this health it stops and faces him ..
+#define PB_TWINS_BACK_RESUME_HP 80.0f         // .. until healed to this, then walks on
+#define PB_TWINS_AFTER_TELE_MS 3000           // warrior seats dodge nothing this long after a teleport (nearest player = 3000 threat)
+#define PB_TWINS_CATCH_PAINS 3               // the pull catch warlock casts this many Searing Pains, then runs back to its spot
+#define PB_TWINS_PRIEST_FOLLOW_YD 25.0f       // the pull priest walks to this far from the warlock only when it is out of heal reach
+#define PB_TWINS_POCKET_STOP_HP 80.0f        // the pull priest stops walking and heals the warlock / guard below this health
+#define PB_TWINS_LOCK_KEEP 20.0f              // a warlock seat never lets Vek'lor nearer than this (centres; Burst 10 + radii ~14)
+#define PB_TWINS_LOCK_MIN 18.0f             // a warlock seat Vek'lor attacks stands at least this far from him (centres; Burst 10 + radii)
+#define PB_TWINS_LOCK_MAX 30.0f               // .. and at most this far (Searing Pain reach 33 incl. both radii)
+#define PB_TWINS_LOCK_STAND 24.0f             // .. its stand when its spot is outside that ring
+#define PB_TWINS_TELE_CLOSE_YD 3.0f          // before a teleport the waiting warrior stands this close to Vek'lor (nearest player)
+#define PB_TWINS_HOLD_FAR_YD 25.0f          // Vek'nilash lands on a warrior seat farther than this from its boss spot = fight first
+                                              // (war_wait_x is 5-15 yd from boss_x: normal teleports never count)
+#define PB_TWINS_POCKET_YD 20.0f              // the pull's pocket healer walks this far behind the pulling warrior (seen from him)
+#define PB_TWINS_POCKET_MS 45000              // .. at most this long (fight 5 s + walk back ~10 s + low-health pauses)
 static std::mutex s_twinsHeldMutex;
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_twinsHeld; // emperor -> (victim, since)
 
@@ -22055,6 +22466,60 @@ int8 PartyBotAI::GetTwinsSideOf(WorldObject const* pObj) const
     return TwinsSideOfPoint(GetSpots(m_leaderGuid, me->GetMapId()), pObj->GetPositionX(), pObj->GetPositionY());
 }
 
+// 2026-11-19 23:4x (test 23:40: Vek'lor stood ~17 yd from his warlock, not on boss_a; at the teleport Vek'nilash landed there, more
+// than 25 yd from boss_a, so no bot saw the swap and every job stayed on the old sides; wipe): a teleport = Vek'nilash jumps more
+// than PB_TWINS_JUMP_YD faster than anyone walks. One side per fight for every bot and the fight report (shared, by his guid);
+// before the fight his side is the boss spot nearest to him.
+#define PB_TWINS_JUMP_YD 30.0f
+#define PB_TWINS_JUMP_SPEED 15.0f             // yd/s: faster than any walk = teleport
+struct PartyBotTwinsSideState
+{
+    int8 side = -1;
+    float x = 0.0f, y = 0.0f;
+    uint32 ms = 0;
+    bool fight = false;
+    uint32 flipMs = 0; // 2026-11-21: when the side last flipped (a teleport)
+};
+static std::mutex s_twinsSideMutex;
+static std::map<ObjectGuid, PartyBotTwinsSideState> s_twinsSides;
+
+uint32 PartyBotAI::GetTwinsFlipMs(ObjectGuid const& meleeGuid)
+{
+    std::lock_guard<std::mutex> lock(s_twinsSideMutex);
+    auto const itr = s_twinsSides.find(meleeGuid);
+    return itr == s_twinsSides.end() ? 0 : itr->second.flipMs;
+}
+
+int8 PartyBotAI::UpdateTwinsMeleeSide(Creature const* pMelee, Creature const* pCaster, std::vector<PartyBotSpot> const& spots, bool fight)
+{
+    if (!pMelee)
+        return pCaster ? int8(1 - TwinsSideOfPoint(spots, pCaster->GetPositionX(), pCaster->GetPositionY())) : int8(-1);
+    int8 const nearest = TwinsSideOfPoint(spots, pMelee->GetPositionX(), pMelee->GetPositionY());
+    uint32 const now = WorldTimer::getMSTime();
+    std::lock_guard<std::mutex> lock(s_twinsSideMutex);
+    PartyBotTwinsSideState& state = s_twinsSides[pMelee->GetObjectGuid()];
+    if (!fight || !state.fight || state.side < 0)
+        state.side = nearest;
+    else
+    {
+        float const moved = std::sqrt((pMelee->GetPositionX() - state.x) * (pMelee->GetPositionX() - state.x) +
+            (pMelee->GetPositionY() - state.y) * (pMelee->GetPositionY() - state.y));
+        float const seconds = std::max(0.05f, WorldTimer::getMSTimeDiff(state.ms, now) / 1000.0f);
+        if (moved > PB_TWINS_JUMP_YD && moved / seconds > PB_TWINS_JUMP_SPEED)
+        {
+            state.side = int8(1 - state.side);
+            state.flipMs = now ? now : 1;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s teleported (%.0f yd in %.1f s): now on side %c, Vek'lor on side %c",
+                pMelee->GetName(), moved, seconds, state.side ? 'b' : 'a', state.side ? 'a' : 'b');
+        }
+    }
+    state.x = pMelee->GetPositionX();
+    state.y = pMelee->GetPositionY();
+    state.ms = now;
+    state.fight = fight;
+    return state.side;
+}
+
 bool PartyBotAI::GetTwinsView(TwinsView& view) const
 {
     if (!IsTwinsPlan() || !me->IsInWorld())
@@ -22081,27 +22546,17 @@ bool PartyBotAI::GetTwinsView(TwinsView& view) const
     if (!pSpotA || !pSpotB)
         return false; // spots boss_a / boss_b not saved
     view.fight = (view.pMelee && view.pMelee->IsInCombat()) || (view.pCaster && view.pCaster->IsInCombat());
-    // Sides: they always swap, so Vek'lor is on the other side of Vek'nilash. Vek'nilash changes sides only when he stands within
-    // PB_TWINS_SIDE_SWITCH of the other boss spot (a teleport lands him there); walking across the middle (pull, a drag) does not.
-    if (!view.fight || m_twinsMeleeSide < 0)
-    {
-        if (view.pMelee)
-            m_twinsMeleeSide = TwinsSideOfPoint(spots, view.pMelee->GetPositionX(), view.pMelee->GetPositionY());
-        else
-            m_twinsMeleeSide = 1 - TwinsSideOfPoint(spots, view.pCaster->GetPositionX(), view.pCaster->GetPositionY());
-    }
-    else if (view.pMelee)
-    {
-        PartyBotSpot const* pOther = m_twinsMeleeSide ? pSpotA : pSpotB;
-        if (view.pMelee->GetDistance(pOther->x, pOther->y, pOther->z, SizeFactor::None) <= PB_TWINS_SIDE_SWITCH)
-            m_twinsMeleeSide = 1 - m_twinsMeleeSide;
-    }
-    view.meleeSide = m_twinsMeleeSide;
-    view.casterSide = int8(1 - m_twinsMeleeSide);
+    // Sides: they always swap, so Vek'lor is on the other side of Vek'nilash; one shared side per fight (UpdateTwinsMeleeSide).
+    view.meleeSide = UpdateTwinsMeleeSide(view.pMelee, view.pCaster, spots, view.fight);
+    view.casterSide = int8(1 - view.meleeSide);
     view.teleportLeftMs = view.pCaster && view.pCaster->IsInCombat() && view.pCaster->AI() ?
         view.pCaster->AI()->GetData(PB_TWINS_DATA_TELEPORT_MS) : 0;
     view.ahead = ex.twinsAhead;
     view.preTeleport = view.fight && view.teleportLeftMs && view.teleportLeftMs <= uint32(ex.twinsAhead) * IN_MILLISECONDS;
+    // 2026-11-21 07:5x (fight 07:43: warrior B stepped out of Arcane Burst the moment Vek'lor landed on it, the pull's druid was then the
+    // nearest player and got his 3000 threat, dead): PB_TWINS_AFTER_TELE_MS after a teleport warrior seats dodge nothing.
+    uint32 const flipMs = view.pMelee ? GetTwinsFlipMs(view.pMelee->GetObjectGuid()) : 0;
+    view.justTeleported = view.fight && flipMs && WorldTimer::getMSTimeDiff(flipMs, now) < PB_TWINS_AFTER_TELE_MS;
     return true;
 }
 
@@ -22154,10 +22609,72 @@ Player* PartyBotAI::GetTwinsSeatHolder(uint8 seat) const
     return pBase;
 }
 
+// 2026-11-20 (user approved A; fight 00:52: the warlock tanks died 9-15 s after taking Vek'lor, only their side's ~3 healers reached
+// them, the other side's stood 65-76 yd away): PB_TWINS_KEEP_HEALERS keepers per side stay there (the first living healers by
+// number of that side: odd numbers side a, even side b; a dead keeper's place goes to the next one); every other healer stands on
+// Vek'lor's side and walks over after each teleport (the side flips when the teleport is seen). Cached PB_TWINS_HEAL_SIDE_MS.
+// 2026-11-20 08:0x (user: "they need to have 50/50 on the stairs. whatever healer is best for each lock and warr tank"): with spots
+// stairs_a and stairs_b saved the healers split 50/50 (odd numbers side a, even side b) on them and stay (no following).
+bool PartyBotAI::HasTwinsStairs() const
+{
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    return FindSpot(spots, "stairs_a") && FindSpot(spots, "stairs_b");
+}
+
 int8 PartyBotAI::GetTwinsHealSide() const
 {
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_twinsHealSideMs && WorldTimer::getMSTimeDiff(m_twinsHealSideMs, now) < PB_TWINS_HEAL_SIDE_MS)
+        return m_twinsHealSide;
+    m_twinsHealSideMs = now ? now : 1;
     uint32 const number = GetRoleNumber();
-    return number ? int8((number - 1) % 2) : -1;
+    if (!number)
+        return m_twinsHealSide = -1;
+    if (HasTwinsStairs())
+        return m_twinsHealSide = int8((number - 1) % 2);
+    std::vector<std::pair<Player*, uint32>> healers;
+    GetTwinsHealers(healers);
+    TwinsView view;
+    int8 const casterSide = GetTwinsView(view) && view.fight && view.meleeSide >= 0 ? view.casterSide : int8(-1);
+    bool keeper = false;
+    int8 const side = GetTwinsHealSideOf(number, healers, casterSide, &keeper);
+    if (int8(keeper) != m_twinsHealKeeper)
+    {
+        m_twinsHealKeeper = int8(keeper);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (healer %u): %s", me->GetName(), number, keeper ?
+            ((number - 1) % 2 ? "keeper of side b" : "keeper of side a") : "follows Vek'lor's side");
+    }
+    return m_twinsHealSide = side;
+}
+
+void PartyBotAI::GetTwinsHealers(std::vector<std::pair<Player*, uint32>>& healers) const
+{
+    healers.clear();
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->IsInMap(me))
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_role == ROLE_HEALER)
+                            if (uint32 const number = pAI->GetRoleNumber())
+                                healers.push_back({ pMember, number });
+}
+
+// Side of healer <number>: a keeper (fewer than PB_TWINS_KEEP_HEALERS living healers of its parity with a lower number) stays on its
+// parity's side; the others are on casterSide (Vek'lor's side; -1 before the fight = their parity's side).
+int8 PartyBotAI::GetTwinsHealSideOf(uint32 number, std::vector<std::pair<Player*, uint32>> const& healers, int8 casterSide, bool* pKeeper)
+{
+    if (!number)
+        return -1;
+    int8 const parity = int8((number - 1) % 2);
+    uint32 before = 0;
+    for (auto const& healer : healers)
+        if (healer.second < number && int8((healer.second - 1) % 2) == parity)
+            ++before;
+    bool const keeper = before < PB_TWINS_KEEP_HEALERS;
+    if (pKeeper)
+        *pKeeper = keeper;
+    return keeper || casterSide < 0 ? parity : casterSide;
 }
 
 std::string PartyBotAI::GetTwinsSpotName() const
@@ -22182,8 +22699,27 @@ std::string PartyBotAI::GetTwinsSpotName() const
         return spot(view.meleeSide == seatSide ? "boss_" : "war_wait_", seatSide);
     if (IsTwinsWarlockSeat(seat))
         return spot("wl_", seatSide);
-    if (seat != PB_TANK_SLOT_NONE || m_role == ROLE_TANK || m_role == ROLE_HEALER || me->GetClass() == CLASS_HUNTER)
-        return "center"; // backups, spare tanks, healers, hunters
+    // 2026-11-20 00:0x (fight 23:51: the healers on spot center stood 38-46 yd from the tanks, heal reach 40): healers stand on their
+    // side's healer spot heal_a / heal_b when the plan computes it, else on center.
+    if (m_role == ROLE_HEALER)
+    {
+        int8 const healSide = GetTwinsHealSide();
+        if (healSide >= 0 && HasTwinsStairs())
+            return spot("stairs_", healSide); // 2026-11-20 user: healers 50/50 on the stairs
+        if (healSide >= 0 && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), healSide ? "heal_b" : "heal_a"))
+            return spot("heal_", healSide);
+        return "center";
+    }
+    // 2026-11-20 08:4x (user: "tanks are not in good position to take bugs away from healers"; the healers moved to the stairs, the
+    // bug guard watched only spot center): with stairs the spare warrior tanks OT6 / OT7 stand on stairs_a / stairs_b.
+    if (m_role == ROLE_TANK && HasTwinsStairs())
+    {
+        uint8 const slot = GetSlotOf(GetTankSlots(), me);
+        if (slot == PB_TANK_SLOT_OT1 + 5 || slot == PB_TANK_SLOT_OT1 + 6)
+            return spot("stairs_", slot == PB_TANK_SLOT_OT1 + 5 ? 0 : 1);
+    }
+    if (seat != PB_TANK_SLOT_NONE || m_role == ROLE_TANK || me->GetClass() == CLASS_HUNTER)
+        return "center"; // backups, spare tanks, hunters
     if (m_role == ROLE_MELEE_DPS)
         return spot("melee_", view.preTeleport ? view.casterSide : view.meleeSide); // before the teleport: where Vek'nilash lands
     if (m_role == ROLE_RANGE_DPS)
@@ -22256,6 +22792,9 @@ char const* PartyBotAI::GetTwinsForbidReason(Unit const* pTarget) const
             return nullptr;
         if (!caster)
             return "Vek'lor: casters and warlock tanks only";
+        int8 catchSide = -1;
+        if (GetTwinsCatch(view, catchSide))
+            return "pull: Vek'lor is held at his platform until the first teleport";
         if (view.preTeleport)
             return "teleport soon: casters change sides";
         return IsTwinsEmperorHeld(view, pCreature) ? nullptr : "Vek'lor not on a warlock tank yet";
@@ -22330,6 +22869,27 @@ void PartyBotAI::AddTwinsDangers(std::vector<PartyBotGroundDanger>& dangers) con
                         PB_TWINS_EXPLODE_RADIUS + pBug->GetObjectBoundingRadius(), uint32(left), "Explode Bug", true });
                 }
     }
+    // 2026-11-20 (user: "tank stands inside aoe"; fight 00:33: Arcane Burst 78.6k on warrior A, 47.8k on the backup warrior, warrior B
+    // killed by it): the warrior seat off Vek'nilash waits on war_wait_x 9 yd from Vek'lor (he stands ~3 yd off boss_x toward
+    // center) = inside his Arcane Burst. Warrior seats off duty step out of it like ground fire (approved D) and wait beside their
+    // spot; <ahead> s before the teleport it ends, they go back on war_wait (nearest player = Vek'nilash's 3000 threat).
+    // 2026-11-20 01:1x (user: "Yes, add it"; fight 00:52: in the pull Vek'lor walked past spot heal_a and his Arcane Burst killed a
+    // healer there; with 9 healers on Vek'lor's side): healers step out of it too, always (no teleport exception).
+    // 2026-11-20 01:2x (fight 01:14: Vek'lor walked through spot caster_a, his Arcane Burst killed 3 mages standing there): ranged
+    // damage dealers (mages, hunters, damage warlocks) too; never the warlock seats (they hold him).
+    uint8 const seat = GetTwinsSeat(me);
+    bool const warrior = IsTwinsWarriorSeat(seat);
+    if (!warrior && m_role != ROLE_HEALER && !(m_role == ROLE_RANGE_DPS && !IsTwinsWarlockSeat(seat)))
+        return;
+    TwinsView view;
+    if (!GetTwinsView(view) || !view.fight || !view.pCaster || !view.pCaster->IsInCombat())
+        return;
+    if (warrior && (view.preTeleport || view.justTeleported || view.meleeSide == GetTwinsSeatSide(seat)))
+        return;
+    uint32 const aheadMs = warrior ? uint32(view.ahead) * IN_MILLISECONDS : 0;
+    Creature const* pLor = view.pCaster;
+    dangers.push_back({ pLor->GetPositionX(), pLor->GetPositionY(), pLor->GetPositionZ(), PB_TWINS_BURST_RANGE + pLor->GetObjectBoundingRadius(),
+        view.teleportLeftMs > aheadMs ? view.teleportLeftMs - aheadMs : 0, "Arcane Burst", false });
 }
 
 // Warrior seat: Vek'nilash on its side = tank him on spot boss_x (brought back when he is on someone else; white hits only in
@@ -22354,11 +22914,102 @@ bool PartyBotAI::UpdateTwinsWarrior(TwinsView const& view, uint8 seat)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): %s is on %s, goes to get him back (%.1f yd)", me->GetName(),
                     side ? 'B' : 'A', pNil->GetName(), pHis->GetName(), me->GetDistance(pNil, SizeFactor::None));
             }
+            if (TryTwinsWarriorRush(pNil))
+                return true;
             if (!me->CanReachWithMeleeAutoAttack(pNil) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
                 me->GetMotionMaster()->MoveChase(pNil, 1.0f, 0.0f);
             if (!me->IsNonMeleeSpellCasted(false))
                 UpdateInCombatAI_Warrior();
             return true;
+        }
+        // 2026-11-20 12:2x (user: "why did you not do same thing for Tank B when getting teleported?!"; fight 12:17: teleport 1 put
+        // Vek'nilash on warrior A 53 yd from boss_a, it ran there at once = every hit from behind (no block / parry), no healer, dead
+        // +7 s; user 12:2x: "i only asked for when tele that the tank runs and makes threat"): he lands on this warrior more than
+        // PB_TWINS_HOLD_FAR_YD from its boss spot -> same as the pull: it fights him facing him PB_TWINS_PULL_MELEE_MS, then walks back;
+        // once per hold.
+        if (pHis == me && !m_twinsPullBackMs && !m_twinsHoldBackDone && m_holdPosition &&
+            me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TWINS_HOLD_FAR_YD)
+        {
+            uint32 const now = WorldTimer::getMSTime();
+            m_twinsPullBackMs = now ? now : 1;
+            m_twinsPullMeleeMs = 0;
+            m_twinsPullBackTeleport = true;
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): %s is on it %.1f yd from spot boss_%c: fights him %.0f s, then walks back",
+                me->GetName(), side ? 'B' : 'A', pNil->GetName(), me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None),
+                side ? 'b' : 'a', PB_TWINS_PULL_MELEE_MS / 1000.0f);
+        }
+        // 2026-11-20 10:4x: the pull's threat build (see UpdateTwins): fight him, then back to the boss spot (after a teleport: the
+        // melee time only, his 3000 threat is there already).
+        if (m_twinsPullBackMs && pHis == me)
+        {
+            uint32 const now = WorldTimer::getMSTime();
+            bool const inReach = me->CanReachWithMeleeAutoAttack(pNil);
+            if (inReach && !m_twinsPullMeleeMs)
+                m_twinsPullMeleeMs = now ? now : 1;
+            float const threat = pNil->GetThreatManager().getThreat(me);
+            uint32 const melee = m_twinsPullMeleeMs ? WorldTimer::getMSTimeDiff(m_twinsPullMeleeMs, now) : 0;
+            bool const threatDone = !m_twinsPullBackTeleport && threat >= PB_TWINS_PULL_THREAT;
+            if (!threatDone && melee < PB_TWINS_PULL_MELEE_MS && WorldTimer::getMSTimeDiff(m_twinsPullBackMs, now) < 15000)
+            {
+                if (!inReach && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                    me->GetMotionMaster()->MoveChase(pNil, 1.0f, 0.0f);
+                if (!me->IsNonMeleeSpellCasted(false))
+                    UpdateInCombatAI_Warrior();
+                return true;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): pull: %.0f threat on %s after %.1f s in melee, walks back to spot "
+                "boss_%c, he follows", me->GetName(), side ? 'B' : 'A', threat, pNil->GetName(), melee / 1000.0f, side ? 'b' : 'a');
+            m_twinsPullBackMs = 0;
+            m_twinsPullMeleeMs = 0;
+            m_twinsPullBackTeleport = false;
+            m_twinsHoldBackDone = true; // its walk back is not a new "far from the spot" hold
+            m_twinsBackPaused = false;
+            m_twinsDrag = false;
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle(); // an empty motion stack fails MotionMaster.cpp:181 (crash 10:46)
+            GoToRoleSpot();
+        }
+        // 2026-11-20 12:4x (user: "Eliminate all risks"): walking back with him behind it (no block / parry from behind), below
+        // PB_TWINS_BACK_PAUSE_HP% it stops and fights him facing him until PB_TWINS_BACK_RESUME_HP%, then walks on (pull and teleport).
+        if (pHis == me && m_twinsHoldBackDone && m_holdPosition && me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > 5.0f)
+        {
+            float const hp = me->GetHealthPercent();
+            if (!m_twinsBackPaused && hp < PB_TWINS_BACK_PAUSE_HP)
+            {
+                m_twinsBackPaused = true;
+                me->StopMoving();
+                me->GetMotionMaster()->Clear(false, true);
+                me->GetMotionMaster()->MoveIdle();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): walk back paused at %.0f%%: fights %s facing him until %.0f%%",
+                    me->GetName(), side ? 'B' : 'A', hp, pNil->GetName(), PB_TWINS_BACK_RESUME_HP);
+            }
+            if (m_twinsBackPaused)
+            {
+                if (hp < PB_TWINS_BACK_RESUME_HP)
+                {
+                    if (!me->CanReachWithMeleeAutoAttack(pNil) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                        me->GetMotionMaster()->MoveChase(pNil, 1.0f, 0.0f);
+                    if (!me->IsNonMeleeSpellCasted(false))
+                        UpdateInCombatAI_Warrior();
+                    return true;
+                }
+                m_twinsBackPaused = false;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): health %.0f%%, walks on to spot boss_%c", me->GetName(),
+                    side ? 'B' : 'A', hp, side ? 'b' : 'a');
+                me->GetMotionMaster()->Clear(false, true);
+                me->GetMotionMaster()->MoveIdle();
+                GoToRoleSpot();
+            }
+        }
+        // 2026-11-19 23:2x: the pull walk (or a drag) ended with him on this warrior: back to its boss spot, he follows.
+        if (pHis == me && !m_twinsDrag && me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): %s attacks it, brings him to spot boss_%c (%.1f yd)",
+                me->GetName(), side ? 'B' : 'A', pNil->GetName(), side ? 'b' : 'a', me->GetDistance(pNil, SizeFactor::None));
+            GoToRoleSpot();
         }
         if (m_twinsDrag && pHis == me)
         {
@@ -22375,24 +23026,664 @@ bool PartyBotAI::UpdateTwinsWarrior(TwinsView const& view, uint8 seat)
             UpdateInCombatAI_Warrior();
         return true;
     }
+    // 2026-11-20 00:0x (fight 23:51: the waiting warrior fought bugs near Vek'lor - 266 Heroic Strikes - and died to Arcane Burst
+    // twice): the waiting warrior only stands on war_wait_x (bugs are the backup tanks', hunters' and mages' job).
     m_twinsDrag = false;
-    if (me->GetVictim() && me->GetVictim() == pNil)
+    m_twinsPullBackMs = 0;
+    m_twinsPullMeleeMs = 0;
+    m_twinsPullBackTeleport = false;
+    m_twinsHoldBackDone = false; // Vek'nilash left: the next hold may start far from the spot again
+    m_twinsBackPaused = false;
+    if (me->GetVictim())
         me->AttackStop(true);
-    Unit* pBug = nullptr;
-    for (Unit* pAttacker : me->GetAttackers())
-        if (pAttacker->IsAlive() && pAttacker->GetTypeId() == TYPEID_UNIT && IsTwinsBugEntry(pAttacker->GetEntry()))
-            pBug = pAttacker;
-    if (pBug)
+    // 2026-11-21 07:2x (fight 07:20: teleport 1 gave Vek'nilash's 3000 threat to warlock A, 12.7 yd from Vek'lor, warrior A waited on
+    // war_wait farther away, warlock A died; boss_twinemperors.cpp: the nearest player at the first update after the teleport gets it):
+    // in the last <ahead> s the waiting warrior stands PB_TWINS_TELE_CLOSE_YD from Vek'lor (no hits: he is immune to physical) = always
+    // the nearest player, every teleport.
+    if (view.preTeleport && view.pCaster && view.pCaster->IsAlive())
     {
-        if (me->GetVictim() != pBug)
-            me->Attack(pBug, true);
-        if (!me->IsNonMeleeSpellCasted(false))
-            UpdateInCombatAI_Warrior();
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (me->GetDistance(view.pCaster, SizeFactor::BoundingRadius) > PB_TWINS_TELE_CLOSE_YD + 1.5f && !me->IsMoving())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): teleport in %.1f s, stands %.0f yd from %s (%.1f yd now) = nearest player",
+                me->GetName(), side ? 'B' : 'A', view.teleportLeftMs / 1000.0f, PB_TWINS_TELE_CLOSE_YD, view.pCaster->GetName(),
+                me->GetDistance(view.pCaster, SizeFactor::None));
+            MoveNextToTwinsCaster(view.pCaster); // a point walk: never follows him through the teleport
+        }
+        return true;
     }
-    else if (me->GetVictim())
-        me->AttackStop(true);
+    // 2026-11-20 08:0x: in the last <ahead> s straight onto war_wait, even with ground fire on it (it must be the nearest player).
+    if (view.preTeleport && m_holdPosition)
+    {
+        if (!me->IsMoving() && me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > 1.5f)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warrior %c): teleport in %.1f s, back on war_wait (%.1f yd), no dodging",
+                me->GetName(), side ? 'B' : 'A', view.teleportLeftMs / 1000.0f, me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+            me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, PathMoveFlags(m_holdX, m_holdY, m_holdZ));
+        }
+        return true;
+    }
     if (m_holdPosition && !me->IsMoving())
         ReturnToHoldSpot();
+    return true;
+}
+
+// 2026-11-20 pull catch (user 07:4x: "should lock get a healer for his pull so the lock can get a head start ... he runs over to his
+// lil bro"; "not make tank lazy"; "the warrior tank near lock should stay out of his arcane explosion but always ready to pick up
+// when tele"). Tests 01:26 / 07:34: warlock A started walking only at the pull (85 yd), Vek'lor ran to warrior B next to Vek'nilash.
+// Walk-through: leading him 86 yd from his platform to boss_x kills the warlock (~17 s of Shadow Bolts, the priest cannot heal while
+// walking). So at boss go the warlock seat, the warrior seat and one priest of Vek'lor's side walk below his platform (more than
+// PB_TWINS_CATCH_LOW lower = no aggro); at the pull the warlock Searing Pains him at once and holds him there (no lead) until the
+// first teleport, the priest heals it, the warrior stands PB_TWINS_CATCH_GUARD_YD from him (nearest player = Vek'nilash lands on
+// it, outside Arcane Burst). The first teleport (Vek'nilash side flips) ends the catch: back to the normal spots.
+struct PartyBotTwinsCatch
+{
+    int8 side;      // Vek'lor's side (the catching seats)
+    int8 meleeSide; // Vek'nilash's side at the pull: a flip = the first teleport
+};
+static std::mutex s_twinsCatchMutex;
+static std::map<ObjectGuid, PartyBotTwinsCatch> s_twinsCatch;
+
+void PartyBotAI::SetTwinsCatch(ObjectGuid leaderGuid, int8 catchSide, int8 meleeSide)
+{
+    std::lock_guard<std::mutex> lock(s_twinsCatchMutex);
+    if (catchSide < 0)
+        s_twinsCatch.erase(leaderGuid);
+    else
+        s_twinsCatch[leaderGuid] = { catchSide, meleeSide };
+}
+
+bool PartyBotAI::GetTwinsCatch(TwinsView const& view, int8& catchSide) const
+{
+    std::lock_guard<std::mutex> lock(s_twinsCatchMutex);
+    auto const itr = s_twinsCatch.find(m_leaderGuid);
+    if (itr == s_twinsCatch.end())
+        return false;
+    if (view.fight && view.meleeSide >= 0 && view.meleeSide != itr->second.meleeSide)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull catch over (first teleport seen)", me->GetName());
+        s_twinsCatch.erase(itr);
+        return false;
+    }
+    catchSide = itr->second.side;
+    return true;
+}
+
+// A point dist yd from Vek'lor toward boss_<side>: on the floor (checked from the boss spot), in sight of him, and (low) more than
+// PB_TWINS_CATCH_LOW below him. Tries dist, +2, -2, +4, -4, +6.
+bool PartyBotAI::GetTwinsCatchPoint(Creature const* pLor, int8 side, float dist, bool low, float& x, float& y, float& z) const
+{
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, side ? "boss_b" : "boss_a");
+    if (!pSpot)
+        return false;
+    float const lx = pLor->GetPositionX(), ly = pLor->GetPositionY(), lz = pLor->GetPositionZ();
+    // 2026-11-20 08:0x (test 07:59: no computed point passed the checks, the old pull ran): the user's saved spot lockpull_<side> is
+    // the warlock's place; the warrior and the priest stand on the line from Vek'lor through it.
+    if (PartyBotSpot const* pPull = FindSpot(spots, side ? "lockpull_b" : "lockpull_a"))
+    {
+        float const px = pPull->x - lx, py = pPull->y - ly;
+        float const plen = std::sqrt(px * px + py * py);
+        if (plen < 1.0f)
+            return false;
+        // 2026-11-20 08:3x (test 08:31: the warlock waited ON lockpull, 49.6 yd from him; his aggro is 50 yd and height <= 7 AFTER both
+        // bodies' size (8.1 yd lower counts as ~6.2): it pulled both emperors before the warrior): before the pull everyone waits on
+        // the line beyond lockpull, PB_TWINS_CATCH_SAFE_YD+ from him; in the fight the warlock fights (UpdateTwinsWarlock).
+        if (dist == PB_TWINS_CATCH_WARLOCK_YD && !low)
+        {
+            x = pPull->x;
+            y = pPull->y;
+            z = pPull->z;
+            return true;
+        }
+        float const safe = PB_TWINS_CATCH_SAFE_YD;
+        float const d = dist == PB_TWINS_CATCH_PRIEST_YD ? std::max(plen + 10.0f, safe + 6.0f) :
+            dist == PB_TWINS_CATCH_WAIT_YD ? std::max(plen + 5.0f, safe + 3.0f) :
+            dist == PB_TWINS_CATCH_WARLOCK_YD ? std::max(plen, safe) : dist;
+        x = lx + d * px / plen;
+        y = ly + d * py / plen;
+        z = pPull->z;
+        if (char const* why = CheckSpotPlace(me->GetMap(), pPull->x, pPull->y, pPull->z, x, y, z))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch): no place %.0f yd from %s on the line through lockpull: %s",
+                me->GetName(), d, pLor->GetName(), why);
+            return false;
+        }
+        return true;
+    }
+    float const dx = pSpot->x - lx, dy = pSpot->y - ly;
+    float const len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1.0f)
+        return false;
+    for (float d : { dist, dist + 2.0f, dist - 2.0f, dist + 4.0f, dist - 4.0f, dist + 6.0f })
+    {
+        if (d < 12.0f || d > len)
+            continue;
+        x = lx + d * dx / len;
+        y = ly + d * dy / len;
+        z = pSpot->z;
+        char const* why = CheckSpotPlace(me->GetMap(), pSpot->x, pSpot->y, pSpot->z, x, y, z); // no floor / a wall
+        if (!why && low && lz - z - pLor->GetObjectBoundingRadius() - me->GetObjectBoundingRadius() <= PB_TWINS_CATCH_LOW)
+            why = "not lower than him (with both bodies' size)";
+        if (!why && !me->GetMap()->isInLineOfSight(x, y, z + 2.0f, lx, ly, lz + 2.0f))
+            why = "no sight of him";
+        if (!why)
+            return true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch): %.0f yd from %s at %.1f %.1f %.1f (he %.1f): %s", me->GetName(), d,
+            pLor->GetName(), x, y, z, lz, why);
+    }
+    return false;
+}
+
+// 2026-11-21 07:3x: where a warlock seat Vek'lor attacks stands: its spot when that is PB_TWINS_LOCK_MIN-PB_TWINS_LOCK_MAX yd from him
+// (centres, 2d), else PB_TWINS_LOCK_STAND yd from him toward its spot (toward itself without a spot), turned up to 60 degrees either
+// way until it has floor and sight of him; none: its spot.
+void PartyBotAI::GetTwinsWarlockStand(Creature const* pLor, float& x, float& y, float& z) const
+{
+    float const lx = pLor->GetPositionX(), ly = pLor->GetPositionY(), lz = pLor->GetPositionZ();
+    float const bx = m_holdPosition ? m_holdX : me->GetPositionX(), by = m_holdPosition ? m_holdY : me->GetPositionY();
+    float const bz = m_holdPosition ? m_holdZ : me->GetPositionZ();
+    x = bx;
+    y = by;
+    z = bz;
+    float const d = std::sqrt((bx - lx) * (bx - lx) + (by - ly) * (by - ly));
+    if (d >= PB_TWINS_LOCK_MIN && d <= PB_TWINS_LOCK_MAX)
+        return;
+    float const base = d > 0.5f ? std::atan2(by - ly, bx - lx) : std::atan2(me->GetPositionY() - ly, me->GetPositionX() - lx);
+    // spot too far: as near to the spot as reach allows (user: "move a bit closer"); too close: PB_TWINS_LOCK_STAND
+    float const r = d > PB_TWINS_LOCK_MAX ? PB_TWINS_LOCK_MAX - 2.0f : PB_TWINS_LOCK_STAND;
+    for (float deg : { 0.0f, 20.0f, -20.0f, 40.0f, -40.0f, 60.0f, -60.0f })
+    {
+        float const a = base + deg * M_PI_F / 180.0f;
+        float px = lx + r * std::cos(a), py = ly + r * std::sin(a), pz = lz;
+        if (!CheckSpotPlace(me->GetMap(), lx, ly, lz, px, py, pz) && me->GetMap()->isInLineOfSight(px, py, pz + 2.0f, lx, ly, lz + 2.0f))
+        {
+            x = px;
+            y = py;
+            z = pz;
+            return;
+        }
+    }
+}
+
+// 2026-11-21 07:2x: a point walk to PB_TWINS_TELE_CLOSE_YD from Vek'lor on the line toward this bot (a chase would follow him
+// through the teleport to the other side).
+void PartyBotAI::MoveNextToTwinsCaster(Creature const* pLor)
+{
+    float const dx = me->GetPositionX() - pLor->GetPositionX(), dy = me->GetPositionY() - pLor->GetPositionY();
+    float const len = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+    float const reach = PB_TWINS_TELE_CLOSE_YD + pLor->GetObjectBoundingRadius() + me->GetObjectBoundingRadius();
+    float x = pLor->GetPositionX() + reach * dx / len, y = pLor->GetPositionY() + reach * dy / len, z = pLor->GetPositionZ();
+    me->UpdateAllowedPositionZ(x, y, z);
+    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+}
+
+bool PartyBotAI::UpdateTwinsCatch(TwinsView const& view, uint8 seat)
+{
+    enum { JOB_NONE, JOB_WARLOCK, JOB_WARRIOR, JOB_PRIEST } job = JOB_NONE;
+    bool priestLeaves = false; // the pull priest's catch ended in this update
+    static char const* const jobNames[] = { "", "warlock", "warrior", "priest" };
+    int8 catchSide = -1;
+    Creature* pLor = view.pCaster;
+    float dist = 0.0f;
+    if (pLor && GetTwinsCatch(view, catchSide))
+    {
+        if (IsTwinsWarlockSeat(seat) && GetTwinsSeatSide(seat) == catchSide && me->GetClass() == CLASS_WARLOCK)
+        {
+            job = JOB_WARLOCK;
+            dist = PB_TWINS_CATCH_WARLOCK_YD;
+        }
+        else if (IsTwinsWarriorSeat(seat) && GetTwinsSeatSide(seat) == catchSide && m_role == ROLE_TANK)
+        {
+            job = JOB_WARRIOR;
+            dist = view.fight ? PB_TWINS_CATCH_GUARD_YD : PB_TWINS_CATCH_WAIT_YD;
+        }
+        else if (m_twinsPullPriest && m_role == ROLE_HEALER)
+        {
+            // 2026-11-21 (user: "Pocket priest ... just have him run back to stair spot and work as a healer he was before"): once the
+            // catching warlock has run back to its spot with Vek'lor on it (its stair healers reach it there), the pull priest is a
+            // normal stair healer for the rest of the fight.
+            Player* pLock = GetTwinsSeatHolder(catchSide ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 1);
+            PartyBotAI const* pLockAI = pLock ? dynamic_cast<PartyBotAI const*>(pLock->AI()) : nullptr;
+            if (view.fight && pLockAI && pLockAI->m_twinsRunBackDone && !pLockAI->m_twinsRunBack && pLor->GetVictim() == pLock)
+            {
+                m_twinsPullPriest = false;
+                priestLeaves = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull priest): %s is back on its spot with %s, normal healer on its stair",
+                    me->GetName(), pLock->GetName(), pLor->GetName());
+            }
+            else
+            {
+                job = JOB_PRIEST;
+                dist = PB_TWINS_CATCH_PRIEST_YD;
+            }
+        }
+    }
+    if (job == JOB_NONE)
+    {
+        if (m_twinsCatchMember)
+        {
+            m_twinsCatchMember = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull catch over, to its spot", me->GetName());
+            GoToRoleSpot();
+            // 2026-11-21 (user: "Pocket priest is still locked in to help the Tank A warr tank when tele happens"): the pull priest no
+            // longer becomes warrior A's pocket healer at teleport 1 (2026-11-20 12:3x rule removed); it walks to its stair.
+            if (m_twinsPullPriest || priestLeaves)
+            {
+                m_twinsSafeWalkMs = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+                m_twinsSafeRouted = false;
+            }
+        }
+        m_twinsCatchDist = 0.0f;
+        // 2026-11-20 08:3x (user: "make sure the pocket priest healer safely moves to his stair"): after the catch the pull priest walks
+        // to its stair keeping 14 yd from Vek'lor (Arcane Burst) and 10 yd from Vek'nilash (Uppercut; never nearer than his tank),
+        // no casts on the way (at most 25 s).
+        if (m_twinsSafeWalkMs)
+        {
+            float const left = m_holdPosition ? me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) : 0.0f;
+            if (!m_holdPosition || left < 3.0f || WorldTimer::getMSTimeDiff(m_twinsSafeWalkMs, WorldTimer::getMSTime()) > 25000)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull priest): walk to its spot over (%.1f yd left)", me->GetName(), left);
+                m_twinsSafeWalkMs = 0;
+                return false;
+            }
+            if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE || !m_twinsSafeRouted)
+            {
+                m_twinsSafeRouted = true;
+                if (!WalkAroundTwinsCaster(view.pCaster, m_holdX, m_holdY, m_holdZ, PB_TWINS_BURST_SAFE) &&
+                    !WalkAroundTwinsCaster(view.pMelee, m_holdX, m_holdY, m_holdZ, 10.0f) && !me->IsMoving())
+                    me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, PathMoveFlags(m_holdX, m_holdY, m_holdZ));
+            }
+            return true;
+        }
+        return false;
+    }
+    // The point: computed again when the distance changes (warrior: wait -> guard at the pull) or Vek'lor moved more than 3 yd.
+    bool const low = !view.fight;
+    // 2026-11-21 07:4x (user: "priest just run around and misses heal, lock dies fast"; it followed the warlock 10 yd behind on every move
+    // = walking, no heals): in the fight the pull priest stays where it stands while the warlock is in its heal reach (35 yd, sight);
+    // only out of reach it walks to PB_TWINS_PRIEST_FOLLOW_YD from the warlock (toward itself).
+    if (job == JOB_PRIEST && view.fight)
+        if (Player* pLock = GetTwinsSeatHolder(catchSide ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 1))
+        {
+            float x = me->GetPositionX(), y = me->GetPositionY(), z = me->GetPositionZ();
+            if (!(me->IsWithinDist(pLock, HEAL_TARGET_RANGE - 5.0f) && me->IsWithinLOSInMap(pLock)))
+            {
+                float const dx = me->GetPositionX() - pLock->GetPositionX(), dy = me->GetPositionY() - pLock->GetPositionY();
+                float const len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+                x = pLock->GetPositionX() + PB_TWINS_PRIEST_FOLLOW_YD * dx / len;
+                y = pLock->GetPositionY() + PB_TWINS_PRIEST_FOLLOW_YD * dy / len;
+                z = pLock->GetPositionZ();
+                if (CheckSpotPlace(me->GetMap(), pLock->GetPositionX(), pLock->GetPositionY(), pLock->GetPositionZ(), x, y, z))
+                {
+                    x = pLock->GetPositionX();
+                    y = pLock->GetPositionY();
+                    z = pLock->GetPositionZ();
+                }
+            }
+            if (std::fabs(x - m_twinsCatchX) + std::fabs(y - m_twinsCatchY) > 3.0f)
+            {
+                m_twinsCatchX = x;
+                m_twinsCatchY = y;
+                m_twinsCatchZ = z;
+            }
+            m_twinsCatchOk = true;
+            m_twinsCatchDist = dist;
+            m_twinsCatchRefX = pLor->GetPositionX(); // no recompute from Vek'lor below
+            m_twinsCatchRefY = pLor->GetPositionY();
+        }
+    float const moved = std::sqrt((pLor->GetPositionX() - m_twinsCatchRefX) * (pLor->GetPositionX() - m_twinsCatchRefX) +
+        (pLor->GetPositionY() - m_twinsCatchRefY) * (pLor->GetPositionY() - m_twinsCatchRefY));
+    if (m_twinsCatchDist != dist || moved > 3.0f)
+    {
+        m_twinsCatchDist = dist;
+        m_twinsCatchRefX = pLor->GetPositionX();
+        m_twinsCatchRefY = pLor->GetPositionY();
+        m_twinsCatchOk = GetTwinsCatchPoint(pLor, catchSide, dist, low, m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ);
+        if (m_twinsCatchOk)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, %s): stands %.0f yd from %s at %.1f %.1f %.1f (%.1f yd below him)",
+                me->GetName(), jobNames[job], dist, pLor->GetName(), m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ,
+                pLor->GetPositionZ() - m_twinsCatchZ);
+        else
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, %s): NO point %.0f yd from %s (floor, sight%s): normal %s",
+                me->GetName(), jobNames[job], dist, pLor->GetName(), low ? ", below him" : "", job == JOB_WARLOCK && !view.fight ?
+                "pull for everyone (catch off)" : "duty");
+            if (job == JOB_WARLOCK && !view.fight)
+                SetTwinsCatch(m_leaderGuid, -1, -1);
+        }
+    }
+    if (!m_twinsCatchOk)
+    {
+        m_twinsCatchMember = false;
+        return false;
+    }
+    m_twinsCatchMember = true;
+
+    // 2026-11-20 08:5x (user: "lock sat down and ate and ignored boss"; fight 08:53: warlock A ate Runn Tum Tuber Surprise 3 s before
+    // the pull; its Food spell 22731 is not in PB_FOOD_DRINK, so nothing stood it up and every Searing Pain failed "not standing",
+    // 0 casts in 100 s): a catch member never sits - buff food / drink is removed and it stands up at once.
+    if (!me->IsStandingUp())
+    {
+        me->RemoveSpellsCausingAura(SPELL_AURA_MOD_REGEN);
+        me->RemoveSpellsCausingAura(SPELL_AURA_MOD_POWER_REGEN);
+        StopEatingDrinking(me);
+        me->SetStandState(UNIT_STAND_STATE_STAND);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, %s): stands up (was sitting / eating)", me->GetName(), jobNames[job]);
+    }
+
+    // 2026-11-21 07:2x (fight 07:20: teleport 1 gave Vek'nilash's 3000 threat to warlock A, nearer to Vek'lor than the catch warrior):
+    // in the last <ahead> s before the first teleport the catch warrior stands PB_TWINS_TELE_CLOSE_YD from him = the nearest player.
+    if (job == JOB_WARRIOR && view.preTeleport)
+    {
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (me->GetDistance(pLor, SizeFactor::BoundingRadius) > PB_TWINS_TELE_CLOSE_YD + 1.5f && !me->IsMoving())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warrior): teleport in %.1f s, stands %.0f yd from %s = nearest player",
+                me->GetName(), view.teleportLeftMs / 1000.0f, PB_TWINS_TELE_CLOSE_YD, pLor->GetName());
+            MoveNextToTwinsCaster(pLor); // a point walk: never follows him through the teleport
+        }
+        return true;
+    }
+
+    // 2026-11-20 08:5x (user: "it should get aggro of him fast as possible"; test 08:31: the warlock started its walk to him, but this
+    // code sent it back to its catch point every update because it was not in combat yet: 22 s, 0 casts): once the emperors fight,
+    // the catching warlock goes after Vek'lor wherever he is and casts Searing Pain until he attacks it - in or out of combat.
+    bool const warlockFights = job == JOB_WARLOCK && view.fight;
+    if (!warlockFights)
+    {
+        if (job != JOB_WARLOCK && me->GetVictim())
+            me->AttackStop(true); // the warrior never hits him, the priest only heals
+        std::vector<PartyBotGroundDanger> dangers;
+        CollectGroundDangers(dangers);
+        bool const fireOnPoint = GetGroundDangerAt(dangers, m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ, 0.0f) != nullptr;
+        if (!me->IsNonMeleeSpellCasted(false) && !fireOnPoint &&
+            me->GetDistance(m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ, SizeFactor::None) > 2.5f &&
+            (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE))
+            me->GetMotionMaster()->MovePoint(0, m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ,
+                PathMoveFlags(m_twinsCatchX, m_twinsCatchY, m_twinsCatchZ));
+    }
+    switch (job)
+    {
+        case JOB_WARLOCK:
+        {
+            if (warlockFights)
+            {
+                // 2026-11-20 08:5x (user: "LOCK STAND AT PULL SPOT AND TANK WHICH MAKES HEALERS NOT ABLE TO HEAL HIM"; test 08:44: it held
+                // him at the platform, only the pocket priest reached it, died +27 s): once Vek'lor attacks it, the normal warlock duty
+                // takes over (UpdateTwinsWarlock): wl_x when it is in his Searing Pain reach, else into reach (11:5x: he cannot be led).
+                // 2026-11-21 07:4x (user: "Make him 2 searing pain or 3 then run back to his spot ... so other healers can help heal
+                // him"; 07:23 / 07:31: held below the platform, out of the stairs healers' reach, dead +10-26 s): with Vek'lor on it and
+                // PB_TWINS_CATCH_PAINS Searing Pains cast, the catch ends and it runs back to its spot (UpdateTwinsWarlock, m_twinsRunBack).
+                // 2026-11-21 (fight 08:09: the run-back started after 3 Searing Pain casts were STARTED, 2 were cut by the walks, threat
+                // 688, Vek'lor went to warrior B's pull healer): a Searing Pain counts once it hit (its threat on him went up).
+                if (m_twinsPainPending && !me->IsNonMeleeSpellCasted(false))
+                {
+                    m_twinsPainPending = false;
+                    if (pLor->GetThreatManager().getThreat(me) > m_twinsPainThreat + 1.0f)
+                        ++m_twinsCatchPains;
+                }
+                if (pLor->GetVictim() == me && m_twinsCatchPains >= PB_TWINS_CATCH_PAINS)
+                {
+                    if (!m_twinsRunBackDone) // once per pull (07:43: re-armed every update after it reached its spot)
+                    {
+                        m_twinsRunBack = true;
+                        m_twinsRunBackDone = true;
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warlock): %u Searing Pains, %s on it: runs back to its spot",
+                            me->GetName(), m_twinsCatchPains, pLor->GetName());
+                    }
+                    m_twinsCatchMember = false;
+                    return false;
+                }
+                // 2026-11-21 07:4x (fight 07:41: Vek'lor walked on toward it after the switch, 13.7 yd = Arcane Burst 3731 + Shadow Bolt,
+                // dead +4 s): he comes nearer than PB_TWINS_LOCK_KEEP (centres) -> it steps back to its stand (toward its spot, outside
+                // Burst, in reach) before the next cast.
+                if (pLor->GetDistance2d(me, SizeFactor::None) < PB_TWINS_LOCK_KEEP) // 2026-11-21: centres (radii made it dance around him)
+                {
+                    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                    GetTwinsWarlockStand(pLor, sx, sy, sz);
+                    if (me->GetDistance(sx, sy, sz, SizeFactor::None) > 2.0f && !me->IsNonMeleeSpellCasted(false))
+                    {
+                        if (m_twinsJobLogged != "catchback")
+                        {
+                            m_twinsJobLogged = "catchback";
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warlock): %s %.1f yd away, steps back to %.0f yd",
+                                me->GetName(), pLor->GetName(), pLor->GetDistance2d(me), std::sqrt((sx - pLor->GetPositionX()) *
+                                (sx - pLor->GetPositionX()) + (sy - pLor->GetPositionY()) * (sy - pLor->GetPositionY())));
+                        }
+                        if (!WalkAroundTwinsCaster(pLor, sx, sy, sz, PB_TWINS_LOCK_KEEP))
+                            me->GetMotionMaster()->MovePoint(0, sx, sy, sz, PathMoveFlags(sx, sy, sz));
+                        return true;
+                    }
+                }
+                if (me->IsNonMeleeSpellCasted(false))
+                    return true;
+                SpellEntry const* pPain = m_spells.warlock.pSearingPain;
+                bool const inReach = me->IsWithinDistInMap(pLor, PB_TWINS_PAIN_REACH) && me->IsWithinLOSInMap(pLor);
+                if (pPain && inReach)
+                {
+                    if (me->IsMoving())
+                    {
+                        me->StopMoving();
+                        me->GetMotionMaster()->Clear(false, true);
+                        me->GetMotionMaster()->MoveIdle();
+                    }
+                    if (CanTryToCastSpell(pLor, pPain) && DoCastSpell(pLor, pPain) == SPELL_CAST_OK)
+                    {
+                        m_twinsPainPending = true;
+                        m_twinsPainThreat = pLor->GetThreatManager().getThreat(me);
+                        if (m_twinsJobLogged != "catchpain")
+                        {
+                            m_twinsJobLogged = "catchpain";
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warlock): Searing Pain on %s (%.1f yd, he attacks %s, my threat %.0f)",
+                                me->GetName(), pLor->GetName(), me->GetDistance(pLor, SizeFactor::None),
+                                pLor->GetVictim() ? pLor->GetVictim()->GetName() : "nobody", pLor->GetThreatManager().getThreat(me));
+                        }
+                        return true;
+                    }
+                    // Searing Pain not ready (global cooldown): Life Tap at low mana, else wait in place.
+                    SpellEntry const* pTap = m_spells.warlock.pLifeTap;
+                    if (pTap && me->GetPowerPercent(POWER_MANA) < 10.0f && me->GetHealthPercent() > 50.0f && CanTryToCastSpell(me, pTap))
+                        DoCastSpell(me, pTap);
+                    return true;
+                }
+                if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warlock): runs after %s for Searing Pain (%.1f yd, sight %s, he attacks %s)",
+                        me->GetName(), pLor->GetName(), me->GetDistance(pLor, SizeFactor::None), me->IsWithinLOSInMap(pLor) ? "yes" : "no",
+                        pLor->GetVictim() ? pLor->GetVictim()->GetName() : "nobody");
+                    me->GetMotionMaster()->MoveChase(pLor, PB_TWINS_PAIN_REACH - 5.0f, 0.0f);
+                }
+                return true;
+            }
+            if (me->IsNonMeleeSpellCasted(false))
+                return true;
+            SpellEntry const* pWard = m_spells.warlock.pShadowWard;
+            if (pWard && !me->HasAura(pWard->Id) && CanTryToCastSpell(me, pWard) && DoCastSpell(me, pWard) == SPELL_CAST_OK)
+                return true;
+            // The emperors fight but this warlock is not in combat yet: the first Searing Pain from the catch point.
+            SpellEntry const* pPain = m_spells.warlock.pSearingPain;
+            if (view.fight && pPain && !me->IsMoving() && CanTryToCastSpell(pLor, pPain) && DoCastSpell(pLor, pPain) == SPELL_CAST_OK)
+            {
+                m_twinsPainPending = true;
+                m_twinsPainThreat = pLor->GetThreatManager().getThreat(me);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, warlock): first Searing Pain on %s (%.1f yd)", me->GetName(),
+                    pLor->GetName(), me->GetDistance(pLor, SizeFactor::None));
+            }
+            return true;
+        }
+        case JOB_PRIEST:
+        {
+            if (me->IsNonMeleeSpellCasted(false))
+                return true;
+            Player* pLock = GetTwinsSeatHolder(catchSide ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 1);
+            Player* pGuard = GetTwinsSeatHolder(catchSide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT);
+            auto const reaches = [this](Unit const* pTarget)
+            {
+                return pTarget && pTarget->IsAlive() && me->IsWithinDist(pTarget, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pTarget);
+            };
+            // 2026-11-20 08:0x (user: "warlock needs a pre shield before pulling, prot warr too"): before the pull a shield on the
+            // pulling warrior (it walks ~15 s, the shield lasts 30 s), the catching warlock and the catch warrior, when in reach.
+            if (!view.fight)
+            {
+                Player* pPuller = GetTwinsSeatHolder(catchSide ? PB_TANK_SLOT_MT : PB_TANK_SLOT_OT1);
+                if (me->GetClass() == CLASS_PRIEST && m_spells.priest.pPowerWordShield)
+                    for (Player* pTarget : { pPuller, pLock, pGuard })
+                        if (reaches(pTarget) && !pTarget->HasAura(6788) /* Weakened Soul */ &&
+                            !pTarget->HasAura(m_spells.priest.pPowerWordShield->Id) &&
+                            CanTryToCastSpell(pTarget, m_spells.priest.pPowerWordShield) &&
+                            DoCastSpell(pTarget, m_spells.priest.pPowerWordShield) == SPELL_CAST_OK)
+                        {
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, priest): Power Word: Shield on %s before the pull",
+                                me->GetName(), pTarget->GetName());
+                            return true;
+                        }
+                return true;
+            }
+            // 2026-11-21 07:3x (fight 07:31: warlock A below the platform got its first heal 14 s after Vek'lor attacked it, at 33%,
+            // dead +26 s: this priest walked after it every time it moved (no heals while walking) and held heals for threat): the
+            // warlock (or guard) under PB_TWINS_POCKET_STOP_HP% = it stops walking and heals; under 50% the threat rule is off.
+            bool const lockLow = reaches(pLock) && pLock->GetHealthPercent() < PB_TWINS_POCKET_STOP_HP;
+            bool const guardLow = reaches(pGuard) && pGuard->GetHealthPercent() < PB_TWINS_POCKET_STOP_HP;
+            if (me->IsMoving())
+            {
+                if (!lockLow && !guardLow)
+                    return true;
+                me->StopMoving();
+                me->GetMotionMaster()->Clear(false, true);
+                me->GetMotionMaster()->MoveIdle();
+            }
+            if (me->GetClass() == CLASS_PRIEST && m_spells.priest.pPowerWordShield && reaches(pLock) &&
+                !pLock->HasAura(6788) /* Weakened Soul */ && CanTryToCastSpell(pLock, m_spells.priest.pPowerWordShield) &&
+                DoCastSpell(pLock, m_spells.priest.pPowerWordShield) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull catch, priest): Power Word: Shield on %s", me->GetName(), pLock->GetName());
+                return true;
+            }
+            // Heals only while its threat on Vek'lor stays under 70% of the warlock's (he switches at 130%).
+            float const myThreat = pLor->GetThreatManager().getThreat(me);
+            float const lockThreat = pLock ? pLor->GetThreatManager().getThreat(pLock) : 0.0f;
+            if (pLock && pLor->GetVictim() == pLock && myThreat >= 0.7f * lockThreat && pLock->GetHealthPercent() >= 50.0f)
+                return true;
+            Player* pLowest = nullptr;
+            for (Player* pTarget : { pLock, pGuard, me })
+                if (reaches(pTarget) && pTarget->GetHealthPercent() < 90.0f &&
+                    (!pLowest || pTarget->GetHealthPercent() < pLowest->GetHealthPercent()))
+                    pLowest = pTarget;
+            if (pLowest)
+                CastMainHeal(pLowest, GetHealNeed(pLowest));
+            return true;
+        }
+        default:
+            return true; // the warrior stands
+    }
+}
+
+// 2026-11-20 01:3x (user approved the pull plan; fights 00:52 / 01:14: warlock A walked from the lead point back to wl_x ~7 yd past
+// Vek'lor and died to Arcane Burst + Shadow Bolts right then): a warlock seat walking to its lead point or back to its spot keeps
+// PB_TWINS_BURST_SAFE from him. When the straight line passes nearer (and the goal itself is outside), it walks to a point on that
+// circle first, up to 45 degrees around him per step, the shorter way (the other way when that point has no floor or sight).
+bool PartyBotAI::WalkAroundTwinsCaster(Creature const* pLor, float toX, float toY, float toZ, float safe)
+{
+    if (!pLor || !pLor->IsAlive())
+        return false;
+    float const lx = pLor->GetPositionX(), ly = pLor->GetPositionY();
+    float const mx = me->GetPositionX(), my = me->GetPositionY();
+    float const safe2 = safe * safe;
+    if ((toX - lx) * (toX - lx) + (toY - ly) * (toY - ly) < safe2)
+        return false; // the goal itself is that close: nothing to walk around
+    float const dx = toX - mx, dy = toY - my;
+    float const len2 = dx * dx + dy * dy;
+    float const t = len2 > 0.01f ? std::max(0.0f, std::min(1.0f, ((lx - mx) * dx + (ly - my) * dy) / len2)) : 0.0f;
+    float const px = mx + t * dx - lx, py = my + t * dy - ly;
+    if (px * px + py * py >= safe2)
+        return false; // the straight way is clear
+    float const aMe = std::atan2(my - ly, mx - lx);
+    float diff = std::atan2(toY - ly, toX - lx) - aMe;
+    while (diff > M_PI_F)
+        diff -= 2.0f * M_PI_F;
+    while (diff < -M_PI_F)
+        diff += 2.0f * M_PI_F;
+    float const quarter = M_PI_F / 4.0f;
+    float const r = safe + 1.0f;
+    for (float step : { std::max(-quarter, std::min(quarter, diff)), diff >= 0.0f ? -quarter : quarter })
+    {
+        float x = lx + r * std::cos(aMe + step), y = ly + r * std::sin(aMe + step), z = me->GetPositionZ();
+        me->UpdateAllowedPositionZ(x, y, z);
+        if (std::fabs(z - me->GetPositionZ()) > 3.0f || !me->IsWithinLOS(x, y, z))
+            continue;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: walks around %s (%.1f yd, keeps %.0f yd): via %.1f %.1f", me->GetName(),
+            pLor->GetName(), me->GetDistance(pLor, SizeFactor::None), safe, x, y);
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        return true;
+    }
+    return false;
+}
+
+// 2026-11-20 08:0x (user: "tanks need to utilize mobility like intercept ... when trying to get to their target fast"): a warrior seat
+// getting its emperor back (or Vek'nilash after the teleport) 8-25 yd away: Berserker Stance (Tactical Mastery keeps 25 rage), then
+// Intercept; UpdateInCombatAI_Warrior puts Defensive Stance back on. Twins plan only.
+bool PartyBotAI::TryTwinsWarriorRush(Unit* pTarget)
+{
+    SpellEntry const* pIntercept = m_spells.warrior.pIntercept;
+    if (!pTarget || !pIntercept || me->GetClass() != CLASS_WARRIOR || me->IsNonMeleeSpellCasted(false))
+        return false;
+    float const dist = me->GetDistance(pTarget, SizeFactor::None);
+    if (dist < 9.0f || dist > 24.0f || !me->IsSpellReady(pIntercept) || me->GetPower(POWER_RAGE) < 100 /* 10 rage */ ||
+        !me->IsWithinLOSInMap(pTarget))
+        return false;
+    SpellEntry const* pBerserker = m_spells.warrior.pBerserkerStance;
+    if (pBerserker && me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
+    {
+        if (CanTryToCastSpell(me, pBerserker) && DoCastSpell(me, pBerserker) == SPELL_CAST_OK)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: Berserker Stance for Intercept on %s (%.1f yd)", me->GetName(),
+                pTarget->GetName(), dist);
+            return true;
+        }
+        return false;
+    }
+    if (CanTryToCastSpell(pTarget, pIntercept) && DoCastSpell(pTarget, pIntercept) == SPELL_CAST_OK)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: Intercept on %s (%.1f yd)", me->GetName(), pTarget->GetName(), dist);
+        return true;
+    }
+    return false;
+}
+
+// 2026-11-20 08:2x (user: "this fight need soulstones on warlocks and mts, evenly split up, ... 3 on warlocks and 2 of the boss
+// tanks"): before the pull warlock number n (class rank) puts a Major Soulstone on target n: warlock tank A, warlock tank B, backup
+// warlock, warrior tank A, warrior tank B. Only when the target has none; the stone comes from the bot's supplies.
+#define PB_ITEM_MAJOR_SOULSTONE 16896
+bool PartyBotAI::TryTwinsSoulstone()
+{
+    if (me->GetClass() != CLASS_WARLOCK || me->IsNonMeleeSpellCasted(false) || me->IsMoving())
+        return false;
+    uint32 const number = GetClassNumber();
+    static uint8 const targets[] = { PB_TANK_SLOT_OT1 + 1, PB_TANK_SLOT_OT1 + 2, PB_TANK_SLOT_OT1 + 4, PB_TANK_SLOT_MT, PB_TANK_SLOT_OT1 };
+    if (!number || number > sizeof(targets))
+        return false;
+    Player* pTarget = GetTwinsSeatHolder(targets[number - 1]);
+    if (!pTarget || !pTarget->IsAlive())
+        return false;
+    for (uint32 spellId : { 20707u, 20762u, 20763u, 20764u, 20765u }) // Soulstone Resurrection, every rank
+        if (pTarget->HasAura(spellId))
+            return false;
+    if (!me->IsWithinDistInMap(pTarget, 30.0f) || !me->IsWithinLOSInMap(pTarget))
+        return false;
+    Item* pStone = FindInventoryItem(me, PB_ITEM_MAJOR_SOULSTONE);
+    if (!pStone && AddItemToInventory(PB_ITEM_MAJOR_SOULSTONE))
+        pStone = FindInventoryItem(me, PB_ITEM_MAJOR_SOULSTONE);
+    if (!pStone || !me->IsSpellReady(sSpellMgr.GetSpellEntry(20765), pStone->GetProto()) /* the stone's 30 min cooldown */ ||
+        me->CanUseItem(pStone->GetProto()) != EQUIP_ERR_OK)
+        return false;
+    SpellCastTargets castTargets;
+    castTargets.setUnitTarget(pTarget);
+    me->CastItemUseSpell(pStone, castTargets);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %u): Major Soulstone on %s (%s)", me->GetName(), number, pTarget->GetName(),
+        GetTankSlotName(targets[number - 1]).c_str());
     return true;
 }
 
@@ -22405,8 +23696,11 @@ bool PartyBotAI::UpdateTwinsWarlock(TwinsView const& view, uint8 seat)
         return true;
     if (me->GetVictim() && me->GetVictim() == view.pMelee)
         me->AttackStop(true);
+    // 2026-11-20 08:5x (test 08:44 and every pull before: warlock B cast Shadow Ward at the pull = 30 threat on BOTH emperors while the
+    // pulling warrior had 0 -> both ran to it on center): Shadow Ward only while Vek'lor attacks this warlock (out of combat: before).
     SpellEntry const* pWard = m_spells.warlock.pShadowWard;
-    if (pWard && !me->HasAura(pWard->Id) && CanTryToCastSpell(me, pWard) && DoCastSpell(me, pWard) == SPELL_CAST_OK)
+    if (pWard && !me->HasAura(pWard->Id) && view.pCaster && view.pCaster->GetVictim() == me && CanTryToCastSpell(me, pWard) &&
+        DoCastSpell(me, pWard) == SPELL_CAST_OK)
         return true;
     Creature* pLor = view.pCaster;
     bool const mine = pLor && pLor->IsInCombat() && view.casterSide == side;
@@ -22415,6 +23709,66 @@ bool PartyBotAI::UpdateTwinsWarlock(TwinsView const& view, uint8 seat)
     float const health = me->GetHealthPercent();
     if (mine)
     {
+        // 2026-11-20 11:5x (user: "Yes, all 4"; boss script boss_twinemperors.cpp AttackStart: Vek'lor walks only toward a target farther
+        // than his Shadow Bolt range (45 yd; chase distance 20 only after a switch from beyond 45 yd) and Searing Pain reaches
+        // PB_TWINS_PAIN_REACH, so no warlock in reach can move him: the lead walk onto boss_x (2026-11-19 23:4x) never worked and is
+        // removed). While he attacks this warlock: back to its spot wl_x when that spot is in his Searing Pain reach, else it walks into
+        // reach and casts there (at the pull below his platform, healed by the pull priest; from the first teleport on he stands on boss_x).
+        if (pLor->GetVictim() == me && !m_twinsCatchMember) // 2026-11-20 pull catch: no walk back
+        {
+            // 2026-11-21 07:3x (fight 07:23: Vek'lor walked onto warlock A below his platform, Arcane Burst 3442 + Shadow Bolts, dead
+            // +10 s; wl_b is 12 yd from boss_b = inside his Arcane Burst; 11:27: wl_a out of his reach = no casts): its stand is its spot
+            // when that is PB_TWINS_LOCK_MIN-PB_TWINS_LOCK_MAX yd (centres) from him, else PB_TWINS_LOCK_STAND yd from him toward its
+            // spot (GetTwinsWarlockStand); it walks there around him and casts from there (re-checked every update: he may walk).
+            // 2026-11-21 07:4x (user: "then run back to his spot and after just have him wait or move a bit closer to boss so he can
+            // searing pain"): after the pull catch it first walks all the way to its spot (around him, no casts on the way) ..
+            if (m_twinsRunBack && m_holdPosition)
+            {
+                if (me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > 3.0f)
+                {
+                    if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+                    {
+                        me->StopMoving();
+                        me->GetMotionMaster()->Clear(false, true);
+                        me->GetMotionMaster()->MoveIdle();
+                    }
+                    if (!me->IsMoving() && !WalkAroundTwinsCaster(pLor, m_holdX, m_holdY, m_holdZ, PB_TWINS_LOCK_KEEP))
+                        ReturnToHoldSpot();
+                    return true;
+                }
+                m_twinsRunBack = false;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %c): on spot wl_%c, %s %.1f yd away", me->GetName(), side ? 'B' : 'A',
+                    side ? 'b' : 'a', pLor->GetName(), pLor->GetDistance2d(m_holdX, m_holdY));
+            }
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            GetTwinsWarlockStand(pLor, sx, sy, sz);
+            // .. then waits there while he walks up; only when he stands out of reach it moves closer (just into reach, GetTwinsWarlockStand).
+            bool const spotTooFar = m_holdPosition && pLor->GetDistance2d(m_holdX, m_holdY) > PB_TWINS_LOCK_MAX;
+            if (spotTooFar && pLor->IsMoving() && me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) <= 3.0f)
+                return true;
+            if (me->GetDistance(sx, sy, sz, SizeFactor::None) > 3.0f)
+            {
+                if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+                {
+                    me->StopMoving();
+                    me->GetMotionMaster()->Clear(false, true);
+                    me->GetMotionMaster()->MoveIdle();
+                }
+                bool const newStand = std::fabs(sx - m_twinsStandX) + std::fabs(sy - m_twinsStandY) > 3.0f;
+                if (!me->IsMoving() || newStand)
+                {
+                    if (newStand)
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %c): stands %.1f yd from %s (outside Arcane Burst, in Searing Pain "
+                            "reach), %.1f yd to go", me->GetName(), side ? 'B' : 'A', std::sqrt((sx - pLor->GetPositionX()) * (sx - pLor->GetPositionX()) +
+                            (sy - pLor->GetPositionY()) * (sy - pLor->GetPositionY())), pLor->GetName(), me->GetDistance(sx, sy, sz, SizeFactor::None));
+                    m_twinsStandX = sx;
+                    m_twinsStandY = sy;
+                    if (!WalkAroundTwinsCaster(pLor, sx, sy, sz, PB_TWINS_LOCK_KEEP))
+                        me->GetMotionMaster()->MovePoint(0, sx, sy, sz, PathMoveFlags(sx, sy, sz));
+                }
+                return true;
+            }
+        }
         if (pTap && mana < 10.0f && health > 50.0f && CanTryToCastSpell(me, pTap) && DoCastSpell(me, pTap) == SPELL_CAST_OK)
             return true;
         SpellEntry const* pPain = m_spells.warlock.pSearingPain;
@@ -22441,6 +23795,28 @@ bool PartyBotAI::UpdateTwinsWarlock(TwinsView const& view, uint8 seat)
                 me->GetName(), side ? 'B' : 'A', pLor->GetName(), me->GetDistance(pLor, SizeFactor::None),
                 me->IsWithinLOSInMap(pLor) ? "yes" : "no", mana);
         }
+        // 2026-11-19 23:2x (test 23:20: the emperors stand on raised platforms ~95 yd from the boss spots, nobody pulled): Vek'lor not
+        // on this warlock yet and out of its reach: it walks toward him until Searing Pain reaches (he then follows it to 20 yd and
+        // stands); once he attacks it, back to spot wl_x.
+        bool const outOfReach = !me->IsWithinDistInMap(pLor, PB_TWINS_PAIN_REACH) || !me->IsWithinLOSInMap(pLor);
+        if (pLor->GetVictim() != me && outOfReach)
+        {
+            // 23:4x: it stops ~30 yd from him: he must switch to it farther than 20 yd, else he never follows it (script).
+            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (warlock %c): walks toward %s for Searing Pain (%.1f yd, he attacks %s)",
+                    me->GetName(), side ? 'B' : 'A', pLor->GetName(), me->GetDistance(pLor, SizeFactor::None),
+                    pLor->GetVictim() ? pLor->GetVictim()->GetName() : "nobody");
+                me->GetMotionMaster()->MoveChase(pLor, PB_TWINS_PAIN_REACH - 3.0f, 0.0f);
+            }
+            return true;
+        }
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE && !outOfReach)
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle();
+        }
     }
     else
     {
@@ -22448,7 +23824,10 @@ bool PartyBotAI::UpdateTwinsWarlock(TwinsView const& view, uint8 seat)
         if (pTap && mana < 95.0f && health > 60.0f && CanTryToCastSpell(me, pTap) && DoCastSpell(me, pTap) == SPELL_CAST_OK)
             return true;
     }
-    if (m_holdPosition && !me->IsMoving())
+    // 11:4x / 2026-11-21 07:3x: not while he attacks it and its spot is no good stand (out of reach or inside Arcane Burst, see above).
+    float const spotToHim = mine ? pLor->GetDistance2d(m_holdX, m_holdY) : 0.0f;
+    bool const spotOutOfReach = mine && pLor->GetVictim() == me && (spotToHim < PB_TWINS_LOCK_MIN || spotToHim > PB_TWINS_LOCK_MAX);
+    if (m_holdPosition && !me->IsMoving() && !m_twinsCatchMember && !spotOutOfReach)
         ReturnToHoldSpot();
     return true;
 }
@@ -22468,6 +23847,12 @@ bool PartyBotAI::UpdateTwinsHeal(TwinsView const& view)
     Group* pGroup = me->GetGroup();
     if (!pGroup)
         return false;
+    // Every living healer's side, computed here from one list (no other bot's state touched).
+    std::vector<std::pair<Player*, uint32>> allHealers;
+    GetTwinsHealers(allHealers);
+    bool const stairs = HasTwinsStairs(); // 50/50 by number, no following
+    int8 const casterSideNow = view.meleeSide >= 0 && !stairs ? view.casterSide : int8(-1);
+    auto const sideOf = [&allHealers, casterSideNow](uint32 number) { return GetTwinsHealSideOf(number, allHealers, casterSideNow); };
     Creature* pLor = view.pCaster;
     auto const reaches = [this](Unit const* pTarget)
     {
@@ -22500,17 +23885,19 @@ bool PartyBotAI::UpdateTwinsHeal(TwinsView const& view)
             }
     }
 
-    // Focus healers of the holder's side: priests first, then by healer number; skipped: dead, out of reach, too much threat.
+    // Focus healers of the holder's side: most mana first, then by healer number; skipped: dead, out of reach, too much threat.
+    // 2026-11-20 10:1x (user: "Fix 2"; kill 10:07: priests first = the priests healed the warrior after every teleport AND their
+    // warlock tank, 3 of 6 went out of mana (up to 206 s) while shamans / druids healed half as much): the fullest healers focus.
     if (pHolder && holderSide == mySide && pHolder->GetHealthPercent() < 100.0f)
     {
         std::vector<std::pair<uint32, Player*>> healers;
-        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-            if (Player* pMember = itr->getSource())
-                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                    if (pAI->m_role == ROLE_HEALER && pMember->IsAlive() && pAI->GetTwinsHealSide() == mySide &&
-                        pMember->IsWithinDist(pHolder, HEAL_TARGET_RANGE) &&
-                        (!pLor || pLor->GetThreatManager().getThreat(pMember) < PB_TWINS_FOCUS_THREAT_STOP))
-                        healers.push_back({ (pMember->GetClass() == CLASS_PRIEST ? 0 : 100) + pAI->GetRoleNumber(), pMember });
+        for (auto const& healer : allHealers)
+        {
+            Player* pMember = healer.first;
+            if (sideOf(healer.second) == mySide && pMember->IsWithinDist(pHolder, HEAL_TARGET_RANGE) &&
+                (!pLor || pLor->GetThreatManager().getThreat(pMember) < PB_TWINS_FOCUS_THREAT_STOP))
+                healers.push_back({ uint32((100.0f - pMember->GetPowerPercent(POWER_MANA)) * 100.0f) + healer.second, pMember });
+        }
         std::sort(healers.begin(), healers.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
         for (size_t i = 0; i < healers.size() && i < PB_TWINS_FOCUS_HEALERS; ++i)
             if (healers[i].second == me && reaches(pHolder))
@@ -22534,23 +23921,170 @@ bool PartyBotAI::UpdateTwinsHeal(TwinsView const& view)
 
     // Own side's tanks first (warrior and warlock seat), lowest health below 95%; a side without living healers is covered.
     bool otherSideHealer = false;
-    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !otherSideHealer; itr = itr->next())
-        if (Player* pMember = itr->getSource())
-            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                otherSideHealer = pAI->m_role == ROLE_HEALER && pMember->IsAlive() && pAI->GetTwinsHealSide() == 1 - mySide;
+    for (auto const& healer : allHealers)
+        otherSideHealer = otherSideHealer || sideOf(healer.second) == 1 - mySide;
     std::vector<uint8> seats = { uint8(mySide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT), uint8(PB_TANK_SLOT_OT1 + 1 + mySide) };
     if (!otherSideHealer)
     {
         seats.push_back(mySide ? PB_TANK_SLOT_MT : PB_TANK_SLOT_OT1);
         seats.push_back(PB_TANK_SLOT_OT1 + 2 - mySide);
     }
+    // 2026-11-20 (user: "whatever healer is best for each lock and warr tank"): priests (shield, big heals against the Shadow Bolt
+    // spikes) take this side's warlock tank first, the other healers this side's warrior tank; the own tank below 95% first.
+    // 2026-11-20 11:2x (user: "Yes, priests next"; kill 10:51: priests healed 137-168k each and 5 of 6 went out of mana (up to 227 s),
+    // shamans / druids 45-92k and none did): a healer more than PB_TWINS_MANA_GAP mana points below the fullest living healer of its
+    // side leaves tanks at PB_TWINS_SPARE_HEALTH% or more to the fuller healers (no other heal either: it regains mana).
+    float bestMana = 0.0f;
+    for (auto const& healer : allHealers)
+        if (healer.first->IsAlive() && sideOf(healer.second) == mySide)
+            bestMana = std::max(bestMana, healer.first->GetPowerPercent(POWER_MANA));
+    float const myMana = me->GetPowerPercent(POWER_MANA);
+    bool const spare = myMana < bestMana - PB_TWINS_MANA_GAP;
+    auto const needs = [spare](Player const* pTank) { return pTank->GetHealthPercent() < (spare ? PB_TWINS_SPARE_HEALTH : 95.0f); };
+    uint8 const ownSeat = me->GetClass() == CLASS_PRIEST ? uint8(PB_TANK_SLOT_OT1 + 1 + mySide) : uint8(mySide ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT);
+    // 2026-11-20 12:3x (user: "warlock dies"; fight 12:28: warlock B took Vek'lor, its side's healers kept healing their own warrior /
+    // others 7 s, first heal on it +7 s, dead +17 s): while Vek'lor attacks a warlock seat, no own-tank-first: the lowest tank first.
+    Player const* pLorVictim = pLor && pLor->GetVictim() ? pLor->GetVictim()->ToPlayer() : nullptr;
+    bool const lorOnLock = pLorVictim && IsTwinsWarlockSeat(GetTwinsSeat(pLorVictim));
+    if (Player* pOwn = lorOnLock ? nullptr : GetTwinsSeatHolder(ownSeat))
+        if (reaches(pOwn) && needs(pOwn) && CastMainHeal(pOwn, GetHealNeed(pOwn)))
+            return true;
     Player* pLowest = nullptr;
+    bool spared = false;
     for (uint8 seat : seats)
         if (Player* pTank = GetTwinsSeatHolder(seat))
-            if (reaches(pTank) && pTank->GetHealthPercent() < 95.0f &&
-               (!pLowest || pTank->GetHealthPercent() < pLowest->GetHealthPercent()))
-                pLowest = pTank;
+            if (reaches(pTank) && pTank->GetHealthPercent() < 95.0f)
+            {
+                if (!needs(pTank))
+                    spared = true;
+                else if (!pLowest || pTank->GetHealthPercent() < pLowest->GetHealthPercent())
+                    pLowest = pTank;
+            }
+    // 2026-11-20 13:1x (user: full pass; fights 12:40 / 12:56: the backup warrior / spare tanks holding Mutated bugs were on no healer's
+    // list (only the 4 seats), the backup warrior died holding 3 bugs): no seat needs a heal -> the lowest tank (tank slot) a Mutated
+    // bug attacks, in reach, same health rule.
+    if (!pLowest)
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->GetMap() == me->GetMap() && GetSlotOf(GetTankSlots(), pMember) != PB_TANK_SLOT_NONE &&
+                    pMember->GetHealthPercent() < 95.0f && reaches(pMember))
+                {
+                    bool bugOnIt = false;
+                    for (Unit* pAttacker : pMember->GetAttackers())
+                        bugOnIt = bugOnIt || (pAttacker->IsAlive() && pAttacker->HasAura(PB_TWINS_MUTATE_BUG));
+                    if (!bugOnIt)
+                        continue;
+                    if (!needs(pMember))
+                    {
+                        spared = true;
+                        continue;
+                    }
+                    if (!pLowest || pMember->GetHealthPercent() < pLowest->GetHealthPercent())
+                        pLowest = pMember;
+                }
+    if (!pLowest && spare)
+    {
+        // 11:5x (user: "Yes, all 4"): saving mana, it still heals anyone in the group below PB_TWINS_SPARE_ANY_HEALTH% (kill 11:46:
+        // a mage took Vek'lor when warlock B died and fell to Shadow Bolts).
+        Player* pLow = nullptr;
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->GetMap() == me->GetMap() && pMember->GetHealthPercent() < PB_TWINS_SPARE_ANY_HEALTH &&
+                    reaches(pMember) && (!pLow || pMember->GetHealthPercent() < pLow->GetHealthPercent()))
+                    pLow = pMember;
+        if (pLow && CastMainHeal(pLow, GetHealNeed(pLow)))
+            return true;
+        if (spared && m_twinsJobLogged != "spare")
+        {
+            m_twinsJobLogged = "spare";
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: saves mana (%.0f%%, fullest healer of its side %.0f%%): leaves tanks above %.0f%% to it",
+                me->GetName(), myMana, bestMana, PB_TWINS_SPARE_HEALTH);
+        }
+        return true;
+    }
+    if (m_twinsJobLogged == "spare")
+        m_twinsJobLogged.clear();
     return pLowest && CastMainHeal(pLowest, GetHealNeed(pLowest));
+}
+
+// 2026-11-20 10:4x (user: "shaman dead within pull ... Give him a pocket healer who runs back when in position. and let him do SOME
+// threat before running back"; fight 10:36: warrior B walked back with 0 threat, the first heal on it gave a shaman 442 threat and
+// Vek'nilash killed it): the pocket healer walks PB_TWINS_POCKET_YD behind the pulling warrior (seen from Vek'nilash), heals it only
+// while its own threat on him stays under 70% of the warrior's, and walks to its own spot once the warrior holds him within 8 yd of
+// its boss spot (or after PB_TWINS_POCKET_MS, or without warrior / emperor / boss spot).
+bool PartyBotAI::UpdateTwinsPullHealer(TwinsView const& view)
+{
+    if (!m_twinsPullHealer)
+        return false;
+    int8 const side = view.meleeSide;
+    Player* pWarrior = side >= 0 ? GetTwinsSeatHolder(side ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_MT) : nullptr;
+    Creature* pNil = view.pMelee;
+    PartyBotSpot const* pSpot = side >= 0 ? FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), side ? "boss_b" : "boss_a") : nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (view.fight && !m_twinsPullHealerMs)
+        m_twinsPullHealerMs = now ? now : 1;
+    char const* why = nullptr;
+    if (!pWarrior || !pNil || !pNil->IsAlive() || !pSpot)
+        why = "no warrior, emperor or boss spot";
+    else if (view.fight && pNil->GetVictim() == pWarrior && pWarrior->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) <= 8.0f)
+        why = "the warrior holds him on its boss spot";
+    else if (m_twinsPullHealerMs && WorldTimer::getMSTimeDiff(m_twinsPullHealerMs, now) > PB_TWINS_POCKET_MS)
+        why = "time is up";
+    if (why)
+    {
+        m_twinsPullHealer = false;
+        m_twinsPullHealerMs = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull healer): %s, back to its spot", me->GetName(), why);
+        GoToRoleSpot();
+        return false;
+    }
+    // Its place: PB_TWINS_POCKET_YD behind the warrior on the line from Vek'nilash; no floor there: on the line toward itself.
+    float dx = pWarrior->GetPositionX() - pNil->GetPositionX(), dy = pWarrior->GetPositionY() - pNil->GetPositionY();
+    float len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+    float x = pWarrior->GetPositionX() + PB_TWINS_POCKET_YD * dx / len, y = pWarrior->GetPositionY() + PB_TWINS_POCKET_YD * dy / len;
+    float z = pWarrior->GetPositionZ();
+    if (CheckSpotPlace(me->GetMap(), pWarrior->GetPositionX(), pWarrior->GetPositionY(), pWarrior->GetPositionZ(), x, y, z))
+    {
+        dx = me->GetPositionX() - pWarrior->GetPositionX();
+        dy = me->GetPositionY() - pWarrior->GetPositionY();
+        len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+        x = pWarrior->GetPositionX() + PB_TWINS_POCKET_YD * dx / len;
+        y = pWarrior->GetPositionY() + PB_TWINS_POCKET_YD * dy / len;
+        z = me->GetPositionZ();
+        me->UpdateAllowedPositionZ(x, y, z);
+    }
+    float const off = me->GetDistance(x, y, z, SizeFactor::None);
+    if (off > 5.0f && !me->IsNonMeleeSpellCasted(false) &&
+        (!me->IsMoving() || !m_twinsPocketMoveMs || WorldTimer::getMSTimeDiff(m_twinsPocketMoveMs, now) >= 1000))
+    {
+        if (!m_twinsPocketMoveMs)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull healer): follows %s %.0f yd behind", me->GetName(), pWarrior->GetName(),
+                PB_TWINS_POCKET_YD);
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        m_twinsPocketMoveMs = now ? now : 1;
+    }
+    if (!view.fight || off > 12.0f || me->IsNonMeleeSpellCasted(false))
+        return true;
+    float const myThreat = pNil->GetThreatManager().getThreat(me);
+    float const warThreat = pNil->GetThreatManager().getThreat(pWarrior);
+    if (myThreat >= 0.7f * warThreat)
+        return true; // the warrior builds threat first
+    if (pWarrior->GetHealthPercent() < 95.0f && me->IsWithinDist(pWarrior, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pWarrior))
+    {
+        if (me->IsMoving())
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle(); // an empty motion stack fails MotionMaster.cpp:181 (crash 10:46)
+        }
+        if (CastMainHeal(pWarrior, GetHealNeed(pWarrior)) && m_twinsJobLogged != "pocket")
+        {
+            m_twinsJobLogged = "pocket";
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s (pull healer): heals %s (%.0f%%, threat on %s: mine %.0f, warrior %.0f)",
+                me->GetName(), pWarrior->GetName(), pWarrior->GetHealthPercent(), pNil->GetName(), myThreat, warThreat);
+        }
+    }
+    return true;
 }
 
 bool PartyBotAI::UpdateTwins()
@@ -22565,11 +24099,33 @@ bool PartyBotAI::UpdateTwins()
     {
         m_twinsPullJob = false;
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: the emperors fight, pull walk over", me->GetName());
+        // 2026-11-20 10:2x (user: "why did you decide that warr tank has to go to the literal location of the boss when pulling so he
+        // takes 3 hits for no reason and then dies there?"; fight 10:26: the pull walk is a point walk to 2 yd in front of Vek'nilash; it
+        // went on after he aggroed, warrior B died +8 s, 104-147 yd from every healer): the pull walk stops the moment the emperors fight.
+        // 10:4x (user: "you think looking at the boss is gonna make him threat? ... let him do SOME threat before running back"; fight
+        // 10:36: it walked back with 0 threat, the first heal on it gave a shaman 442 threat, Vek'nilash killed it): it fights him until
+        // PB_TWINS_PULL_THREAT threat or PB_TWINS_PULL_MELEE_MS in melee, then walks back to its boss spot (UpdateTwinsWarrior).
+        uint8 const pullSeat = GetTwinsSeat(me);
+        if (IsTwinsWarriorSeat(pullSeat) && m_role == ROLE_TANK && view.meleeSide == GetTwinsSeatSide(pullSeat) && view.pMelee)
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle(); // an empty motion stack fails MotionMaster.cpp:181 (crash 10:46)
+            uint32 const now = WorldTimer::getMSTime();
+            m_twinsPullBackMs = now ? now : 1;
+            m_twinsPullMeleeMs = 0;
+            me->Attack(view.pMelee, true);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: %s aggroed at %.1f yd, builds threat before walking back to spot %s",
+                me->GetName(), view.pMelee->GetName(), me->GetDistance(view.pMelee, SizeFactor::None), GetRoleSpotName().c_str());
+        }
     }
     uint8 const seat = GetTwinsSeat(me);
+    if (UpdateTwinsPullHealer(view))
+        return true;
 
     // Spots: on every change of side / phase the bot walks to its new spot (also during the pull wait: melee to their side).
-    if (!m_prepareHold && !m_fireDodging && !m_twinsDrag && (view.fight || m_twinsPullJob || !m_roleSpotName.empty()))
+    // 2026-11-20 pull catch: its members walk to their catch points (UpdateTwinsCatch), not to their role spots.
+    if (!m_prepareHold && !m_fireDodging && !m_twinsDrag && !m_twinsCatchMember && (view.fight || m_twinsPullJob || !m_roleSpotName.empty()))
     {
         std::string const want = GetRoleSpotName();
         if (!want.empty() && want != m_roleSpotName && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), want.c_str()))
@@ -22596,8 +24152,55 @@ bool PartyBotAI::UpdateTwins()
                 }
             }
 
+    // 2026-11-19 23:2x (test 23:20: the emperors kneel on raised platforms ~95 yd from the boss spots, out of their 50 yd / 7 yd height
+    // aggro; walking to boss_x pulled nothing): before the fight the warrior puller walks to Vek'nilash and attacks him (he
+    // aggroes when it comes near, his brother attacks it too); in the fight it brings him to its boss spot (UpdateTwinsWarrior).
+    // 23:3x (test 23:27: MoveChase at the kneeling emperor never moved the warrior, 109.4 yd before and after): a point walk with the
+    // path to 2 yd in front of him, renewed while it stands; Charge once in its range; distance and path logged every 3 s.
+    if (!view.fight && m_twinsPullJob && IsTwinsWarriorSeat(seat) && view.pMelee && m_role == ROLE_TANK)
+    {
+        Creature* pNil = view.pMelee;
+        float const dist = me->GetDistance(pNil, SizeFactor::None);
+        uint32 const now = WorldTimer::getMSTime();
+        if (me->CanReachWithMeleeAutoAttack(pNil))
+        {
+            if (me->GetVictim() != pNil)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: attacks %s", me->GetName(), pNil->GetName());
+                me->Attack(pNil, true);
+            }
+            return true;
+        }
+        SpellEntry const* pCharge = m_spells.warrior.pCharge;
+        if (pCharge && dist <= 24.0f && me->IsWithinLOSInMap(pNil) && CanTryToCastSpell(pNil, pCharge) &&
+            DoCastSpell(pNil, pCharge) == SPELL_CAST_OK)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: Charge at %s (%.1f yd)", me->GetName(), pNil->GetName(), dist);
+            return true;
+        }
+        if (!me->IsMoving() || !m_twinsPullWalkMs || WorldTimer::getMSTimeDiff(m_twinsPullWalkMs, now) >= 3000)
+        {
+            float const angle = pNil->GetAngle(me);
+            float x = pNil->GetPositionX() + 2.0f * std::cos(angle), y = pNil->GetPositionY() + 2.0f * std::sin(angle);
+            float z = pNil->GetPositionZ();
+            me->UpdateAllowedPositionZ(x, y, z);
+            PathInfo path(me);
+            path.calculate(x, y, z, false);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: pull: walks to %s (%.1f yd, path type %u, %u points)", me->GetName(),
+                pNil->GetName(), dist, uint32(path.getPathType()), uint32(path.getPath().size()));
+            me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+            m_twinsPullWalkMs = now ? now : 1;
+        }
+        return true;
+    }
+    if (!view.fight && TryTwinsSoulstone())
+        return true;
+    if (UpdateTwinsCatch(view, seat))
+        return true;
     if (!view.fight || !me->IsInCombat())
     {
+        if (TryTwinsCounterspell(view))
+            return true;
         // Before the pull: the warlock tanks keep Shadow Ward up once the pull walk starts (Demon Armor: their own buffs).
         if (IsTwinsWarlockSeat(seat) && m_twinsPullJob && !me->IsNonMeleeSpellCasted(false))
             if (SpellEntry const* pWard = m_spells.warlock.pShadowWard)
@@ -22611,14 +24214,529 @@ bool PartyBotAI::UpdateTwins()
         return UpdateTwinsWarlock(view, seat);
     if (seat != PB_TANK_SLOT_NONE && (m_role == ROLE_TANK || me->GetClass() == CLASS_WARLOCK))
     {
+        // 2026-11-20 00:0x (fight 23:51: Mutated bugs killed 5 healers on spot center while 3 warrior tanks stood idle there, 167-220 s
+        // idle each): a backup / spare warrior tank takes a Mutated bug that attacks a raid member within PB_TWINS_BUG_GUARD of
+        // spot center (the nearest one no other tank has), holds it and comes back when it is dead.
+        // 2026-11-21 (user 07:4x: "2 bugs on a tank, does not even touch the 3rd who is killing the healers"; 07:47:46 a guard
+        // attacked a healer's bug at 5 yd, the bug stayed on the healer, dead 07:48): bugs on non-tanks first (GetTwinsGuardBug), a
+        // switch re-aims the chase (the old chase kept following the first bug), and a bug not on this tank is taunted.
+        char const* zone = "";
+        if (m_role == ROLE_TANK && me->GetClass() == CLASS_WARRIOR)
+            if (Unit* pBug = GetTwinsGuardBug(zone))
+            {
+                if (me->GetVictim() != pBug)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: takes the Mutated bug on %s (%.1f yd, %s)", me->GetName(),
+                        pBug->GetVictim() ? pBug->GetVictim()->GetName() : "nobody", me->GetDistance(pBug, SizeFactor::None), zone);
+                    me->Attack(pBug, true);
+                    if (!me->CanReachWithMeleeAutoAttack(pBug))
+                        me->GetMotionMaster()->MoveChase(pBug, 1.0f, 0.0f);
+                }
+                if (!me->CanReachWithMeleeAutoAttack(pBug) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                    me->GetMotionMaster()->MoveChase(pBug, 1.0f, 0.0f);
+                if (pBug->GetVictim() && pBug->GetVictim() != me && !me->IsNonMeleeSpellCasted(false))
+                    for (auto const& pSpell : m_spellListTaunt) // Taunt (Defensive Stance), Mocking Blow (Battle Stance); melee reach
+                        if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pBug, pSpell) && DoCastSpell(pBug, pSpell) == SPELL_CAST_OK)
+                        {
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: %s on the Mutated bug, off %s", me->GetName(),
+                                pSpell->SpellName[0].c_str(), pBug->GetVictim()->GetName());
+                            return true;
+                        }
+                if (!me->IsNonMeleeSpellCasted(false))
+                    UpdateInCombatAI_Warrior();
+                return true;
+            }
         // Backup on spot center: nothing until it covers a dead seat.
         if (me->GetVictim())
             me->AttackStop(true);
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        {
+            me->StopMoving();
+            me->GetMotionMaster()->Clear(false, true);
+            me->GetMotionMaster()->MoveIdle();
+        }
         if (m_holdPosition && !me->IsMoving())
             ReturnToHoldSpot();
         return true;
     }
     if (m_role == ROLE_HEALER)
         return UpdateTwinsHeal(view);
+    return TryTwinsCounterspell(view);
+}
+
+// Mages: Counterspell on Vek'lor's Shadow Bolt (also during the pull wait: 01:3x pull plan, the lead starts ~5 s after the pull).
+bool PartyBotAI::TryTwinsCounterspell(TwinsView const& view)
+{
+    // 2026-11-20 00:0x (fight 23:51: the warrior holding Vek'lor fell to 12% / 13%; the approved next fix): while Vek'lor attacks a
+    // warrior seat (before the warlock takeover) a mage in reach Counterspells his Shadow Bolt (10 s no Shadow Bolts); one mage per
+    // cast (claim). 2026-11-20 01:3x (pull plan): also while a warlock seat leads him (IsTwinsCounterspellVictim).
+    if (me->GetClass() == CLASS_MAGE && view.fight && view.pCaster && m_spells.mage.pCounterspell && !me->IsNonMeleeSpellCasted(false))
+        if (Spell const* pCast = view.pCaster->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+            if (pCast->m_spellInfo->Id == PB_TWINS_SHADOW_BOLT && view.pCaster->GetVictim() && view.pCaster->GetVictim()->IsPlayer() &&
+                IsTwinsCounterspellVictim(view.pCaster, view.pCaster->GetVictim()->ToPlayer()) &&
+                CanTryToCastSpell(view.pCaster, m_spells.mage.pCounterspell))
+            {
+                static std::mutex s_counterMutex;
+                static std::map<ObjectGuid, uint32> s_counterClaim; // Vek'lor -> claim time
+                {
+                    std::lock_guard<std::mutex> lock(s_counterMutex);
+                    uint32& claim = s_counterClaim[view.pCaster->GetObjectGuid()];
+                    if (claim && WorldTimer::getMSTimeDiff(claim, WorldTimer::getMSTime()) < 1500)
+                        return false;
+                    claim = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+                }
+                if (DoCastSpell(view.pCaster, m_spells.mage.pCounterspell) == SPELL_CAST_OK)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: Counterspell on %s's Shadow Bolt (he attacks %s)", me->GetName(),
+                        view.pCaster->GetName(), view.pCaster->GetVictim()->GetName());
+                    return true;
+                }
+            }
     return false;
+}
+
+// Vek'lor's Shadow Bolt on this player is Counterspelled: a warrior seat (before the warlock takeover), or a warlock seat while he
+// stands more than PB_TWINS_LOR_PLACED off that seat's boss spot (2026-11-20 01:3x pull plan: the pull; warlock A died under his
+// bolts in 2 of 4 pulls).
+bool PartyBotAI::IsTwinsCounterspellVictim(Creature const* pLor, Player const* pVictim) const
+{
+    uint8 const seat = GetTwinsSeat(pVictim);
+    if (IsTwinsWarriorSeat(seat))
+        return true;
+    if (!IsTwinsWarlockSeat(seat))
+        return false;
+    int8 const side = GetTwinsSeatSide(seat);
+    if (side < 0)
+        return false;
+    PartyBotSpot const* pSpot = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), side ? "boss_b" : "boss_a");
+    return pSpot && pLor->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) > PB_TWINS_LOR_PLACED;
+}
+
+// 2026-11-20: the Mutated bug a backup / spare warrior tank takes. Own zone: spot center (PB_TWINS_BUG_GUARD) or its stair
+// (PB_TWINS_BUG_GUARD_STAIRS). A bug another tank holds (attacks that tank, which attacks it) is never taken.
+// 2026-11-21 (user 07:4x: "2 bugs on a tank, does not even touch the 3rd who is killing the healers"): rank instead of nearest:
+// 0 bug on a non-tank, 1 the same but another tank already goes for it, 2 bug on another tank that does not attack it, 3 the same
+// but claimed, 4 bug on this tank; lowest rank, then nearest; the current target wins a tie (no flapping between equal bugs).
+// The backup warrior (ot4, center) with nothing but bugs on itself also covers bugs outside every zone (PB_TWINS_BUG_FAR, fight
+// 12:39) and a stair zone whose spare tank (ot6 stairs_a, ot7 stairs_b) is dead or already holds a bug (07:4x: the busy stair
+// guard left its healers open, the far rule skipped the stair zones).
+Unit* PartyBotAI::GetTwinsGuardBug(char const*& zone) const
+{
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    bool const onStairs = m_roleSpotName.compare(0, 7, "stairs_") == 0;
+    PartyBotSpot const* pCenter = FindSpot(spots, onStairs ? m_roleSpotName.c_str() : "center");
+    if (!pCenter)
+        return nullptr;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Group* pGroup = me->GetGroup();
+    auto const rankOf = [&](Creature const* pBug) -> int // -1 = not a bug to take
+    {
+        if (!pBug->IsAlive() || !pBug->HasAura(PB_TWINS_MUTATE_BUG) || !pBug->IsInCombat() || !pBug->GetVictim())
+            return -1;
+        Player const* pVictim = pBug->GetVictim()->ToPlayer();
+        if (!pVictim)
+            return -1;
+        if (pVictim == me)
+            return 4;
+        bool const victimTank = GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE;
+        if (victimTank && pVictim->GetVictim() == pBug)
+            return -1; // another tank holds it
+        bool claimed = false;
+        if (pGroup)
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !claimed; itr = itr->next())
+                if (Player const* pOther = itr->getSource())
+                    claimed = pOther != me && pOther->IsAlive() && pOther->GetVictim() == pBug &&
+                        GetSlotOf(slots, pOther) != PB_TANK_SLOT_NONE;
+        return (victimTank ? 2 : 0) + (claimed ? 1 : 0);
+    };
+    Unit* pBest = nullptr;
+    int bestRank = 0;
+    float bestDist = 0.0f;
+    auto const consider = [&](Creature* pBug, int rank, char const* where)
+    {
+        float const dist = me->GetDistance(pBug, SizeFactor::None);
+        bool better = !pBest || rank < bestRank;
+        if (!better && rank == bestRank && me->GetVictim() != pBest)
+            better = me->GetVictim() == pBug || dist < bestDist;
+        if (better)
+        {
+            pBest = pBug;
+            bestRank = rank;
+            bestDist = dist;
+            zone = where;
+        }
+    };
+    float const guard = onStairs ? PB_TWINS_BUG_GUARD_STAIRS : PB_TWINS_BUG_GUARD;
+    for (uint32 entry : { uint32(PB_TWINS_BUG_SCARAB), uint32(PB_TWINS_BUG_SCORPION) })
+    {
+        std::list<Creature*> bugs;
+        me->GetCreatureListWithEntryInGrid(bugs, entry, 60.0f);
+        for (Creature* pBug : bugs)
+        {
+            int const rank = rankOf(pBug);
+            if (rank >= 0 && pBug->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None) <= guard)
+                consider(pBug, rank, onStairs ? m_roleSpotName.c_str() : "center");
+        }
+    }
+    if ((pBest && bestRank < 4) || onStairs || GetTwinsSeat(me) != PB_TANK_SLOT_OT1 + 3)
+        return pBest;
+    // Backup warrior: far bugs and the stair zones of a dead / busy spare tank.
+    PartyBotSpot const* pStairs[2] = { FindSpot(spots, "stairs_a"), FindSpot(spots, "stairs_b") };
+    bool stairsOpen[2] = { false, false };
+    for (int side = 0; side < 2; ++side)
+    {
+        if (!pStairs[side])
+            continue;
+        Player const* pGuard = nullptr;
+        if (pGroup)
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !pGuard; itr = itr->next())
+                if (Player const* pMember = itr->getSource())
+                    if (GetSlotOf(slots, pMember) == PB_TANK_SLOT_OT1 + 5 + side)
+                        pGuard = pMember;
+        stairsOpen[side] = !pGuard || !pGuard->IsAlive() || !pGuard->IsInMap(me) ||
+            (pGuard->GetVictim() && pGuard->GetVictim()->HasAura(PB_TWINS_MUTATE_BUG));
+    }
+    for (uint32 entry : { uint32(PB_TWINS_BUG_SCARAB), uint32(PB_TWINS_BUG_SCORPION) })
+    {
+        std::list<Creature*> bugs;
+        me->GetCreatureListWithEntryInGrid(bugs, entry, PB_TWINS_BUG_FAR);
+        for (Creature* pBug : bugs)
+        {
+            int const rank = rankOf(pBug);
+            if (rank < 0 || rank == 4 || pBug->GetDistance(pCenter->x, pCenter->y, pCenter->z, SizeFactor::None) <= PB_TWINS_BUG_GUARD)
+                continue;
+            char const* where = "outside the guard zones";
+            bool skip = false;
+            for (int side = 0; side < 2 && !skip; ++side)
+                if (pStairs[side] && pBug->GetDistance(pStairs[side]->x, pStairs[side]->y, pStairs[side]->z, SizeFactor::None) <=
+                    PB_TWINS_BUG_GUARD_STAIRS)
+                {
+                    // 2026-11-21 (user: tanks run back and forth; fights 08:10 / 08:19: ot4 ran 43-73 yd for bugs on warrior A at boss_a):
+                    // in a stair zone only bugs on non-tanks (rank 0-1). Outside every zone any bug stays its job (10:37 / 10:38: a bug
+                    // on warrior B at Vek'nilash's platform, no tank came, it died).
+                    skip = !stairsOpen[side] || rank > 1;
+                    where = side ? "stairs_b, its guard is busy or dead" : "stairs_a, its guard is busy or dead";
+                }
+            if (!skip)
+                consider(pBug, rank, where);
+        }
+    }
+    return pBest;
+}
+
+// =====================================================================================================================
+// 2026-11-19 23:xx Anchor spots (user: "I only save 3 anchors: center, left, right. Everything else is placed automatically";
+// reusable for every boss). Plan lines anchors / layout / place / limit. Each place line puts its spot at a distance from a
+// base point toward a direction point (turned by its angle); the distance is searched inside its range, the angle up to
+// +-30 degrees, until the point has floor on the base's floor, sight from the base, a walkable path from the first anchor and
+// meets every limit with the spots placed before it. A rule no point meets keeps the closest point and is reported with the
+// anchor to move. The results are saved as the plan's normal spots (bots, markers, Spots step and Check use them as before).
+// =====================================================================================================================
+#define PB_ANCHOR_STEP_YD 0.5f
+#define PB_ANCHOR_ANGLE_STEP 5.0f
+#define PB_ANCHOR_ANGLE_MAX 30.0f
+#define PB_ANCHOR_WALK_END_YD 2.5f        // the walkable path must end this close to the point
+
+std::string PartyBotAI::GetSpotLabel(std::string const& name)
+{
+    std::string text = name.compare(0, 7, "anchor_") == 0 ? name.substr(7) : name;
+    std::replace(text.begin(), text.end(), '_', ' ');
+    if (!text.empty())
+        text[0] = char(toupper(uint8(text[0])));
+    if (text.size() >= 2 && text[text.size() - 2] == ' ')
+        text.back() = char(toupper(uint8(text.back())));
+    return text;
+}
+
+namespace
+{
+struct AnchorPoint
+{
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+};
+float AnchorDist(AnchorPoint const& a, AnchorPoint const& b)
+{
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+}
+float AnchorDist2d(AnchorPoint const& a, AnchorPoint const& b)
+{
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+}
+// Distance of p from the straight line through a and b (2D).
+float AnchorLineDist(AnchorPoint const& p, AnchorPoint const& a, AnchorPoint const& b)
+{
+    float const len = AnchorDist2d(a, b);
+    if (len < 0.1f)
+        return AnchorDist2d(p, a);
+    return std::fabs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / len;
+}
+}
+
+bool PartyBotAI::ComputeAnchorSpots(Player* pLeader, std::string const& planName, std::vector<std::string>& notes,
+    std::vector<std::string>& problems, uint32* pPlaced)
+{
+    notes.clear();
+    problems.clear();
+    if (pPlaced)
+        *pPlaced = 0;
+    uint32 const mapId = pLeader->GetMapId();
+    PartyBotBossProfile plan;
+    std::string ignored;
+    if (!LoadBossProfile(mapId, planName, plan, ignored) || plan.extras.anchors.empty())
+        return false;
+    PartyBotPlanExtras const& ex = plan.extras;
+    std::vector<PartyBotSpot> const saved = GetPlanSpots(pLeader->GetObjectGuid(), mapId, planName);
+    std::map<std::string, AnchorPoint> points;                 // anchors and spots placed so far
+    for (std::string const& anchor : ex.anchors)
+    {
+        std::string const name = "anchor_" + anchor;
+        if (PartyBotSpot const* pSpot = FindSpot(saved, name.c_str()))
+            points[name] = { pSpot->x, pSpot->y, pSpot->z };
+        else
+            problems.push_back("Save " + GetSpotLabel(name) + " first.");
+    }
+    if (!problems.empty())
+        return false;
+    Map* pMap = pLeader->GetMap();
+    AnchorPoint const walkStart = points["anchor_" + ex.anchors.front()];
+    std::map<std::string, PartyBotPlace const*> placeOf;
+    for (PartyBotPlace const& place : ex.places)
+        placeOf[place.spot] = &place;
+    // Messages use the plan's own button labels (Warlock A), else the spot name made readable.
+    std::map<std::string, std::string> labels;
+    for (std::vector<PartyBotPlanSpot> const* pList : { &plan.planSpots, &plan.computedPlanSpots })
+        for (PartyBotPlanSpot const& planSpot : *pList)
+            labels[planSpot.name] = planSpot.label.compare(0, 5, "Save ") == 0 ? planSpot.label.substr(5) : planSpot.label;
+    auto const GetSpotLabel = [&labels](std::string const& name)
+    {
+        auto const itr = labels.find(name);
+        return itr != labels.end() ? itr->second : PartyBotAI::GetSpotLabel(name);
+    };
+    // The anchor a spot comes from (its direction anchor for "full" places, else its base's), for the advice.
+    std::function<std::string(std::string const&)> anchorOf = [&](std::string const& name) -> std::string
+    {
+        if (name.compare(0, 7, "anchor_") == 0)
+            return name;
+        auto const itr = placeOf.find(name);
+        if (itr == placeOf.end())
+            return name;
+        if (itr->second->full && itr->second->toward.compare(0, 7, "anchor_") == 0)
+            return itr->second->toward;
+        return anchorOf(itr->second->from);
+    };
+    auto const walkable = [&](AnchorPoint const& p)
+    {
+        // 2026-11-19 23:1x (test: spot Center = the first anchor itself failed "no walkable floor", every spot measured from it
+        // failed too): the walk's own start point is walkable.
+        if (AnchorDist2d(p, walkStart) < 1.0f)
+            return true;
+        PathInfo path(pLeader);
+        path.calculate(Vector3(walkStart.x, walkStart.y, walkStart.z), Vector3(p.x, p.y, p.z), false, false);
+        uint32 const type = path.getPathType();
+        if (type & PATHFIND_NOT_USING_PATH)
+            return true; // no navigation mesh here: floor + sight decide
+        if (type & PATHFIND_NOPATH)
+            return false;
+        Vector3 const end = path.getActualEndPosition();
+        return std::fabs(end.x - p.x) + std::fabs(end.y - p.y) <= PB_ANCHOR_WALK_END_YD * 1.5f &&
+            AnchorDist2d({ end.x, end.y, end.z }, p) <= PB_ANCHOR_WALK_END_YD;
+    };
+    // Limits between this spot and the points known so far: summed shortfall in yards (0 = all met).
+    auto const limitMiss = [&](std::string const& name, AnchorPoint const& p, PartyBotLimit const** ppWorst, float* pWorstDist)
+    {
+        float miss = 0.0f, worst = 0.0f;
+        for (PartyBotLimit const& limit : ex.limits)
+        {
+            std::string other;
+            if (limit.a == name)
+                other = limit.b;
+            else if (limit.b == name)
+                other = limit.a;
+            else
+                continue;
+            auto const itr = points.find(other);
+            if (itr == points.end())
+                continue;
+            float const d = AnchorDist(p, itr->second);
+            float const off = d < limit.minYards ? limit.minYards - d : d > limit.maxYards ? d - limit.maxYards : 0.0f;
+            miss += off;
+            if (off > worst)
+            {
+                worst = off;
+                if (ppWorst)
+                    *ppWorst = &limit;
+                if (pWorstDist)
+                    *pWorstDist = d;
+            }
+        }
+        return miss;
+    };
+    std::vector<PartyBotSpot> computed;
+    for (PartyBotPlace const& place : ex.places)
+    {
+        auto const fromItr = points.find(place.from);
+        auto const towardItr = points.find(place.toward);
+        if (fromItr == points.end() || towardItr == points.end())
+        {
+            problems.push_back(GetSpotLabel(place.spot) + ": the plan line names " + (fromItr == points.end() ? place.from : place.toward) +
+                ", which is no anchor and no spot placed before it (fix the plan file).");
+            continue;
+        }
+        AnchorPoint const base = fromItr->second, target = towardItr->second;
+        float const len = AnchorDist2d(base, target);
+        float const direction = len < 0.1f ? 0.0f : std::atan2(target.y - base.y, target.x - base.x);
+        float const wanted = place.full ? len : place.yards;
+        float const start = std::max(place.minYards, std::min(place.maxYards, wanted));
+        if (place.full && place.from.compare(0, 7, "anchor_") == 0 && place.toward.compare(0, 7, "anchor_") == 0 &&
+            (len > place.maxYards + 0.5f || len < place.minYards - 0.5f))
+        {
+            char line[400];
+            snprintf(line, sizeof(line), "%s is %.0f yd from %s: %s placed %.0f yd from %s (allowed %.0f-%.0f). To have it exactly on %s, move %s "
+                "about %.0f yd %s %s.", GetSpotLabel(place.toward).c_str(), len, GetSpotLabel(place.from).c_str(), GetSpotLabel(place.spot).c_str(),
+                start, GetSpotLabel(place.from).c_str(), place.minYards, place.maxYards, GetSpotLabel(place.toward).c_str(),
+                GetSpotLabel(place.toward).c_str(), std::fabs(len - start), len > start ? "closer to" : "farther from", GetSpotLabel(place.from).c_str());
+            notes.push_back(line);
+        }
+        // Candidates: the angle first (0, +5, -5, .. +-30), at each angle the distance from the wanted one outward in the range.
+        std::vector<float> distances = { start };
+        for (float step = PB_ANCHOR_STEP_YD; start - step >= place.minYards - 0.01f || start + step <= place.maxYards + 0.01f; step += PB_ANCHOR_STEP_YD)
+        {
+            if (start + step <= place.maxYards + 0.01f)
+                distances.push_back(start + step);
+            if (start - step >= place.minYards - 0.01f)
+                distances.push_back(start - step);
+        }
+        bool found = false, fallback = false;
+        AnchorPoint best, fallbackPoint;
+        float fallbackMiss = 0.0f;
+        for (float offset = 0.0f; !found && offset <= PB_ANCHOR_ANGLE_MAX + 0.01f; offset = offset > 0.0f ? -offset : -offset + PB_ANCHOR_ANGLE_STEP)
+        {
+            float const angle = direction + (place.angle + offset) * float(M_PI) / 180.0f;
+            for (float d : distances)
+            {
+                AnchorPoint p = { base.x + d * std::cos(angle), base.y + d * std::sin(angle), base.z };
+                if (CheckSpotPlace(pMap, base.x, base.y, base.z, p.x, p.y, p.z))
+                    continue; // no floor here, lava, or a wall between
+                float const miss = limitMiss(place.spot, p, nullptr, nullptr);
+                if (miss > 0.01f && fallback && miss >= fallbackMiss)
+                    continue;
+                if (!walkable(p))
+                    continue;
+                if (miss <= 0.01f)
+                {
+                    best = p;
+                    found = true;
+                    break;
+                }
+                fallback = true;
+                fallbackPoint = p;
+                fallbackMiss = miss;
+            }
+        }
+        if (!found && !fallback)
+        {
+            problems.push_back(GetSpotLabel(place.spot) + ": no walkable floor in sight of " + GetSpotLabel(place.from) + " at " +
+                std::to_string(int32(place.minYards)) + "-" + std::to_string(int32(place.maxYards)) + " yd. Move " +
+                GetSpotLabel(anchorOf(place.from)) + " a few yd away from walls, stairs and edges.");
+            // The unchecked point is kept, so the spots measured from this one are still computed (and checked).
+            float const angle = direction + place.angle * float(M_PI) / 180.0f;
+            best = { base.x + start * std::cos(angle), base.y + start * std::sin(angle), base.z };
+        }
+        else if (!found)
+        {
+            best = fallbackPoint;
+            PartyBotLimit const* pWorst = nullptr;
+            float dist = 0.0f;
+            limitMiss(place.spot, best, &pWorst, &dist);
+            if (pWorst)
+            {
+                std::string const other = pWorst->a == place.spot ? pWorst->b : pWorst->a;
+                std::string const anchorA = anchorOf(place.spot), anchorB = anchorOf(other);
+                char line[480];
+                bool const tooClose = dist < pWorst->minYards;
+                float const short_ = tooClose ? pWorst->minYards - dist : dist - pWorst->maxYards;
+                PartyBotPlace const* pOtherPlace = placeOf.count(other) ? placeOf[other] : nullptr;
+                // Both spots already at the far end of their ranges from the same base anchor: only the angle at the base helps.
+                bool const angleBound = tooClose && place.full && pOtherPlace && pOtherPlace->full && pOtherPlace->from == place.from &&
+                    place.from.compare(0, 7, "anchor_") == 0 && AnchorDist2d(base, best) >= place.maxYards - 1.0f &&
+                    points.count(pOtherPlace->toward);
+                if (angleBound)
+                {
+                    float const off = AnchorLineDist(base, target, points[pOtherPlace->toward]);
+                    snprintf(line, sizeof(line), "%s to %s is %.0f yd (needs %.0f-%.0f): %s is not between %s and %s. Move %s about %.0f yd toward "
+                        "the straight line from %s to %s.", GetSpotLabel(place.spot).c_str(), GetSpotLabel(other).c_str(), dist, pWorst->minYards,
+                        pWorst->maxYards, GetSpotLabel(place.from).c_str(), GetSpotLabel(place.toward).c_str(),
+                        GetSpotLabel(pOtherPlace->toward).c_str(), GetSpotLabel(place.from).c_str(), std::max(1.0f, off),
+                        GetSpotLabel(place.toward).c_str(), GetSpotLabel(pOtherPlace->toward).c_str());
+                }
+                else if (anchorA != anchorB)
+                    snprintf(line, sizeof(line), "%s to %s is %.0f yd (needs %.0f-%.0f): move %s and %s about %.0f yd %s.",
+                        GetSpotLabel(place.spot).c_str(), GetSpotLabel(other).c_str(), dist, pWorst->minYards, pWorst->maxYards,
+                        GetSpotLabel(anchorA).c_str(), GetSpotLabel(anchorB).c_str(), std::max(1.0f, short_),
+                        tooClose ? "farther apart" : "closer together");
+                else
+                    snprintf(line, sizeof(line), "%s to %s is %.0f yd (needs %.0f-%.0f): move %s about %.0f yd so there is more open floor.",
+                        GetSpotLabel(place.spot).c_str(), GetSpotLabel(other).c_str(), dist, pWorst->minYards, pWorst->maxYards,
+                        GetSpotLabel(anchorA).c_str(), std::max(1.0f, short_));
+                problems.push_back(line);
+            }
+        }
+        points[place.spot] = best;
+        PartyBotSpot spot = { place.spot, best.x, best.y, best.z };
+        // 2026-11-20 (user: "spread out casters and over all center" against Blizzard): plan line spacing overrides the layout.
+        auto const spacingItr = ex.spacing.find(place.spot);
+        bool const ownSpacing = place.group && spacingItr != ex.spacing.end();
+        bool const groupStack = place.group && ex.layout == "stack" && !ownSpacing;
+        spot.style = place.group && !groupStack ? PB_SPOT_CLOSE : PB_SPOT_STACKED;
+        spot.yards = spot.style != PB_SPOT_CLOSE ? 0.0f : ownSpacing ? spacingItr->second : (ex.layout == "spread" ? 5.0f : 2.0f);
+        computed.push_back(spot);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anchor] %s: %s %s at %.1f %.1f %.1f (%.1f yd from %s, %s)", pLeader->GetName(),
+            planName.c_str(), place.spot.c_str(), best.x, best.y, best.z, AnchorDist(base, best), place.from.c_str(),
+            found ? "all rules met" : "CLOSEST POINT, a rule is not met");
+    }
+    // Save: the computed spots replace their old places (hand-saved or computed before); anchors and other spots stay.
+    std::string owner;
+    int32 const result = EditLeaderSpots(pLeader, [&computed](std::vector<PartyBotSpot>& spots)
+    {
+        for (PartyBotSpot const& spot : computed)
+        {
+            DetachFromSpreadGroups(spots, spot.name);
+            auto const itr = std::find_if(spots.begin(), spots.end(), [&spot](PartyBotSpot const& s) { return s.name == spot.name; });
+            if (itr != spots.end())
+                *itr = spot;
+            else
+                spots.push_back(spot);
+        }
+        return true;
+    }, owner, planName);
+    if (result < 0)
+    {
+        problems.push_back("Could not write the plan file.");
+        return false;
+    }
+    if (pPlaced)
+        *pPlaced = uint32(computed.size());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anchor] %s: %s: %u spot(s) computed (layout %s), %u note(s), %u problem(s)", pLeader->GetName(),
+        planName.c_str(), uint32(computed.size()), ex.layout.c_str(), uint32(notes.size()), uint32(problems.size()));
+    return true;
+}
+
+bool PartyBotAI::SetAnchorLayout(Player* pLeader, std::string const& planName, std::string const& layout)
+{
+    uint32 const mapId = pLeader->GetMapId();
+    {
+        std::lock_guard<std::mutex> lock(s_bossMutex);
+        auto const itr = s_activeBoss.find(pLeader->GetObjectGuid());
+        if (itr != s_activeBoss.end() && itr->second.mapId == mapId && itr->second.name == planName)
+        {
+            itr->second.extras.layout = layout;
+            return WriteBossProfile(itr->second);
+        }
+    }
+    PartyBotBossProfile profile;
+    std::string problems;
+    if (!LoadBossProfile(mapId, planName, profile, problems))
+        return false;
+    profile.extras.layout = layout;
+    return WriteBossProfile(profile);
 }
