@@ -980,6 +980,7 @@ bool ChatHandler::HandlePartyBotAddCommand(char* args)
     bool levelGiven = false;
     bool roleGiven = false;
     std::string roleWord;
+    std::string specTag; // 33: "fire" = fire mage talents
     CombatBotRoles botRole = ROLE_INVALID;
     // Custom levels only for GM accounts or when checks are skipped.
     bool const mayChooseLevel = GetSession()->GetSecurity() > SEC_PLAYER || sWorld.getConfig(CONFIG_BOOL_PARTY_BOT_SKIP_CHECKS);
@@ -1015,6 +1016,8 @@ bool ChatHandler::HandlePartyBotAddCommand(char* args)
             roleWord = word;
             botRole = roleWords.at(word);
         }
+        else if (word == "fire") // 33 (raid_naxx.txt "mage fire"): the fire talent template (mages only)
+            specTag = word;
         else if (!word.empty() && std::all_of(word.begin(), word.end(), ::isdigit))
         {
             if (!mayChooseLevel)
@@ -1025,11 +1028,13 @@ bool ChatHandler::HandlePartyBotAddCommand(char* args)
             botLevel = std::stoul(word);
         }
         else
-            return refuse("Unknown word '" + word + "'. Use race, male/female, class, role (tank, healer, dps, melee, ranged) or level.");
+            return refuse("Unknown word '" + word + "'. Use race, male/female, class, role (tank, healer, dps, melee, ranged), fire (mage) or level.");
     }
 
     if (!botClass && !botRace && !roleGiven && botGender == GENDER_NONE)
         return refuse("Incorrect syntax. Expected race, male/female, class and/or role.");
+    if (!specTag.empty() && botClass != CLASS_MAGE)
+        return refuse("'fire' needs the class word mage (fire mage talents).");
 
     Team const team = pPlayer->GetTeam();
     uint32 const teamRaceMask = team == ALLIANCE ? RACEMASK_ALLIANCE : RACEMASK_HORDE;
@@ -1087,6 +1092,7 @@ bool ChatHandler::HandlePartyBotAddCommand(char* args)
 
     PartyBotAI* ai = new PartyBotAI(pPlayer, nullptr, botRole, botRace, botClass, botLevel, pPlayer->GetMapId(), pPlayer->GetMap()->GetInstanceId(), x, y, z, pPlayer->GetOrientation());
     ai->m_gender = botGender;
+    ai->m_specTag = specTag;
     if (sPlayerBotMgr.AddBot(ai))
         PSendSysMessage("New party bot added: %s%s %s, %s.",
             botGender == GENDER_NONE ? "" : (botGender == GENDER_MALE ? "male " : "female "),
@@ -2021,6 +2027,8 @@ bool ChatHandler::HandlePartyBotCloakCommand(char* args)
 // 30 (GL3, user 2026-11-19): gear 3 = pre-AQ40 outfit; gear nr = nature resistance pieces of the role (tanks heavy,
 // fury/healer shaman/rogue two pieces, others none); gear sr = warlocks' shadow resistance set. Both work like fr
 // (test pieces created at gear level 3, "normal" puts the exact items back).
+// 33 (Naxx, user 2026-11-20): gear 4 = pre-Naxx outfit, gear 5 = pre-Sapphiron/Kel'Thuzad outfit; gear frostr = frost resistance
+// sets (gear level 5 test pieces, Sapphiron), gear 4hm = fury warriors' tank set (Four Horsemen); "normal" undoes both.
 bool ChatHandler::HandlePartyBotGearCommand(char* args)
 {
     Player* pPlayer = GetSession()->GetPlayer();
@@ -2028,7 +2036,8 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
     std::string const first = args ? std::string(args) : std::string();
     bool const normal = first.compare(0, 6, "normal") == 0;
     PartyBotGearSwap swap = PB_GEAR_SWAP_NONE;
-    for (PartyBotGearSwap const candidate : { PB_GEAR_SWAP_FR, PB_GEAR_SWAP_ONYXIA, PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
+    for (PartyBotGearSwap const candidate : { PB_GEAR_SWAP_FR, PB_GEAR_SWAP_ONYXIA, PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR, PB_GEAR_SWAP_FROSTR,
+        PB_GEAR_SWAP_4HM })
     {
         std::string const name = GetGearSwapName(candidate);
         if (first.compare(0, name.size(), name) == 0 && (first.size() == name.size() || first[name.size()] == ' '))
@@ -2036,9 +2045,9 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
     }
     if (normal || swap != PB_GEAR_SWAP_NONE)
         ExtractArg(&args);
-    if (!normal && swap == PB_GEAR_SWAP_NONE && (!ExtractUInt32(&args, level) || level < 1 || level > 3))
+    if (!normal && swap == PB_GEAR_SWAP_NONE && (!ExtractUInt32(&args, level) || level < 1 || level > 5))
     {
-        SendSysMessage("Usage: .partybot gear 1|2|3|fr|onyxia|nr|sr|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, 3 = pre-AQ40 outfit, fr/onyxia/nr/sr = gear swap (nr/sr: gear level 3), normal = undo it). Select a bot, or add 'all'.");
+        SendSysMessage("Usage: .partybot gear 1|2|3|4|5|fr|onyxia|nr|sr|frostr|4hm|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, 3 = pre-AQ40 outfit, 4 = pre-Naxx outfit, 5 = pre-Sapphiron/Kel'Thuzad outfit, fr/onyxia/nr/sr/frostr/4hm = gear swap (fr = FIRE resistance, nr/sr: gear level 3+, frostr = frost resistance: gear level 5, 4hm = fury tank set: gear level 4+), normal = undo it). Select a bot, or add 'all'.");
         SetSentErrorMessage(true);
         return false;
     }

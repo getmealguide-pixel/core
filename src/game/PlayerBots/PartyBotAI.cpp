@@ -179,6 +179,10 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_ORB_EGG_TIMEOUT 30000             // 25: ms to reach and break one egg (else skipped for now)
 #define PB_ITEM_FLASK_TITANS 13510
 #define PB_ITEM_FLASK_WISDOM 13511
+#define PB_ITEM_FLASK_SUPREME_POWER 13512   // 33: Naxx casters
+#define PB_SPELL_FROST_RES_TOTEM_1 8181     // 33: Frost Resistance Totem ranks (+30 / +45 / +60 frost resistance)
+#define PB_SPELL_FROST_RES_TOTEM_2 10478
+#define PB_SPELL_FROST_RES_TOTEM_3 10479
 #define PB_POTION_HEALTH_PCT 35.0f            // warrior/rogue/tank: healing potion when attacked below this
 #define PB_MANA_POTION_PCT 50.0f              // mana users: mana potion at or below this
 #define PB_BANDAGE_HEALTH_PCT 50.0f          // tank, melee, ranged: bandage below this
@@ -212,6 +216,7 @@ static Item* FindInventoryItem(Player const* pPlayer, uint32 itemId)
 enum PartyBotSpells
 {
     PB_SPELL_AUTO_SHOT = 75,
+    PB_SPELL_FIRE_VULNERABILITY = 22959, // 33: Improved Scorch debuff (5 stacks, 3% fire damage taken each, 30 s)
     PB_SPELL_SHOOT_WAND = 5019,
     PB_SPELL_SHOOT_BOW = 2480,
     PB_SPELL_SHOOT_GUN = 7918,
@@ -1767,6 +1772,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 22: a boss gear swap whose profile ended while this bot was dead (or away) is undone now.
     if (HasGearSwap() && m_gearSwapFromProfile && !HasActiveBossProfile(m_leaderGuid))
         RestoreGearSwap("boss profile ended");
+    UpdateTankWeapons(); // 33: Thunderfury follows the main tank slot (gear level 4+, out of combat, every 2 s)
 
     // 23: last health loss (bandages break on any damage; Vael's Fire Nova hits the raid every 2 s).
     if (me->GetHealth() < m_lastHealth)
@@ -4744,6 +4750,13 @@ bool PartyBotAI::UpdatePlanCures()
     return false;
 }
 
+// 33: sharpening stones / weapon oils (temporary weapon enchant): used on the main-hand weapon, standing (3 s cast).
+static bool IsWeaponBuffItem(ItemPrototype const* pProto)
+{
+    SpellEntry const* pSpell = pProto ? sSpellMgr.GetSpellEntry(pProto->Spells[0].SpellId) : nullptr;
+    return pSpell && pSpell->Effect[EFFECT_INDEX_0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY;
+}
+
 bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
 {
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
@@ -4770,6 +4783,28 @@ bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
 
     float const healthPct = me->GetHealthPercent();
     float const manaPct = me->GetMaxPower(POWER_MANA) ? me->GetPowerPercent(POWER_MANA) : 0.0f;
+    // 33: stone / oil on the main-hand weapon (Player::CastItemUseSpell with an item target, like CastWeaponBuff).
+    if (IsWeaponBuffItem(pProto))
+    {
+        Item* pWeapon = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+        if (pWeapon && !pWeapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))
+        {
+            SpellCastTargets targets;
+            targets.setItemTarget(pWeapon);
+            Spell* spell = new Spell(me, pSpellEntry, false);
+            spell->SetCastItem(pItem);
+            if (spell->prepare(std::move(targets)) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: uses %s on %s (%s)", me->GetName(), pProto->Name1,
+                    pWeapon->GetProto()->Name1, why);
+                return true;
+            }
+        }
+        if (added)
+            me->DestroyItemCount(itemId, 1, true);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: could not use %s on the main-hand weapon (%s)", me->GetName(), pProto->Name1, why);
+        return false;
+    }
     if (UseItemEffect(pItem)) // the item may be gone now (used up)
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: uses %s (%s, health %.0f%%, mana %.0f%%)",
@@ -4798,7 +4833,7 @@ uint8 PartyBotAI::GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId)
     uint8 const mode = itr == s_consumeModes.end() ? PB_CONSUMES_AUTO : itr->second;
     if (mode != PB_CONSUMES_AUTO)
         return mode;
-    return mapId == 469 ? PB_CONSUMES_FULL : PB_CONSUMES_OFF;
+    return mapId == 469 || mapId == 533 ? PB_CONSUMES_FULL : PB_CONSUMES_OFF; // 33: Naxxramas too
 }
 
 // Flask (Titans: tanks + melee; Distilled Wisdom: hunters, casters, healers), used by UpdateConsumes; a buff
@@ -4806,8 +4841,30 @@ uint8 PartyBotAI::GetConsumeMode(ObjectGuid leaderGuid, uint32 mapId)
 // 2026-11-19 19:4x (user: "they use ONLY flask, no other elixirs or other stuff ... consumes that exist in 1.6 and before"): by
 // role also the elixirs and food below (item_template patch 0-1 = 1.2-1.3; Mageblood Potion 1.7 and Elixir of Greater Firepower
 // 1.10 left out). Food only out of combat, standing (UpdateConsumes).
-static std::vector<uint32> GetRoleElixirs(uint8 role, uint8 cls)
+// 33 (Naxxramas map 533 only, spec claude/GL4_GL5_NAXX_GEAR.md, user 2026-11-20; every item patch <= 1.10, no world buffs; Juju
+// items left out until the user decides): tanks Superior Defense, Fortitude, Mongoose, Dirge's Kickin' Chimaerok Chops; fury Mongoose,
+// Giants, Elemental Sharpening Stone, Smoked Desert Dumplings; rogues the same with Grilled Squid; hunters Mongoose, Grilled Squid;
+// mages Greater Arcane, Greater Firepower, Brilliant Wizard Oil; warlocks Greater Arcane, Shadow Power, Brilliant Wizard Oil; healers
+// Mageblood Potion, Brilliant Mana Oil, Nightfin Soup. Mana potions / runes / healing potions stay with the fight rules (UpdateSurvival).
+// Every other map: the list below, unchanged.
+static std::vector<uint32> GetRoleElixirs(uint8 role, uint8 cls, uint32 mapId)
 {
+    if (mapId == 533)
+    {
+        if (role == ROLE_TANK)
+            return { 13445, 3825, 13452, 21023 };
+        if (role == ROLE_MELEE_DPS)
+            return cls == CLASS_ROGUE ? std::vector<uint32>{ 13452, 9206, 18262, 13928 } : std::vector<uint32>{ 13452, 9206, 18262, 20452 };
+        if (role == ROLE_HEALER)
+            return { 20007, 20748, 13931 };
+        if (cls == CLASS_HUNTER)
+            return { 13452, 13928 };
+        if (cls == CLASS_MAGE)
+            return { 13454, 21546, 20749 };
+        if (cls == CLASS_WARLOCK)
+            return { 13454, 9264, 20749 };
+        return { 13454 };
+    }
     if (role == ROLE_TANK)    // Mongoose, Superior Defense, Fortitude, Giants, Winterfall Firewater, Grilled Squid
         return { 13452, 13445, 3825, 9206, 12820, 13928 };
     if (role == ROLE_MELEE_DPS) // Mongoose, Giants, Winterfall Firewater, Grilled Squid
@@ -4840,8 +4897,11 @@ void PartyBotAI::QueueConsumes(char const* why)
     // the backup, ot5), not only the seats in use; same for the shadow protection potion below.
     bool const lockTank = IsTwinsPlan() && me->GetClass() == CLASS_WARLOCK && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE;
     bool const titans = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS || lockTank;
-    if (mode == PB_CONSUMES_FULL)
-        m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : PB_ITEM_FLASK_WISDOM);
+    // 33 (Naxx, spec): tanks + melee Flask of the Titans, mages + warlocks Flask of Supreme Power, healers Distilled Wisdom, hunters none.
+    bool const naxx = me->GetMapId() == 533;
+    bool const caster = m_role == ROLE_RANGE_DPS && (me->GetClass() == CLASS_MAGE || me->GetClass() == CLASS_WARLOCK);
+    if (mode == PB_CONSUMES_FULL && !(naxx && me->GetClass() == CLASS_HUNTER))
+        m_consumeQueue.push_back(titans ? PB_ITEM_FLASK_TITANS : naxx && caster ? PB_ITEM_FLASK_SUPREME_POWER : PB_ITEM_FLASK_WISDOM);
     // 2026-11-20 08:3x (pulls 00:33-08:31: the first bot drinking a protection potion at the pull got 30 threat on BOTH emperors and
     // they ran to it - warlock B on center every time): on the Twins plan the protection potion is drunk before the pull (out of
     // combat = no threat); its 2 min cooldown then keeps the in-fight rule from drinking at the pull.
@@ -4851,7 +4911,7 @@ void PartyBotAI::QueueConsumes(char const* why)
     bool const bossGo = std::string(why) == "boss go";
     if (IsTwinsPlan() && !bossGo)
         m_consumeQueue.push_back(lockTank ? PB_ITEM_SHADOW_PROTECTION : PB_ITEM_FIRE_PROTECTION);
-    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass()))
+    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
             if (!(IsTwinsPlan() && bossGo && IsFoodItem(pProto)))
                 m_consumeQueue.push_back(itemId);
@@ -4863,8 +4923,9 @@ void PartyBotAI::QueueConsumes(char const* why)
 void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
-    std::vector<uint32> items = { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FIRE_PROTECTION, PB_ITEM_SHADOW_PROTECTION };
-    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass()))
+    std::vector<uint32> items = { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FLASK_SUPREME_POWER, PB_ITEM_FIRE_PROTECTION,
+        PB_ITEM_SHADOW_PROTECTION };
+    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
         items.push_back(itemId);
     for (uint32 itemId : items)
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
@@ -4880,16 +4941,25 @@ bool PartyBotAI::UpdateConsumes()
     uint32 const itemId = m_consumeQueue.front();
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
     // Twins pull catch members (warlock A / B, its priest, warrior) skip food: they must stand and act the moment the emperors fight.
-    if (!pProto || me->HasAura(pProto->Spells[0].SpellId) || (IsFoodItem(pProto) && (me->IsInCombat() || m_twinsCatchMember)))
+    // 33: a weapon buff (stone / oil) is done when the main hand already has a temporary enchant or there is no main-hand weapon; never
+    // in a fight (3 s cast).
+    bool const weaponBuff = IsWeaponBuffItem(pProto);
+    Item const* pMainHand = me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    if (!pProto || me->HasAura(pProto->Spells[0].SpellId) || (IsFoodItem(pProto) && (me->IsInCombat() || m_twinsCatchMember)) ||
+        (weaponBuff && (me->IsInCombat() || !pMainHand || pMainHand->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT))))
     {
         m_consumeQueue.erase(m_consumeQueue.begin());
         return false;
     }
-    // Food: eaten standing still (moving cancels it); the rest of the queue waits meanwhile.
-    if (IsFoodItem(pProto) && (me->IsMoving() || me->HasAuraType(SPELL_AURA_MOD_REGEN)))
+    // Food: eaten standing still (moving cancels it); the rest of the queue waits meanwhile. 33: weapon buffs the same.
+    if ((IsFoodItem(pProto) || weaponBuff) && (me->IsMoving() || me->HasAuraType(SPELL_AURA_MOD_REGEN)))
         return false;
     if (!UseSupplyItem(itemId, "raid consumables"))
+    {
+        if (weaponBuff) // 33: no cooldown to wait for: a failed stone / oil is dropped (logged in UseSupplyItem)
+            m_consumeQueue.erase(m_consumeQueue.begin());
         return false; // shared cooldown: next update
+    }
     m_consumeQueue.erase(m_consumeQueue.begin());
     return true;
 }
@@ -5428,7 +5498,7 @@ PlayerPremadeSpecTemplate const* PartyBotAI::GetRoleSpec() const
     PlayerPremadeSpecTemplate const* pSpec = nullptr;
     for (auto const& itr : sObjectMgr.GetPlayerPremadeSpecTemplates())
     {
-        if (itr.second.requiredClass == me->GetClass() && itr.second.role == m_role &&
+        if (itr.second.requiredClass == me->GetClass() && itr.second.role == m_role && SpecFitsTag(itr.second.name, m_specTag) &&
            (!pSpec || itr.second.level > pSpec->level))
             pSpec = &itr.second;
     }
@@ -9882,8 +9952,12 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                 profile.gear = PB_GEAR_SWAP_NR; // 30: works like fr (gear level 3 nature resistance pieces)
             else if (mode == "sr")
                 profile.gear = PB_GEAR_SWAP_SR; // 2026-11-19 Twins: the warlock tanks' shadow resistance set (twins seats only)
+            else if (mode == "frostr")
+                profile.gear = PB_GEAR_SWAP_FROSTR; // 33: Sapphiron frost resistance sets (gear level 5)
+            else if (mode == "4hm")
+                profile.gear = PB_GEAR_SWAP_4HM;    // 33: Four Horsemen fury tank set (gear level 4+)
             else
-                problem("gear needs none, onyxia, fr, nr or sr");
+                problem("gear needs none, onyxia, fr, nr, sr, frostr or 4hm");
         }
         else if (key == "spot")
         {
@@ -11454,7 +11528,86 @@ static PartyBotSwapFill const s_warlockShadowFill[] =            // 200 SR with 
     { 11811, EQUIPMENT_SLOT_TRINKET2,  0 },                     // Smoking Heart of the Mountain 7 (craft)
 };
 
-static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 playerClass, CombatBotRoles role, uint8 gearLevel)
+// 33 (Sapphiron, user 2026-11-21): frost resistance sets, gear level 5 (all patch 1.11, nothing from Sapphiron/Kel'Thuzad; Icebane/
+// Icy Scale/Polar/Glacial crafts + leggings from Frozen Runes, helms Heigan/Gothik, shoulders Faerlina/Grobbulus). Targets (unbuffed):
+// main tank as high as defense >= 440 allows, melee + ranged ~200, healers ~150 keeping healing stats. Enchant 0 = the replaced
+// piece's enchant. Totals in claude/NAXX_GEAR_REPORT.md.
+#define PB_FILL_ICEBANE_HELM   { 23019, EQUIPMENT_SLOT_HEAD,      0 }   // 44 FrostR, 8 defense (Heigan)
+#define PB_FILL_ICEBANE_PAUL   { 22940, EQUIPMENT_SLOT_SHOULDERS, 0 }   // 33, 7 defense (Faerlina)
+#define PB_FILL_ICEBANE_CHEST  { 22669, EQUIPMENT_SLOT_CHEST,     0 }   // 42, 8 defense (blacksmithing)
+#define PB_FILL_ICEBANE_WRIST  { 22671, EQUIPMENT_SLOT_WRISTS,    0 }   // 24, 5 defense (blacksmithing)
+#define PB_FILL_ICEBANE_HANDS  { 22670, EQUIPMENT_SLOT_HANDS,     0 }   // 32, 5 defense (blacksmithing)
+#define PB_FILL_ICEBANE_LEGS   { 22699, EQUIPMENT_SLOT_LEGS,      0 }   // 40, 6 defense (Frozen Rune quest)
+#define PB_FILL_POLAR_HELM     { 23020, EQUIPMENT_SLOT_HEAD,      0 }   // 44 (Gothik)
+#define PB_FILL_POLAR_SHOULDER { 22941, EQUIPMENT_SLOT_SHOULDERS, 0 }   // 33 (Faerlina)
+#define PB_FILL_POLAR_CHEST    { 22661, EQUIPMENT_SLOT_CHEST,     0 }   // 40 (leatherworking)
+#define PB_FILL_POLAR_HANDS    { 22662, EQUIPMENT_SLOT_HANDS,     0 }   // 30 (leatherworking)
+#define PB_FILL_POLAR_WRIST    { 22663, EQUIPMENT_SLOT_WRISTS,    0 }   // 20 (leatherworking)
+#define PB_FILL_POLAR_LEGS     { 22701, EQUIPMENT_SLOT_LEGS,      0 }   // 40 (Frozen Rune quest)
+#define PB_FILL_ICYSCALE_HELM  { 23033, EQUIPMENT_SLOT_HEAD,      0 }   // 44 (Heigan)
+#define PB_FILL_ICYSCALE_SHOUL { 22967, EQUIPMENT_SLOT_SHOULDERS, 0 }   // 33 (Grobbulus)
+#define PB_FILL_ICYSCALE_CHEST { 22664, EQUIPMENT_SLOT_CHEST,     0 }   // 40 (leatherworking)
+#define PB_FILL_ICYSCALE_HANDS { 22666, EQUIPMENT_SLOT_HANDS,     0 }   // 30 (leatherworking)
+#define PB_FILL_ICYSCALE_WRIST { 22665, EQUIPMENT_SLOT_WRISTS,    0 }   // 20 (leatherworking)
+#define PB_FILL_ICYSCALE_LEGS  { 22702, EQUIPMENT_SLOT_LEGS,      0 }   // 40 (Frozen Rune quest)
+#define PB_FILL_GLACIAL_HELM   { 23032, EQUIPMENT_SLOT_HEAD,      0 }   // 40 (Gothik)
+#define PB_FILL_GLACIAL_MANTLE { 22968, EQUIPMENT_SLOT_SHOULDERS, 0 }   // 33 (Grobbulus)
+#define PB_FILL_GLACIAL_CHEST  { 22652, EQUIPMENT_SLOT_CHEST,     0 }   // 40 (tailoring)
+#define PB_FILL_GLACIAL_WRIST  { 22655, EQUIPMENT_SLOT_WRISTS,    0 }   // 20 (tailoring)
+#define PB_FILL_GLACIAL_LEGS   { 22700, EQUIPMENT_SLOT_LEGS,      0 }   // 40 (Frozen Rune quest)
+#define PB_FILL_GLACIAL_CLOAK  { 22658, EQUIPMENT_SLOT_BACK,      0 }   // 24 (tailoring)
+static PartyBotSwapFill const s_mainTankFrostFill[] =         // 210 FrostR, defense 442 with Thunderfury (legs would make it 435)
+{
+    PB_FILL_ICEBANE_HELM, PB_FILL_ICEBANE_PAUL, PB_FILL_ICEBANE_CHEST, PB_FILL_ICEBANE_WRIST, PB_FILL_ICEBANE_HANDS,
+    { 22818, EQUIPMENT_SLOT_OFFHAND,  0 },                      // The Plague Bearer 15 FrostR, 9 defense (Patchwerk)
+    { 23028, EQUIPMENT_SLOT_FINGER1,  0, 23018 },               // Hailstone Band 20 (Noth), replaces Signet of the Fallen Defender (0 defense)
+};
+static PartyBotSwapFill const s_plateFrostFill[] =            // off-tanks (defense 447 with Quel'Serrar) + fury: 215
+{
+    PB_FILL_ICEBANE_HELM, PB_FILL_ICEBANE_PAUL, PB_FILL_ICEBANE_CHEST, PB_FILL_ICEBANE_WRIST, PB_FILL_ICEBANE_HANDS, PB_FILL_ICEBANE_LEGS,
+};
+static PartyBotSwapFill const s_rogueFrostFill[] =            // 207
+{
+    PB_FILL_POLAR_HELM, PB_FILL_POLAR_SHOULDER, PB_FILL_POLAR_CHEST, PB_FILL_POLAR_HANDS, PB_FILL_POLAR_WRIST, PB_FILL_POLAR_LEGS,
+};
+static PartyBotSwapFill const s_hunterFrostFill[] =           // 207
+{
+    PB_FILL_ICYSCALE_HELM, PB_FILL_ICYSCALE_SHOUL, PB_FILL_ICYSCALE_CHEST, PB_FILL_ICYSCALE_HANDS, PB_FILL_ICYSCALE_WRIST, PB_FILL_ICYSCALE_LEGS,
+};
+static PartyBotSwapFill const s_casterFrostFill[] =           // mages + warlocks: 202 with the cloak enchant (T3 gloves kept)
+{
+    PB_FILL_GLACIAL_HELM, PB_FILL_GLACIAL_MANTLE, PB_FILL_GLACIAL_CHEST, PB_FILL_GLACIAL_WRIST, PB_FILL_GLACIAL_LEGS, PB_FILL_GLACIAL_CLOAK,
+};
+static PartyBotSwapFill const s_priestFrostFill[] =           // 158 with cloak enchant + Loatheb's Reflection
+{
+    PB_FILL_GLACIAL_HELM, PB_FILL_GLACIAL_CHEST, PB_FILL_GLACIAL_WRIST, PB_FILL_GLACIAL_LEGS,
+};
+static PartyBotSwapFill const s_druidFrostFill[] =            // 149
+{
+    PB_FILL_POLAR_HELM, PB_FILL_POLAR_CHEST, PB_FILL_POLAR_WRIST, PB_FILL_POLAR_LEGS,
+};
+static PartyBotSwapFill const s_shamanFrostFill[] =           // 149
+{
+    PB_FILL_ICYSCALE_HELM, PB_FILL_ICYSCALE_CHEST, PB_FILL_ICYSCALE_WRIST, PB_FILL_ICYSCALE_LEGS,
+};
+// 33 (Four Horsemen, user choice B 2026-11-20): the fury warriors' tank set - Tier 2 Wrath 8/8 with the user's GL3 tank enchants and
+// Blessed Qiraji Bulwark in the off hand; their own main-hand weapon stays. Talents stay fury (the tank role comes with that boss).
+static PartyBotSwapFill const s_furyTankFill[] =
+{
+    { 16963, EQUIPMENT_SLOT_HEAD,      2583 },                  // Helm of Wrath (Presence of Might)
+    { 16961, EQUIPMENT_SLOT_SHOULDERS, 2606 },                  // Pauldrons of Wrath (Zandalar Signet of Might)
+    { 16966, EQUIPMENT_SLOT_CHEST,     1892 },                  // Breastplate of Wrath (Major Health)
+    { 16960, EQUIPMENT_SLOT_WAIST,     0 },                     // Waistband of Wrath
+    { 16962, EQUIPMENT_SLOT_LEGS,      2583 },                  // Legplates of Wrath (Presence of Might)
+    { 16965, EQUIPMENT_SLOT_FEET,      929 },                   // Sabatons of Wrath (Greater Stamina)
+    { 16959, EQUIPMENT_SLOT_WRISTS,    1886 },                  // Bracelets of Wrath (Superior Stamina)
+    { 16964, EQUIPMENT_SLOT_HANDS,     927 },                   // Gauntlets of Wrath (Greater Strength)
+    { 21269, EQUIPMENT_SLOT_OFFHAND,   929 },                   // Blessed Qiraji Bulwark (Greater Stamina)
+};
+
+// mainTank (33, frostr): the bot holds the main tank slot.
+static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 playerClass, CombatBotRoles role, uint8 gearLevel,
+    bool mainTank = false)
 {
     std::vector<PartyBotSwapFill> fill;
     if (gearLevel < 3)
@@ -11476,6 +11629,27 @@ static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 
     }
     else if (swap == PB_GEAR_SWAP_SR && playerClass == CLASS_WARLOCK)
         PB_ADD_LIST(s_warlockShadowFill);
+    else if (swap == PB_GEAR_SWAP_FROSTR && gearLevel >= 5)
+    {
+        if (playerClass == CLASS_WARRIOR && role == ROLE_TANK && mainTank)
+            PB_ADD_LIST(s_mainTankFrostFill);
+        else if (playerClass == CLASS_WARRIOR)
+            PB_ADD_LIST(s_plateFrostFill);
+        else if (playerClass == CLASS_ROGUE)
+            PB_ADD_LIST(s_rogueFrostFill);
+        else if (playerClass == CLASS_HUNTER)
+            PB_ADD_LIST(s_hunterFrostFill);
+        else if ((playerClass == CLASS_MAGE || playerClass == CLASS_WARLOCK) && role == ROLE_RANGE_DPS)
+            PB_ADD_LIST(s_casterFrostFill);
+        else if (playerClass == CLASS_PRIEST && role == ROLE_HEALER)
+            PB_ADD_LIST(s_priestFrostFill);
+        else if (playerClass == CLASS_DRUID && role == ROLE_HEALER)
+            PB_ADD_LIST(s_druidFrostFill);
+        else if (playerClass == CLASS_SHAMAN && role == ROLE_HEALER)
+            PB_ADD_LIST(s_shamanFrostFill);
+    }
+    else if (swap == PB_GEAR_SWAP_4HM && gearLevel >= 4 && playerClass == CLASS_WARRIOR && role == ROLE_MELEE_DPS)
+        PB_ADD_LIST(s_furyTankFill);
 #undef PB_ADD_LIST
     return fill;
 }
@@ -11484,6 +11658,8 @@ std::set<uint32> PartyBotAI::GetResistTestItems(PartyBotGearSwap swap, uint8 pla
 {
     std::set<uint32> items;
     for (auto const& piece : GetResistFill(swap, playerClass, role, gearLevel))
+        items.insert(piece.itemId);
+    for (auto const& piece : GetResistFill(swap, playerClass, role, gearLevel, true)) // 33: the main tank's frost set too
         items.insert(piece.itemId);
     return items;
 }
@@ -11552,6 +11728,103 @@ std::set<uint32> PartyBotAI::GetOtherGearLevelItems(uint8 playerClass, CombatBot
     return others;
 }
 
+// 33 tank weapons by tank slot (gear level 4+). Thunderfury exists once in the raid: only on the bot holding the main tank slot.
+#define PB_ITEM_THUNDERFURY       19019
+#define PB_ITEM_QUELSERRAR        18348
+#define PB_ITEM_WIDOWS_REMORSE    22806
+#define PB_ITEM_QIRAJI_BULWARK    21269
+#define PB_ITEM_PLAGUE_BEARER     22818
+#define PB_ENCHANT_CRUSADER       1900
+#define PB_ENCHANT_SHIELD_STAMINA 929
+
+// 33 (spec claude/GL4_GL5_NAXX_GEAR.md, user 2026-11-20/21): every 2 s out of combat a warrior tank bot at gear level 4+ checks its
+// weapons against its tank slot. Main tank slot: Thunderfury (taken from every other bot first; the user never gets it - only bots run
+// this). Off-tanks: Quel'Serrar; gear level 5 mix: off-tanks 2 and 4 Widow's Remorse (Quel'Serrar while the frost set is worn: Widow's
+// Remorse has no defense, the frost set would drop them to 434), shields - main tank and off-tanks 2 + 3 The Plague Bearer, off-tanks 1
+// + 4 Blessed Qiraji Bulwark. A changed slot (plan maintank, slot order, a new raid) swaps them at the next check. The off hand stays
+// untouched while a gear swap is on (the swap owns it; restore puts its own items back).
+void PartyBotAI::UpdateTankWeapons()
+{
+    uint8 const gearLevel = GetDefaultGearLevel();
+    if (gearLevel < 4 || m_role != ROLE_TANK || me->GetClass() != CLASS_WARRIOR || !me->IsAlive() || me->IsInCombat() ||
+        me->GetLevel() < sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+        return;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_tankWeaponCheckMs && WorldTimer::getMSTimeDiff(m_tankWeaponCheckMs, now) < 2000)
+        return;
+    m_tankWeaponCheckMs = now;
+
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    bool const mainTank = slot == PB_TANK_SLOT_MT;
+    uint8 const offTank = slot >= PB_TANK_SLOT_OT1 ? uint8(slot - PB_TANK_SLOT_OT1 + 1) : 0; // 1 = OT1
+    uint32 weapon = mainTank ? PB_ITEM_THUNDERFURY : PB_ITEM_QUELSERRAR;
+    uint32 shield = PB_ITEM_QIRAJI_BULWARK;
+    if (gearLevel >= 5)
+    {
+        if ((offTank == 2 || offTank == 4) && m_gearSwapKind != PB_GEAR_SWAP_FROSTR)
+            weapon = PB_ITEM_WIDOWS_REMORSE;
+        if (mainTank || offTank == 2 || offTank == 3)
+            shield = PB_ITEM_PLAGUE_BEARER;
+    }
+
+    std::string changed;
+    auto equip = [this, &changed](uint32 itemId, uint8 equipSlot, uint32 enchantId)
+    {
+        Item const* pWorn = me->GetItemByPos(INVENTORY_SLOT_BAG_0, equipSlot);
+        ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
+        if ((pWorn && pWorn->GetEntry() == itemId) || !pProto)
+            return;
+        Item* pItem = FindInventoryItem(me, itemId);
+        if (!pItem)
+        {
+            ItemPosCountVec dest;
+            if (me->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemId, 1) != EQUIP_ERR_OK || !(pItem = me->StoreNewItem(dest, itemId, true)))
+            {
+                changed += (changed.empty() ? "" : ", ") + std::string(pProto->Name1) + " NOT created (bags full)";
+                return;
+            }
+            pItem->SetEnchantment(PERM_ENCHANTMENT_SLOT, enchantId, 0, 0);
+        }
+        uint16 dest = 0;
+        uint16 const pos = uint16((INVENTORY_SLOT_BAG_0 << 8) | equipSlot);
+        InventoryResult const result = me->CanEquipItem(equipSlot, dest, pItem, true);
+        if (result != EQUIP_ERR_OK || dest != pos)
+        {
+            changed += (changed.empty() ? "" : ", ") + std::string(pProto->Name1) + " NOT equipped (error " + std::to_string(uint32(result)) + ")";
+            return;
+        }
+        std::string const before = pWorn ? pWorn->GetProto()->Name1 : "nothing";
+        me->SwapItem(pItem->GetPos(), pos);
+        changed += (changed.empty() ? "" : ", ") + std::string(pProto->Name1) +
+            (me->GetItemByPos(INVENTORY_SLOT_BAG_0, equipSlot) == pItem ? " on (was " + before + ")" : " FAILED to equip");
+    };
+    if (mainTank)
+    {
+        // Exactly one Thunderfury: every other bot of the group drops its copy first.
+        if (Group* pGroup = me->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (pMember != me && GetOwnPartyBotAI(pMember))
+                        if (uint32 const count = pMember->GetItemCount(PB_ITEM_THUNDERFURY))
+                        {
+                            pMember->DestroyItemCount(PB_ITEM_THUNDERFURY, count, true);
+                            changed += (changed.empty() ? "" : ", ") + std::string("Thunderfury taken from ") + pMember->GetName();
+                        }
+    }
+    equip(weapon, EQUIPMENT_SLOT_MAINHAND, PB_ENCHANT_CRUSADER);
+    if (!m_gearSwapOriginals.count(EQUIPMENT_SLOT_OFFHAND))
+        equip(shield, EQUIPMENT_SLOT_OFFHAND, PB_ENCHANT_SHIELD_STAMINA);
+    if (!mainTank && me->GetItemCount(PB_ITEM_THUNDERFURY) && me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND) &&
+        me->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND)->GetEntry() != PB_ITEM_THUNDERFURY)
+    {
+        me->DestroyItemCount(PB_ITEM_THUNDERFURY, me->GetItemCount(PB_ITEM_THUNDERFURY), true);
+        changed += (changed.empty() ? "" : ", ") + std::string("Thunderfury given up (no longer main tank)");
+    }
+    if (!changed.empty())
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: tank slot %s, gear level %u: %s", me->GetName(), GetTankSlotName(slot).c_str(),
+            uint32(gearLevel), changed.c_str());
+}
+
 // .partybot gear N on a bot (test tool): FR/Onyxia test pieces of other gear levels leave its bags, so a gear
 // level 1 bot never puts on gear level 2 test pieces (bots in real play never get test pieces).
 void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
@@ -11560,20 +11833,30 @@ void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
     auto testItems = [this](uint8 level)
     {
         std::set<uint32> items = GetFireTestItems(me->GetClass(), m_role, level);
-        for (PartyBotGearSwap const swap : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
+        for (PartyBotGearSwap const swap : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR, PB_GEAR_SWAP_FROSTR, PB_GEAR_SWAP_4HM }) // 33: frostr, 4hm
             for (uint32 itemId : GetResistTestItems(swap, me->GetClass(), m_role, level))
                 items.insert(itemId);
         return items;
     };
     std::set<uint32> keep = testItems(gearLevel);
     std::string removed;
-    for (uint8 level = 1; level <= 3; ++level)
+    for (uint8 level = 1; level <= 5; ++level)
         for (uint32 itemId : testItems(level))
             if (!keep.count(itemId))
                 if (uint32 const count = me->GetItemCount(itemId))
                 {
                     if (me->HasItemWithIdEquipped(itemId))
                         continue; // worn (only possible during a swap): restore handles it
+                    me->DestroyItemCount(itemId, count, true);
+                    if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
+                        removed += (removed.empty() ? "" : ", ") + std::string(pProto->Name1);
+                }
+    // 33: the tank-slot weapons (UpdateTankWeapons) leave below their gear level: Thunderfury below 4, the gear level 5 mix below 5.
+    if (m_role == ROLE_TANK)
+        for (uint32 itemId : { uint32(PB_ITEM_THUNDERFURY), uint32(PB_ITEM_WIDOWS_REMORSE), uint32(PB_ITEM_PLAGUE_BEARER) })
+            if (gearLevel < (itemId == PB_ITEM_THUNDERFURY ? 4 : 5))
+                if (uint32 const count = me->GetItemCount(itemId))
+                {
                     me->DestroyItemCount(itemId, count, true);
                     if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
                         removed += (removed.empty() ? "" : ", ") + std::string(pProto->Name1);
@@ -11597,7 +11880,7 @@ static int32 GetItemResistance(Item const* pItem, SpellSchools school)
 {
     ItemPrototype const* pProto = pItem->GetProto();
     int32 value = school == SPELL_SCHOOL_FIRE ? pProto->FireRes : school == SPELL_SCHOOL_NATURE ? pProto->NatureRes :
-        school == SPELL_SCHOOL_SHADOW ? pProto->ShadowRes : 0;
+        school == SPELL_SCHOOL_SHADOW ? pProto->ShadowRes : school == SPELL_SCHOOL_FROST ? pProto->FrostRes : 0; // 33: frost
     for (uint32 e = 0; e < MAX_ENCHANTMENT_SLOT; ++e)
         if (SpellItemEnchantmentEntry const* pEnchant = sSpellItemEnchantmentStore.LookupEntry(pItem->GetEnchantmentId(EnchantmentSlot(e))))
             for (uint32 i = 0; i < 3; ++i)
@@ -11623,9 +11906,12 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         return "";
     std::string created, skipped;
 
-    bool const resistSwap = swap == PB_GEAR_SWAP_NR || swap == PB_GEAR_SWAP_SR;
+    // 33: frostr works like nr/sr (listed pieces, frost school); 4hm is a set swap: its listed pieces go on whatever they resist.
+    bool const setSwap = swap == PB_GEAR_SWAP_4HM;
+    bool const resistSwap = swap == PB_GEAR_SWAP_NR || swap == PB_GEAR_SWAP_SR || swap == PB_GEAR_SWAP_FROSTR || setSwap;
     SpellSchools const school = swap == PB_GEAR_SWAP_NR ? SPELL_SCHOOL_NATURE : swap == PB_GEAR_SWAP_SR ? SPELL_SCHOOL_SHADOW :
-        SPELL_SCHOOL_FIRE;
+        swap == PB_GEAR_SWAP_FROSTR ? SPELL_SCHOOL_FROST : SPELL_SCHOOL_FIRE;
+    bool const mainTank = m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT;
     // 30: does the bot own (worn or in the bags) a copy of the item that carries this enchant?
     auto ownsWithEnchant = [this](uint32 itemId, uint32 enchantId)
     {
@@ -11682,7 +11968,7 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
             fill(piece.itemId, piece.slot, piece.enchantId);
     // 30: the nature/shadow set of the role (gear level 3+).
-    std::vector<PartyBotSwapFill> const resistFill = resistSwap ? GetResistFill(swap, me->GetClass(), m_role, gearLevel) :
+    std::vector<PartyBotSwapFill> const resistFill = resistSwap ? GetResistFill(swap, me->GetClass(), m_role, gearLevel, mainTank) :
         std::vector<PartyBotSwapFill>();
     if (testFill && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
         for (auto const& piece : resistFill)
@@ -11697,6 +11983,9 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         uint8 const resistLevel = std::max<uint8>(gearLevel, 3);
         for (PartyBotGearSwap const other : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR })
             for (uint32 itemId : GetResistTestItems(other, me->GetClass(), m_role, resistLevel))
+                notForFire.insert(itemId);
+        for (PartyBotGearSwap const other : { PB_GEAR_SWAP_FROSTR, PB_GEAR_SWAP_4HM }) // 33: never on fr either
+            for (uint32 itemId : GetResistTestItems(other, me->GetClass(), m_role, 5))
                 notForFire.insert(itemId);
         for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
             notForFire.erase(piece.itemId);
@@ -11775,8 +12064,34 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         if (onyxiaBack && pWorn && pWorn->GetEntry() == PB_ITEM_ONYXIA_SCALE_CLOAK)
             continue;
         bool const shieldSlot = slot == EQUIPMENT_SLOT_OFFHAND;
-        if (shieldSlot && (!pWorn || pWorn->GetProto()->InventoryType != INVTYPE_SHIELD))
+        if (shieldSlot && !setSwap && (!pWorn || pWorn->GetProto()->InventoryType != INVTYPE_SHIELD))
             continue;
+        // 33 set swap (4hm): the listed piece of this slot goes on (the listed enchant's copy first); the off hand takes the shield
+        // in place of the off-hand weapon. Not listed for this slot, or already worn: the slot stays as it is.
+        if (setSwap)
+        {
+            auto const listed = std::find_if(resistFill.begin(), resistFill.end(), [slot](PartyBotSwapFill const& piece)
+                { return piece.slot == slot; });
+            if (listed == resistFill.end() || (pWorn && pWorn->GetEntry() == listed->itemId))
+                continue;
+            Item* pPick = nullptr;
+            for (Item* pItem : owned)
+            {
+                if (used.count(pItem) || pItem->GetEntry() != listed->itemId)
+                    continue;
+                uint16 dest = 0;
+                if (me->CanEquipItem(slot, dest, pItem, true) != EQUIP_ERR_OK || dest != ((INVENTORY_SLOT_BAG_0 << 8) | slot))
+                    continue;
+                if (!pPick || (listed->enchantId && pItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) == listed->enchantId))
+                    pPick = pItem;
+            }
+            if (pPick)
+            {
+                plan.push_back({ slot, pPick });
+                used.insert(pPick);
+            }
+            continue;
+        }
         int32 best = pWorn ? GetItemResistance(pWorn, school) : 0;
         Item* pBest = nullptr;
         for (Item* pItem : owned)
@@ -11830,13 +12145,18 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         if (Item const* pItem = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
             resistance += GetItemResistance(pItem, school);
     char line[1024];
-    snprintf(line, sizeof(line), "%s swap: put on %s%s%s%s%s%s%s; %s resistance from gear %d", GetGearSwapName(swap),
+    // 33 (test 11:58): the 4hm set swap names no resistance; bots without a 4hm set say so instead of "put on nothing".
+    std::string const tail = setSwap ? (resistFill.empty() ? std::string("; no 4hm set for this class/role (fury warriors only)") : std::string()) :
+        "; " + std::string(school == SPELL_SCHOOL_NATURE ? "nature" : school == SPELL_SCHOOL_SHADOW ? "shadow" :
+        school == SPELL_SCHOOL_FROST ? "frost" : "fire") + " resistance from gear " + std::to_string(resistance);
+    snprintf(line, sizeof(line), "%s swap: put on %s%s%s%s%s%s%s%s", GetGearSwapName(swap),
         worn.empty() ? "nothing" : worn.c_str(), created.empty() ? "" : "; test items created: ", created.c_str(),
-        skipped.empty() ? "" : "; skipped: ", skipped.c_str(), failed.empty() ? "" : "; FAILED to equip: ", failed.c_str(),
-        school == SPELL_SCHOOL_NATURE ? "nature" : school == SPELL_SCHOOL_SHADOW ? "shadow" : "fire", resistance);
+        skipped.empty() ? "" : "; skipped: ", skipped.c_str(), failed.empty() ? "" : "; FAILED to equip: ", failed.c_str(), tail.c_str());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s", me->GetName(), line);
     if (pDetail)
         *pDetail = line;
+    if (!worn.empty())
+        m_gearSwapKind = swap; // 33: frostr -> the shaman drops Frost Resistance Totem (a swap that put nothing on keeps the old kind)
     return worn.empty() && failed.empty() ? "nothing to put on" : failed.empty() ? "ok" : "some failed";
 }
 
@@ -11889,6 +12209,7 @@ std::string PartyBotAI::RestoreGearSwap(char const* why, std::string* pDetail)
     if (inCombat)
         me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IN_COMBAT);
     m_gearSwapOriginals.clear();
+    m_gearSwapKind = PB_GEAR_SWAP_NONE;
     std::string const line = "swap undone (" + std::string(why) + "): back on " + (back.empty() ? std::string("nothing") : back) +
         (failed.empty() ? "" : "; FAILED: " + failed);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gear] %s: %s", me->GetName(), line.c_str());
@@ -14107,8 +14428,18 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
     if (!pWater)
         pWater = m_spells.shaman.pManaSpringTotem ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
 
+    // 33 (Sapphiron, user 2026-11-20): while the bot wears its frost resistance set (gear frostr) its fire totem is Frost Resistance
+    // Totem (+60 frost resistance for its party; Gift of the Wild's +20 does not add to it). Otherwise no fire totem (20b).
+    SpellEntry const* pFire = nullptr;
+    if (m_gearSwapKind == PB_GEAR_SWAP_FROSTR)
+        for (uint32 spellId : { PB_SPELL_FROST_RES_TOTEM_3, PB_SPELL_FROST_RES_TOTEM_2, PB_SPELL_FROST_RES_TOTEM_1 })
+            if (me->HasSpell(spellId))
+            {
+                pFire = sSpellMgr.GetSpellEntry(spellId);
+                break;
+            }
     std::string const choice = std::string(pAir ? pAir->SpellName[0] : "no air") + ", " + (pEarth ? pEarth->SpellName[0] : "no earth") +
-        ", " + (pWater ? pWater->SpellName[0] : "no water") + ", no fire";
+        ", " + (pWater ? pWater->SpellName[0] : "no water") + ", " + (pFire ? pFire->SpellName[0] : "no fire");
     if (choice != m_totemChoiceLogged)
     {
         m_totemChoiceLogged = choice;
@@ -14120,6 +14451,7 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
         case TOTEM_SLOT_AIR: return pAir;
         case TOTEM_SLOT_EARTH: return pEarth;
         case TOTEM_SLOT_WATER: return pWater;
+        case TOTEM_SLOT_FIRE: return pFire;
         default: return nullptr;
     }
 }
@@ -18489,6 +18821,18 @@ void PartyBotAI::UpdateOutOfCombatAI_Mage()
         UpdateInCombatAI_Mage();
 }
 
+// 33: the first living fire mage bot of the group (group order) keeps Fire Vulnerability up on bosses; a dead one hands it on.
+bool PartyBotAI::IsFireVulnerabilityStacker() const
+{
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                    if (pMember->IsAlive() && pMember->GetClass() == CLASS_MAGE && pAI->m_spells.mage.pCombustion && pAI->m_spells.mage.pScorch)
+                        return pMember == me;
+    return true;
+}
+
 void PartyBotAI::UpdateInCombatAI_Mage()
 {
     if (Unit* pVictim = me->GetVictim())
@@ -18606,6 +18950,22 @@ void PartyBotAI::UpdateInCombatAI_Mage()
                 return;
         }
 
+        // 33 (fire mages: raid_naxx.txt "mage fire" -> fire talents, user 2026-11-20 OPEN 3): a fire mage (has Combustion) casts
+        // Fireball instead of Frostbolt (Frostbolt only on a fire-immune target). The first living fire mage of the group (group order)
+        // keeps Improved Scorch's Fire Vulnerability at 5 stacks with 6+ s left on world bosses (+15% fire damage for every mage).
+        bool const fireMage = m_spells.mage.pCombustion != nullptr;
+        if (fireMage && m_spells.mage.pScorch && pVictim->GetTypeId() == TYPEID_UNIT && static_cast<Creature*>(pVictim)->IsWorldBoss() &&
+            IsFireVulnerabilityStacker())
+        {
+            SpellAuraHolder const* pVulnerability = pVictim->GetSpellAuraHolder(PB_SPELL_FIRE_VULNERABILITY);
+            if ((!pVulnerability || pVulnerability->GetStackAmount() < 5 || pVulnerability->GetAuraDuration() < 6000) &&
+                CanTryToCastSpell(pVictim, m_spells.mage.pScorch))
+            {
+                if (DoCastSpell(pVictim, m_spells.mage.pScorch) == SPELL_CAST_OK)
+                    return;
+            }
+        }
+
         // 2026-11-18 19:2x (Nefarian try 9: mages cast 17-27 Scorches each, ~250 dps against ~310 for Frostbolt / Fireball, on
         // every target under 20%): Scorch only as the finishing hit (the target has less health than PB_SCORCH_FINISH_HP).
         if (m_spells.mage.pScorch &&
@@ -18616,7 +18976,7 @@ void PartyBotAI::UpdateInCombatAI_Mage()
                 return;
         }
 
-        if (m_spells.mage.pFrostbolt &&
+        if (m_spells.mage.pFrostbolt && (!fireMage || pVictim->IsImmuneToDamage(SPELL_SCHOOL_MASK_FIRE)) &&
             CanTryToCastSpell(pVictim, m_spells.mage.pFrostbolt))
         {
             if (DoCastSpell(pVictim, m_spells.mage.pFrostbolt) == SPELL_CAST_OK)

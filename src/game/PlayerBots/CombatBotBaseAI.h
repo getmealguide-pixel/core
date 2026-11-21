@@ -688,6 +688,18 @@ public:
     bool m_receivedBgInvite = false;
     uint8 m_visualHonorRank = 0;
     CombatBotRoles m_role = ROLE_INVALID;
+    // 33 (raid_naxx.txt "mage fire", user 2026-11-20): talent template variant from the roster line. Empty = the normal
+    // template; "fire" = the class/role template named "fire-..." (fire mages for AQ40 + Naxx).
+    std::string m_specTag;
+    // Spec template names: "<tag>-..." templates belong to that tag only; untagged bots never pick them.
+    static bool SpecFitsTag(std::string const& specName, std::string const& tag)
+    {
+        static char const* const tags[] = { "fire" };
+        for (char const* t : tags)
+            if (specName.compare(0, strlen(t) + 1, std::string(t) + "-") == 0)
+                return tag == t;
+        return tag.empty();
+    }
 };
 
 #endif

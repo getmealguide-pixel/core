@@ -2638,7 +2638,7 @@ void CombatBotBaseAI::LearnPremadeSpecForClass()
     for (const auto& itr : sObjectMgr.GetPlayerPremadeSpecTemplates())
     {
         if (itr.second.requiredClass == me->GetClass() &&
-            itr.second.level == me->GetLevel())
+            itr.second.level == me->GetLevel() && SpecFitsTag(itr.second.name, m_specTag)) // 33: fire templates by roster tag
             vSpecs.push_back(&itr.second);
     }
     // Use lower level spec template if there are no templates for the current level.
@@ -2647,7 +2647,7 @@ void CombatBotBaseAI::LearnPremadeSpecForClass()
         for (const auto& itr : sObjectMgr.GetPlayerPremadeSpecTemplates())
         {
             if (itr.second.requiredClass == me->GetClass() &&
-                itr.second.level < me->GetLevel())
+                itr.second.level < me->GetLevel() && SpecFitsTag(itr.second.name, m_specTag))
                 vSpecs.push_back(&itr.second);
         }
     }
@@ -3155,7 +3155,7 @@ uint8 CombatBotBaseAI::GetDefaultGearLevel()
         if (FILE* pFile = fopen("gearlevel.txt", "r"))
         {
             int level = 0;
-            if (fscanf(pFile, "%d", &level) == 1 && level >= 1 && level <= 3)
+            if (fscanf(pFile, "%d", &level) == 1 && level >= 1 && level <= 5) // 33: GL4 pre-Naxx, GL5 pre-Sapphiron/KT
                 s_defaultGearLevel = uint8(level);
             fclose(pFile);
         }

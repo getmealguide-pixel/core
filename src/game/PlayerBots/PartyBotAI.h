@@ -206,6 +206,8 @@ enum PartyBotGearSwap : uint8
     PB_GEAR_SWAP_FR,                      // every slot: the owned piece with the most fire resistance
     PB_GEAR_SWAP_NR,                      // 30 GL3: the role's nature resistance pieces (tanks heavy, a few for melee/shaman)
     PB_GEAR_SWAP_SR,                      // 30 GL3: warlocks' shadow resistance set (Twins Vek'lor tanks)
+    PB_GEAR_SWAP_FROSTR,                  // 33 GL5: frost resistance sets (Sapphiron); "fr" stays FIRE resistance
+    PB_GEAR_SWAP_4HM,                     // 33 GL4+: fury warriors' tank set (Four Horsemen secondary tanks)
 };
 inline char const* GetGearSwapName(PartyBotGearSwap swap)
 {
@@ -215,6 +217,8 @@ inline char const* GetGearSwapName(PartyBotGearSwap swap)
         case PB_GEAR_SWAP_FR:     return "fr";
         case PB_GEAR_SWAP_NR:     return "nr";
         case PB_GEAR_SWAP_SR:     return "sr";
+        case PB_GEAR_SWAP_FROSTR: return "frostr";
+        case PB_GEAR_SWAP_4HM:    return "4hm";
         default:                  return "none";
     }
 }
@@ -708,6 +712,10 @@ public:
     void RemoveOtherLevelFireTestItems(uint8 gearLevel);
     std::string RestoreGearSwap(char const* why, std::string* pDetail = nullptr);
     bool HasGearSwap() const { return !m_gearSwapOriginals.empty(); }
+    // 33 (GL4+, user 2026-11-20): tank bots' weapons by tank slot - Thunderfury only on the main tank slot (old MT back to
+    // its off-tank weapon), GL5 off-tank mix Quel'Serrar / Widow's Remorse and Blessed Qiraji Bulwark / The Plague Bearer.
+    void UpdateTankWeapons();
+    bool IsFireVulnerabilityStacker() const; // 33: this fire mage keeps Fire Vulnerability up on bosses
     // 22 hostile pull: the main tank holds its spot and grabs the boss as soon as he fights.
     void StartHostilePull(Unit* pBoss);
     // 22 boss profile off: waits for a boss that has not fought yet end (armed timer, hostile pull, off-tank hold).
@@ -1360,6 +1368,8 @@ public:
     // 21b: the swap came from a boss profile (undone when no profile is active); a manual .partybot gear fr|onyxia
     // stays on until .partybot gear normal (or a profile takes it over).
     bool m_gearSwapFromProfile = false;
+    PartyBotGearSwap m_gearSwapKind = PB_GEAR_SWAP_NONE; // 33: the swap whose pieces are worn now (frostr: frost totem)
+    uint32 m_tankWeaponCheckMs = 0;              // 33: last UpdateTankWeapons check
     uint32 m_healerPullCCStart = 0;              // healer: pull order time (CC marks at once)
     uint32 m_healerPullCCDuration = 0;           // healer: pull timer length (ms), 0 = none
     bool m_groupFighting = false;                // a group member nearby is attacked, this bot not yet
