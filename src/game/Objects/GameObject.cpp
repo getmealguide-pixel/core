@@ -522,9 +522,17 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
                         // environmental damage spells already have around enemies targeting but this not help in case nonexistent GO casting support
 
                         // affect only players
+                        // 2026-11-21 (user, Sapphiron: the GM observer standing on the bones used up the one-charge birth trap,
+                        // go_sapphiron_birth ignores GMs, so Sapphiron never formed): Game Masters never set off a trap.
                         Player* p_ok = nullptr;
-                        MaNGOS::AnyPlayerInObjectRangeCheck p_check(this, radius);
-                        MaNGOS::PlayerSearcher<MaNGOS::AnyPlayerInObjectRangeCheck>  checker(p_ok, p_check);
+                        struct NotGmCheck
+                        {
+                            WorldObject const* obj;
+                            float range;
+                            WorldObject const& GetFocusObject() const { return *obj; }
+                            bool operator()(Player* u) { return u->IsAlive() && !u->IsGameMaster() && obj->IsWithinDistInMap(u, range, true); }
+                        } p_check{ this, radius };
+                        MaNGOS::PlayerSearcher<NotGmCheck> checker(p_ok, p_check);
                         Cell::VisitWorldObjects(this, checker, radius);
                         ok = p_ok;
                     }

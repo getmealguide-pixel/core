@@ -33,6 +33,7 @@
 #include "Utilities/Random.h"
 #include "PathFinder.h"
 #include "DynamicObject.h"
+#include "MoveSpline.h"
 #include "CellImpl.h"
 #include "GridNotifiersImpl.h"
 
@@ -168,6 +169,8 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_ITEM_SHADOW_PROTECTION 13459      // 28 stage 4: Greater Shadow Protection Potion (Firemaw Shadow Flame is shadow in 1.12)
 #define PB_SPELL_SHADOW_PROTECTION 17548     // ... its shield aura
 #define PB_SPELL_FIRE_PROTECTION 17543       // ... its shield aura
+#define PB_ITEM_FROST_PROTECTION 13456       // 34: Greater Frost Protection Potion (Sapphiron; absorb 1950-3250, 1 h, potion cooldown)
+#define PB_SPELL_FROST_PROTECTION 17544      // ... its shield aura
 #define PB_NPC_RAZORGORE 12435               // 25: Razorgore the Untamed
 #define PB_GO_ORB_OF_DOMINATION 177808       // 25: his control orb
 #define PB_GO_BLACK_DRAGON_EGG 177807        // 25: the 30 eggs
@@ -333,6 +336,12 @@ static bool HasChainTargets(SpellEntry const* pSpellEntry)
 #define PB_FIRE_DODGE_MAX_TIME 4000   // F6: a step out that takes longer is over
 #define PB_FIRE_NO_CHASE_RANGE 6.0f   // F6: ranged / healers do not chase while fire is this close (beyond its edge)
 #define PB_FIRE_RANGED_REACH 30.0f    // F6: ranged damage dealers keep their target within this
+#define PB_SUPPLY_RETRY_MS 30000      // 34: a supply item whose use failed (not a cast / global cooldown in the way) is tried again after this
+#define PB_SAPPH_BLIZZARD_NPC 16474   // 34 Sapphiron: Blizzard npc (walks ~3 yd/s, drops Chill 28547 every 3 s: 3 yd, 15 s)
+#define PB_SAPPH_BUFFET_NPC 17025     // 34 Sapphiron: Wing Buffet npc (at his lift-off point from lift-off to the breath)
+#define PB_SAPPH_CLEAVE_CLEAR 12.0f   // 34 Sapphiron try 7: no step out of fire ends this close to the tank he hits (Cleave jumps 10 yd)
+#define PB_SAPPH_AIR_SPACING 10.0f    // 34 Sapphiron try 5: air phase, bots of a party spot stand this far apart (Icebolt splash 10 yd)
+#define PB_SAPPH_OT_NEXT_HIT 1500.0f  // 34 Sapphiron try 2 fix 1: an off-tank's next hit (Shield Slam crit, Defensive Stance + Defiance)
 #define PB_KITE_POINT_SPACING 4.0f    // F3: recorded kite path: a point every 4 yd
 #define PB_KITE_POINT_REACHED 2.5f    // F3: kiter is at a path point within this
 #define PB_KITE_CLAIM_RANGE 50.0f     // F3: kiter takes bosses within this of the path start
@@ -1815,6 +1824,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 2026-11-19 Twin Emperors plan (line twins): seats (warrior / warlock tanks), healers, side spots, hunter pets.
     if (UpdateTwins())
         return;
+    // 34 Sapphiron plan (line sapphiron): air phase, ice block cover, landing wait, decurse, potions.
+    if (UpdateSapphiron())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2005,14 +2017,22 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 StartPullWait(delay * IN_MILLISECONDS, true, ObjectGuid());
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: boss on the MT; DPS waits %u s more (plan dpsdelay)", me->GetName(), delay);
                 GoToRoleSpot();
+                // 34 Sapphiron try 3 (00:22:31: a hunter picked him and auto-shot in this same tick, 86 threat against the MT's 0: he
+                // turned to it): the new wait holds from this tick on. Sapphiron only (finished plans with dpsdelay unchanged).
+                if (IsSapphPlan())
+                {
+                    m_block = PB_BLOCK_PULL_WAIT;
+                    return;
+                }
             }
             else if (fromHide)
                 GoToRoleSpot(); // 2026-11-17 (user): melee/ranged walk from their hide spot to their spot and attack
         }
-        else if (!m_pullWaitUntilMtSpot && m_pullWaitArmedGuid.IsEmpty() && WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration)
+        else if (!m_pullWaitUntilMtSpot && m_pullWaitArmedGuid.IsEmpty() && WorldTimer::getMSTimeDiffToNow(m_pullWaitStart) >= m_pullWaitDuration &&
+            IsSapphMtAhead())
         {
             bool const toRoleSpot = m_pullWaitToRoleSpot && !m_pullWaitWalked;
-            EndPullWait("pull timer over");
+            EndPullWait(IsSapphPlan() ? "pull timer over, the MT has his threat" : "pull timer over");
             if (toRoleSpot)
                 GoToRoleSpot();
         }
@@ -3933,6 +3953,7 @@ void PartyBotAI::CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers
             pCast->GetCastedTime(), pCast->m_spellInfo->SpellName[0], true });
     }
     AddTwinsDangers(dangers); // 2026-11-19 Twin Emperors: Explode bugs (15 yd, 3 s)
+    AddSapphDangers(dangers); // 34 Sapphiron: Blizzard npcs and the trail they walk
 }
 
 PartyBotGroundDanger const* PartyBotAI::GetGroundDangerAt(std::vector<PartyBotGroundDanger> const& dangers,
@@ -3966,6 +3987,10 @@ bool PartyBotAI::IsGoodFireEscapeSpot(float x, float y, float z) const
     if (m_role == ROLE_RANGE_DPS)
         if (Unit const* pVictim = me->GetVictim())
             return pVictim->GetDistance(x, y, z) <= PB_FIRE_RANGED_REACH && pVictim->IsWithinLOS(x, y, z);
+    // 34 Sapphiron: melee and tanks step sideways along his melee reach (no step back in through the Chill they left).
+    if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && IsSapphPlan())
+        if (Unit const* pVictim = me->GetVictim())
+            return pVictim->GetDistance2d(x, y, SizeFactor::None) + 1.0f <= me->GetCombatReachToTarget(pVictim, false, 0.0f, true);
     return true;
 }
 
@@ -3976,8 +4001,13 @@ bool PartyBotAI::UpdateGroundFire()
     // 2026-11-19 Twin Emperors (user approved D): bots step out of Blizzard and Explode bugs and go back to the same spot; melee
     // too while not in reach of their target.
     bool const twins = IsTwinsPlan();
-    bool const meleeStays = m_role == ROLE_MELEE_DPS && (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
-    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins) || // 2026-11-17: only saved spots
+    // 34 Sapphiron (try 2 23:28:32-23:28:58: 9 bots died standing in Blizzard's Chill, "waits beside its spot" on the spot itself: the
+    // step-out was off for every plan but Twins; brief: Blizzard step-out reused): everyone steps out of Chill, melee and tanks too
+    // (to a point still in his melee reach when there is one), and out of the trail the Blizzard walks next (AddSapphDangers).
+    bool const sapph = IsSapphPlan();
+    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph &&
+        (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
+    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -4018,7 +4048,8 @@ bool PartyBotAI::UpdateGroundFire()
 
     // A tank holding its target walks it out: fire on the tank or on the target (landing or burning)
     // -> the tank steps so far out that the target, following into melee, stands outside too.
-    Unit* pHeld = m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
+    // 34 Sapphiron: not him (25 yd reach: the walk would be 30+ yd; Chill does not hurt him): the tank only steps out of it itself.
+    Unit* pHeld = !sapph && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
     if (!pFire && pHeld)
         pFire = GetGroundDangerAt(dangers, pHeld->GetPositionX(), pHeld->GetPositionY(), pHeld->GetPositionZ(), 0.0f);
     if (!pFire)
@@ -4072,8 +4103,39 @@ bool PartyBotAI::UpdateGroundFire()
 
     // Straight out from the fire centre (away from the own target when standing on the centre),
     // then up to 180 degrees to either side.
+    // 34 Sapphiron try 6 (user: "MT ... when blizzard is on him so he doesnt move boss so his tail is swiping or front cone is on
+    // a raid"): the tank he hits steps straight back from him (his facing stays: he follows in a straight line), only up to 30
+    // degrees off that line; no such step: it stays.
+    Unit const* pSapphHolder = sapph && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
+    Unit const* sapphCleaveTank = nullptr; // the tank Sapphiron hits (Cleave jumps from it)
+    if (sapph)
+        if (Creature const* pSapph = GetSapphBoss())
+            if (Unit const* pVictim = pSapph->GetVictim())
+                if (pVictim != me && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
+                    sapphCleaveTank = pVictim;
     float baseAngle;
-    if (me->GetDistance2d(pFire->x, pFire->y) > 0.5f)
+    // 34 Sapphiron try 7 (user: "blizzard still making bots tweak out and just loop back and forth"): the Blizzard npc walks toward
+    // its target - "straight away from it" kept the bot in its way and it stepped again; a bot steps sideways out of its walk (the
+    // side it stands on).
+    Creature const* pSapphBlizzard = nullptr;
+    if (sapph && !pSapphHolder && pFire->spellName == "Blizzard")
+    {
+        std::list<Creature*> blizzards;
+        me->GetCreatureListWithEntryInGrid(blizzards, PB_SAPPH_BLIZZARD_NPC, PB_FIRE_SEARCH_RANGE);
+        for (Creature const* pBlizzard : blizzards)
+            if (pBlizzard->IsAlive() && pBlizzard->GetDistance2d(pFire->x, pFire->y, SizeFactor::None) < 1.0f && !pBlizzard->movespline->Finalized())
+                pSapphBlizzard = pBlizzard;
+    }
+    if (pSapphHolder)
+        baseAngle = pSapphHolder->GetAngle(me);
+    else if (pSapphBlizzard)
+    {
+        G3D::Vector3 const& dest = pSapphBlizzard->movespline->FinalDestination();
+        float const walk = std::atan2(dest.y - pFire->y, dest.x - pFire->x);
+        float const cross = std::cos(walk) * (me->GetPositionY() - pFire->y) - std::sin(walk) * (me->GetPositionX() - pFire->x);
+        baseAngle = walk + (cross >= 0.0f ? 1.0f : -1.0f) * M_PI_F / 2.0f;
+    }
+    else if (me->GetDistance2d(pFire->x, pFire->y) > 0.5f)
         baseAngle = std::atan2(me->GetPositionY() - pFire->y, me->GetPositionX() - pFire->x);
     else if (Unit const* pVictim = me->GetVictim())
         baseAngle = pVictim->GetAngle(me);
@@ -4082,6 +4144,10 @@ bool PartyBotAI::UpdateGroundFire()
 
     std::list<Unit*> enemies;
     me->GetEnemyListInRadiusAround(me, PB_FIRE_SEARCH_RANGE, enemies);
+    // 34 Sapphiron: the Blizzard (faction 14, never fights) and the Wing Buffet npcs are no enemies about to be pulled: they would
+    // block every step within 20 yd of them (IsSafeStepBackSpot).
+    if (sapph)
+        enemies.remove_if([](Unit* pUnit) { return pUnit->GetEntry() == PB_SAPPH_BLIZZARD_NPC || pUnit->GetEntry() == PB_SAPPH_BUFFET_NPC; });
     Unit const* pSightAnchor = me->GetVictim() ? me->GetVictim() : me;
     float const distance = pFire->radius + me->GetObjectBoundingRadius() + PB_FIRE_STEP_OUT +
         (pHeld ? pHeld->GetCombatReach() : 0.0f);
@@ -4092,13 +4158,20 @@ bool PartyBotAI::UpdateGroundFire()
     float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f;
     for (float offset : offsets)
     {
+        if (pSapphHolder && std::fabs(offset) > M_PI_F / 6 + 0.01f)
+            continue;
         float const angle = baseAngle + offset;
-        float x = pFire->x + distance * std::cos(angle);
-        float y = pFire->y + distance * std::sin(angle);
+        float x = (pSapphHolder ? me->GetPositionX() : pFire->x) + distance * std::cos(angle);
+        float y = (pSapphHolder ? me->GetPositionY() : pFire->y) + distance * std::sin(angle);
         float z = me->GetPositionZ();
         me->UpdateAllowedPositionZ(x, y, z);
         if (GetGroundDangerAt(dangers, x, y, z, PB_FIRE_SPOT_MARGIN) || !me->IsWithinLOS(x, y, z) ||
             !IsSafeStepBackSpot(pSightAnchor, x, y, z, enemies))
+            continue;
+        // 34 Sapphiron try 7 (09:31:35-38: a warlock stepped 3 times away from the Blizzard walking after it, each step toward the MT,
+        // ended 5 yd from it and died to Cleave, which jumps 10 yd from the tank he hits): never within PB_SAPPH_CLEAVE_CLEAR of him.
+        if (sapphCleaveTank && pSapphHolder == nullptr &&
+            sapphCleaveTank->GetDistance2d(x, y, SizeFactor::None) < PB_SAPPH_CLEAVE_CLEAR)
             continue;
         bool const good = IsGoodFireEscapeSpot(x, y, z);
         if (!found || (good && !roleKept))
@@ -4227,6 +4300,15 @@ bool PartyBotAI::HoldSpotInGroundFire()
         CollectGroundDangers(dangers);
     PartyBotGroundDanger const* pFire = dangers.empty() ? nullptr :
         GetGroundDangerAt(dangers, m_holdX, m_holdY, m_holdZ, 0.0f);
+    // 34 Sapphiron try 7 (user: "loop back and forth instead of walking around it safely"): nor while the way back to the spot
+    // crosses Chill or the Blizzard (checked every 2 yd): it waits beside, out of it, until the way is clear.
+    if (!pFire && !dangers.empty() && IsSapphPlan())
+    {
+        float const dx = m_holdX - me->GetPositionX(), dy = m_holdY - me->GetPositionY(), len = std::sqrt(dx * dx + dy * dy);
+        for (float t = 2.0f; t < len && !pFire; t += 2.0f)
+            pFire = GetGroundDangerAt(dangers, me->GetPositionX() + dx * t / len, me->GetPositionY() + dy * t / len,
+                me->GetPositionZ() + (m_holdZ - me->GetPositionZ()) * t / len, 0.0f);
+    }
     if (pFire)
     {
         if (!m_fireHoldWaitLogged)
@@ -4632,6 +4714,16 @@ bool PartyBotAI::UpdateSurvival()
     // pot"): a Twins warlock seat drinks Greater Shadow Protection Potion instead of the fire one, at the pull and again whenever its
     // shield is gone and the potion is ready. Its 1950-3250 absorb is about one Shadow Bolt (average 2.6k on them), more than a Major
     // Healing Potion heals, and it is up before the hit; warlocks get no healing potion here, the Healthstone below 35% stays.
+    // 34 Sapphiron (brief C10.d, D13): frost protection potions and mana potions instead of the fire protection rule below.
+    if (IsSapphPlan())
+    {
+        if (UpdateSapphPotions())
+            return true;
+        if (me->GetClass() == CLASS_MAGE && UseManaGem())
+            return true;
+        char const* sapphWhy = "";
+        return ShouldBandage(sapphWhy) && StartBandage(sapphWhy);
+    }
     bool const twinsWarlock = IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me));
     if (twinsWarlock && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_SHADOW_PROTECTION) &&
         UseSupplyItem(PB_ITEM_SHADOW_PROTECTION, "Twins warlock tank, shadow shield"))
@@ -4764,6 +4856,27 @@ bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
     // Cooldown first (potions share 2 min on the bot): no item is added while it runs.
     if (!pSpellEntry || !me->IsSpellReady(pSpellEntry, pProto))
         return false;
+    // 34 (Sapphiron try 2 23:27-23:29: "could not use Juju Chill" 44,000 times, every bot every 0.3 s): an item whose use failed is
+    // tried again after PB_SUPPLY_RETRY_MS, not every tick.
+    auto const failed = m_supplyFailMs.find(itemId);
+    if (failed != m_supplyFailMs.end() && WorldTimer::getMSTimeDiff(failed->second, WorldTimer::getMSTime()) < PB_SUPPLY_RETRY_MS)
+        return false;
+    // 34 (same test; spell_template totem1 = 12384 for Juju Power 16323, Juju Chill 16325, Juju Might 16329): a spell that needs a
+    // tool item in the bags (Spell::CheckItems: SPELL_FAILED_ITEM_GONE without it) gets that tool first. It is never used up.
+    for (uint32 toolId : pSpellEntry->Totem)
+        if (toolId && !me->HasItemCount(toolId, 1))
+        {
+            ItemPrototype const* pTool = sObjectMgr.GetItemPrototype(toolId);
+            if (!AddItemToInventory(toolId))
+            {
+                m_supplyFailMs[itemId] = WorldTimer::getMSTime();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: no room for %s (needed for %s; %s), tries again in %u s", me->GetName(),
+                    pTool ? pTool->Name1 : "a tool item", pProto->Name1, why, PB_SUPPLY_RETRY_MS / IN_MILLISECONDS);
+                return false;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: gets %s (needed in the bags for %s)", me->GetName(),
+                pTool ? pTool->Name1 : "a tool item", pProto->Name1);
+        }
 
     Item* pItem = FindInventoryItem(me, itemId);
     bool const added = !pItem;
@@ -4802,11 +4915,18 @@ bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
         }
         if (added)
             me->DestroyItemCount(itemId, 1, true);
+        // 34 (try 3 00:21:48: 8 "could not use Brilliant Mana Oil", each applied 30 s later): a cast, the global cooldown or walking
+        // only delays the 3 s oil cast: tried again quietly.
+        if (me->IsNonMeleeSpellCasted(false, true, true) || me->HasGCD(pSpellEntry) || me->IsMoving())
+            return false;
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: could not use %s on the main-hand weapon (%s)", me->GetName(), pProto->Name1, why);
         return false;
     }
+    // A cast in progress or the global cooldown only delays the use (Spell::prepare / CheckCast): no retry wait for those.
+    bool const transient = me->IsNonMeleeSpellCasted(false, true, true) || me->HasGCD(pSpellEntry);
     if (UseItemEffect(pItem)) // the item may be gone now (used up)
     {
+        m_supplyFailMs.erase(itemId);
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: uses %s (%s, health %.0f%%, mana %.0f%%)",
             me->GetName(), pProto->Name1, why, healthPct, manaPct);
         return true;
@@ -4814,8 +4934,11 @@ bool PartyBotAI::UseSupplyItem(uint32 itemId, char const* why)
 
     if (added)
         me->DestroyItemCount(itemId, 1, true);
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: could not use %s (%s)%s", me->GetName(),
-        pProto->Name1, why, added ? ", added item removed" : "");
+    if (transient)
+        return false;
+    m_supplyFailMs[itemId] = WorldTimer::getMSTime();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: could not use %s (%s)%s, tries again in %u s", me->GetName(),
+        pProto->Name1, why, added ? ", added item removed" : "", PB_SUPPLY_RETRY_MS / IN_MILLISECONDS);
     return false;
 }
 
@@ -4851,19 +4974,22 @@ static std::vector<uint32> GetRoleElixirs(uint8 role, uint8 cls, uint32 mapId)
 {
     if (mapId == 533)
     {
+        // 34 (user 2026-11-21, brief D13): Juju Chill (12457, +15 frost resistance, stacks with the totem: aura 22, not 143) for
+        // everyone; fury warriors and rogues Juju Power (12451) + Juju Might (12460). All patch 1.2 items, 1 min item cooldown.
         if (role == ROLE_TANK)
-            return { 13445, 3825, 13452, 21023 };
+            return { 13445, 3825, 13452, 21023, 12457 };
         if (role == ROLE_MELEE_DPS)
-            return cls == CLASS_ROGUE ? std::vector<uint32>{ 13452, 9206, 18262, 13928 } : std::vector<uint32>{ 13452, 9206, 18262, 20452 };
+            return cls == CLASS_ROGUE ? std::vector<uint32>{ 13452, 9206, 18262, 13928, 12451, 12460, 12457 } :
+                std::vector<uint32>{ 13452, 9206, 18262, 20452, 12451, 12460, 12457 };
         if (role == ROLE_HEALER)
-            return { 20007, 20748, 13931 };
+            return { 20007, 20748, 13931, 12457 };
         if (cls == CLASS_HUNTER)
-            return { 13452, 13928 };
+            return { 13452, 13928, 12457 };
         if (cls == CLASS_MAGE)
-            return { 13454, 21546, 20749 };
+            return { 13454, 21546, 20749, 12457 };
         if (cls == CLASS_WARLOCK)
-            return { 13454, 9264, 20749 };
-        return { 13454 };
+            return { 13454, 9264, 20749, 12457 };
+        return { 13454, 12457 };
     }
     if (role == ROLE_TANK)    // Mongoose, Superior Defense, Fortitude, Giants, Winterfall Firewater, Grilled Squid
         return { 13452, 13445, 3825, 9206, 12820, 13928 };
@@ -4915,6 +5041,14 @@ void PartyBotAI::QueueConsumes(char const* why)
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
             if (!(IsTwinsPlan() && bossGo && IsFoodItem(pProto)))
                 m_consumeQueue.push_back(itemId);
+    // 34 Sapphiron (brief A1.1, D13.1): Greater Shadow Protection Potion before the pull (Get in position / consumables order, not
+    // at boss go), then Greater Frost Protection Potion: last in the queue, it waits there for the shared 2 min potion cooldown.
+    if (IsSapphPlan())
+    {
+        if (!bossGo)
+            m_consumeQueue.push_back(PB_ITEM_SHADOW_PROTECTION);
+        m_consumeQueue.push_back(PB_ITEM_FROST_PROTECTION);
+    }
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -4924,7 +5058,7 @@ void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
     std::vector<uint32> items = { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FLASK_SUPREME_POWER, PB_ITEM_FIRE_PROTECTION,
-        PB_ITEM_SHADOW_PROTECTION };
+        PB_ITEM_SHADOW_PROTECTION, PB_ITEM_FROST_PROTECTION };
     for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
         items.push_back(itemId);
     for (uint32 itemId : items)
@@ -5254,6 +5388,10 @@ void PartyBotAI::SetHoldSpotHere()
 // core's smooth path (short steps along the navigation mesh, PathFinder findSmoothPath), which bends back and forth through
 // doorways. While a boss plan is on (raid floors) bots walk the straight path (corner to corner, each corner's height checked,
 // findStraightPath). Other walks (open world, slopes) unchanged.
+// 34 Sapphiron try 8 (user: "why are ppl still looping at entrance???"; 09:48:28-59 a healer stuck 31 s on the entrance ramp): the
+// smooth path (tried in try 4 against the floating) zig-zags in doorways / on ramps again, the reason for the straight path. Back to
+// the straight path on every boss plan; the floating came from the straight walks without path finding (PathMoveFlags(x, y, z)),
+// which stay off on Sapphiron.
 uint32 PartyBotAI::PathMoveFlags() const
 {
     return MOVE_PATHFINDING | MOVE_RUN_MODE | (HasActiveBossProfile(m_leaderGuid) ? MOVE_STRAIGHT_PATH : 0);
@@ -5267,7 +5405,7 @@ uint32 PartyBotAI::PathMoveFlags() const
 uint32 PartyBotAI::PathMoveFlags(float x, float y, float z) const
 {
     uint32 const flags = PathMoveFlags();
-    if (!HasActiveBossProfile(m_leaderGuid))
+    if (!HasActiveBossProfile(m_leaderGuid) || IsSapphPlan()) // 34 Sapphiron try 4: on the ground path, never a straight line
         return flags;
     float const sz = me->GetPositionZ();
     float const dist = me->GetDistance2d(x, y);
@@ -6991,6 +7129,7 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
     m_diagLastHits.push_back(hit);
     if (m_diagLastHits.size() > PB_DEATH_LOG_HITS)
         m_diagLastHits.pop_front();
+    OnSapphDamage(pAttacker, damage, pSpell); // 34: Sapphiron breath / aura / icebolt lines
     if (m_fight.fightId) // 26: fight report, damage taken by source
     {
         m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
@@ -8046,6 +8185,24 @@ static uint32 GetSpellDispelMask(SpellEntry const* pSpell)
     return mask;
 }
 
+// 34 Sapphiron (brief C11.1: "each decurser claims the nearest cursed raid member nobody else claimed"): a member a bot just
+// dispelled is skipped by the others for PB_SAPPH_DISPEL_CLAIM_MS (the spells are instant: the aura is gone by then or resisted).
+#define PB_SAPPH_DISPEL_CLAIM_MS 1200
+static std::mutex s_sapphClaimMutex;
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_sapphDispelClaims; // member -> (dispeller, ms)
+static bool IsSapphDispelClaimed(ObjectGuid member, ObjectGuid me)
+{
+    std::lock_guard<std::mutex> lock(s_sapphClaimMutex);
+    auto const itr = s_sapphDispelClaims.find(member);
+    return itr != s_sapphDispelClaims.end() && itr->second.first != me &&
+        WorldTimer::getMSTimeDiff(itr->second.second, WorldTimer::getMSTime()) < PB_SAPPH_DISPEL_CLAIM_MS;
+}
+static void ClaimSapphDispel(ObjectGuid member, ObjectGuid me)
+{
+    std::lock_guard<std::mutex> lock(s_sapphClaimMutex);
+    s_sapphDispelClaims[member] = { me, WorldTimer::getMSTime() };
+}
+
 bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
 {
     std::vector<SpellEntry const*> spells;
@@ -8084,6 +8241,9 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             // nodispel: a member whose only removable harmful auras are listed there is skipped.
             if (!extras.noDispelAuras.empty() && !HasDispellableAuraBesides(pMember, mask, extras.noDispelAuras))
                 continue;
+            if (extras.sapph && IsSapphDispelClaimed(pMember->GetObjectGuid(), me->GetObjectGuid()))
+                continue; // 34: another decurser has it
+            // 34 (brief C11.1 "the nearest"): among equal scores the nearer member wins (score below + closeness bonus).
             int32 count = 0, removable = -1;
             for (size_t i = 0; i < extras.dispelOrder.size(); ++i)
                 if (SpellAuraHolder const* pHolder = pMember->GetSpellAuraHolder(extras.dispelOrder[i]))
@@ -8104,7 +8264,8 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             // first, Nefarian took a healer): a tank with a removable listed aura first (MT, then OT1, OT2 ..).
             uint8 const tankSlot = GetSlotOf(GetTankSlots(), pMember);
             int32 const tankBonus = removable >= 0 && tankSlot != PB_TANK_SLOT_NONE ? 10000000 - int32(tankSlot) * 100000 : 0;
-            int32 const score = tankBonus + (strictHere ? (strict - removable) * 100000 : 0) + count * 1000 + (removable >= 0 ? 100 - removable : 1);
+            int32 const score = tankBonus + (strictHere ? (strict - removable) * 100000 : 0) + count * 1000 + (removable >= 0 ? 100 - removable : 1) +
+                (extras.sapph ? int32(50.0f - std::min(50.0f, me->GetDistance(pMember))) * 10 : 0);
             if (score > bestScore && CanTryToCastSpell(pMember, pSpell))
             {
                 bestScore = score;
@@ -8170,6 +8331,8 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
     }
     if (!pBest || DoCastSpell(pBest, pBestSpell) != SPELL_CAST_OK)
         return false;
+    if (extras.sapph)
+        ClaimSapphDispel(pBest->GetObjectGuid(), me->GetObjectGuid());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Dispel] %s: %s on %s (%s)", me->GetName(), pBestSpell->SpellName[0].c_str(), pBest->GetName(),
         bestWhy.c_str());
     if (pBest->GetObjectGuid() == m_dispelWalkGuid)
@@ -9745,6 +9908,14 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("limit needs <spot> <spot> <min yd> <max yd>");
         }
+        else if (key == "sapphiron")
+            profile.extras.sapph = true; // 34: Sapphiron rules (no arguments: spell and object numbers are fixed in the code)
+        else if (key == "hunterstep") // 34 (user 2026-11-22: "basic system behaviour that can be put on or off depending on the boss")
+        {
+            std::string value;
+            in >> value;
+            profile.extras.hunterStep = value == "on";
+        }
         else if (key == "roster")
         {
             std::string name;
@@ -10193,6 +10364,12 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   ot3 warlock B, ot4 backup warrior, ot5 backup warlock; sides by spots boss_a / boss_b. Melee and casters change\n"
             "#   sides <s> before the teleport (server timer). gear sr: only the warlock seats.\n"
             "# clear <entry> ..: .partybot boss clear kills these creatures (Anubisath Defenders). roster <name>: Add Raid uses raid_<name>.txt.\n"
+            "# hunterstep on|off: hunters step out of their dead zone (8 yd, counted from the boss's edge: a big boss counts as\n"
+            "#   near from far away) to 12 yd off his edge, straight away from him, also while they hold a spot; no line: off.\n"
+            "# sapphiron: Sapphiron. Ground: tanks on their slot spots, everyone else on its raid party's spot p<n>. Air phase: the MT\n"
+            "#   stays on spot mt, everyone else on air<n> (its party); after Icebolt 5 or at the Frost Breath cast everyone not in a\n"
+            "#   block hides behind an ice block (8 per block, outside the fixed breath zone); landing: damage dealers wait until he is\n"
+            "#   on the MT on spot mt (+dpsdelay). OT1 stays second on threat; Life Drain decursed first; frost protection potions.\n"
             "# anchors <name> ..: you save only the spots anchor_<name> (panel buttons); place lines compute every other spot from them\n"
             "#   (on floor, in sight, walkable) each time an anchor is saved, the layout changes or Check runs. layout stack|close|spread:\n"
             "#   group spots 0 / 2 / 5 yd between bots (.partybot boss layout <mode>).\n"
@@ -10435,6 +10612,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             file << ' ' << entry;
         file << '\n';
     }
+    if (ex.sapph)
+        file << "sapphiron\n";
+    if (ex.hunterStep)
+        file << "hunterstep on\n";
     if (!ex.roster.empty())
         file << "roster " << ex.roster << '\n';
     if (!ex.anchors.empty())
@@ -11629,7 +11810,9 @@ static std::vector<PartyBotSwapFill> GetResistFill(PartyBotGearSwap swap, uint8 
     }
     else if (swap == PB_GEAR_SWAP_SR && playerClass == CLASS_WARLOCK)
         PB_ADD_LIST(s_warlockShadowFill);
-    else if (swap == PB_GEAR_SWAP_FROSTR && gearLevel >= 5)
+    // 34 (user 2026-11-22, "is it the gear or the strategy?" test): from gear level 4 too - the sets come from earlier Naxx bosses /
+    // crafts, a raid owns them while its main gear is still pre-Naxx (gear level 4 = main gear lower, same frost resistance).
+    else if (swap == PB_GEAR_SWAP_FROSTR && gearLevel >= 4)
     {
         if (playerClass == CLASS_WARRIOR && role == ROLE_TANK && mainTank)
             PB_ADD_LIST(s_mainTankFrostFill);
@@ -13432,7 +13615,10 @@ void PartyBotAI::GoToRoleSpot()
     // only shot its gun, 2.9k threat): on hidecast plans the off-tanks step in from their spot into his melee reach like melee.
     // 2026-11-18 Nefarian (taunt-immune; phase2 plans): same step-in for the off-tanks (backup threat, side adds).
     PartyBotPlanExtras const stepExtras = GetBossExtras(m_leaderGuid);
-    bool const offTankStepIn = m_role == ROLE_TANK && name != "mt" && (!stepExtras.hideCastSpells.empty() || stepExtras.phase2Entry);
+    // 34 Sapphiron: his aggro (23 yd + body) and his reach (27.8 yd) leave no safe place to wait in reach: off-tanks wait outside
+    // his aggro and step in like on the hidecast plans.
+    bool const offTankStepIn = m_role == ROLE_TANK && name != "mt" &&
+        (!stepExtras.hideCastSpells.empty() || stepExtras.phase2Entry || stepExtras.sapph);
     m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
     m_roleSpotLeash = (m_role == ROLE_MELEE_DPS || offTankStepIn) && !m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
@@ -13453,6 +13639,9 @@ std::string PartyBotAI::GetRoleSpotName() const
         // 2026-11-19 Twin Emperors: spots by seat, side and the server's teleport timer.
         if (m_planCache.twinsMelee)
             return GetTwinsSpotName();
+        // 34 Sapphiron: party spots on the ground, air spots in the air phase.
+        if (m_planCache.sapph)
+            return GetSapphSpotName();
         // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
         // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
         // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
@@ -13519,6 +13708,15 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
                 else if (m_role == ROLE_RANGE_DPS && me->GetClass() != CLASS_HUNTER)
                     add("caster_" + s);
             }
+        }
+        // 34 Sapphiron: the ground spot (tank slot or party spot) and the air spot of its party (the MT keeps mt).
+        if (m_planCache.sapph && me->GetGroup())
+        {
+            std::string const party = std::to_string(uint32(me->GetSubGroup()) + 1);
+            add(m_role == ROLE_TANK ? GetFightSpotName() : "p" + party);
+            if (!(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT) &&
+                FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), ("air" + party).c_str()))
+                add("air" + party); // try 5: plans without air spots keep the ground spot in the air phase
         }
     }
     return names;
@@ -13650,7 +13848,10 @@ bool PartyBotAI::IsMeleeHealer() const
     m_meleeHealerCheckMs = now ? now : 1;
     std::vector<std::string> const names = GetBossHealMelee(m_leaderGuid);
     std::string const number = GetNumberName(), classNumber = GetClassNumberName();
-    bool const melee = std::find(names.begin(), names.end(), number) != names.end() ||
+    // 34 Sapphiron (brief C10.2, raid_naxx.txt groups): the healers of raid parties 2 and 3 (the melee parties) heal the melee side.
+    bool const sapphMelee = IsSapphPlan() && me->GetGroup() && me->GetGroup()->isRaidGroup() &&
+        (me->GetSubGroup() == 1 || me->GetSubGroup() == 2);
+    bool const melee = sapphMelee || std::find(names.begin(), names.end(), number) != names.end() ||
         std::find(names.begin(), names.end(), classNumber) != names.end();
     if (melee != m_meleeHealer)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, melee ? "[Heal] %s (%s, %s): melee-side healer (spot melee, heals the melee group, hides at hidemelee)" :
@@ -13884,12 +14085,31 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     // 28: a prepare spot ("pre_..") is shared by the bots whose prepare spot it is.
     bool const prepare = spot.name.compare(0, 4, "pre_") == 0;
     std::vector<uint32> order;
+    // 34 Sapphiron try 2 fix 3 (23:28:59: 4 bots of party 3 on one point of air3, Icebolt splash hit 4-5 at once): a party spot p<n> or
+    // air spot air<n> is ranked among the bots of raid party n that use it in that phase (air: all but the MT; ground: all but
+    // tanks), whatever phase each of them has switched to yet (the others were still on the ground: each bot ranked 1st).
+    uint8 sapphParty = 0;
+    bool sapphAir = false;
+    if (IsSapphPlan() && spot.style != PB_SPOT_SPREAD)
+    {
+        sapphAir = spot.name.size() > 3 && spot.name.compare(0, 3, "air") == 0 && std::isdigit(uint8(spot.name[3]));
+        bool const sapphGround = spot.name.size() > 1 && spot.name[0] == 'p' && std::isdigit(uint8(spot.name[1]));
+        if (sapphAir || sapphGround)
+            sapphParty = uint8(std::atoi(spot.name.c_str() + (sapphAir ? 3 : 1)));
+    }
     if (Group* pGroup = me->GetGroup())
     {
         for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
         {
             Player* pMember = itr->getSource();
             PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
+            if (pAI && sapphParty)
+            {
+                if (pAI->GetLeaderGuid() == m_leaderGuid && uint32(pMember->GetSubGroup()) + 1 == sapphParty &&
+                    (sapphAir ? !(pAI->m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), pMember) == PB_TANK_SLOT_MT) : pAI->m_role != ROLE_TANK))
+                    order.push_back(pMember->GetGUIDLow());
+                continue;
+            }
             if (pAI && (!sideTankSpot || pAI->m_role == ROLE_TANK) &&
                 std::find(names.begin(), names.end(), prepare ? pAI->GetPrepareSpotName() : pAI->GetRoleSpotName()) != names.end())
                 order.push_back(pMember->GetGUIDLow());
@@ -13923,11 +14143,17 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     }
 
     // Close: hex slots that have ground on the spot's floor and line of sight to the spot.
+    // 34 Sapphiron try 5 (user: "stand on their side and spread enough ... then take the nearest iceblock"; the air spots in the
+    // middle are gone): in the air phase (before the cover) a party spot p<n> spreads its bots PB_SAPPH_AIR_SPACING apart (Icebolt
+    // splash: 10 yd around its target), on the same spot.
+    float spacing = spot.yards > 0.0f ? spot.yards : PB_SPOT_CLOSE_SPACING;
+    if (sapphParty && !sapphAir && m_sapphPhase == 1)
+        spacing = PB_SAPPH_AIR_SPACING;
     uint32 valid = 0;
     for (uint32 slot = 0; slot < PB_SPOT_CLOSE_MAX_SLOTS; ++slot)
     {
         float dx, dy;
-        GetHexSlotOffset(slot, spot.yards > 0.0f ? spot.yards : PB_SPOT_CLOSE_SPACING, dx, dy);
+        GetHexSlotOffset(slot, spacing, dx, dy);
         float const px = spot.x + dx, py = spot.y + dy;
         float const pz = me->GetMap()->GetHeight(px, py, spot.z + 3.0f);
         if (slot && (pz <= INVALID_HEIGHT || std::fabs(pz - spot.z) > PB_SPOT_FLOOR_TOLERANCE ||
@@ -14062,7 +14288,10 @@ bool PartyBotAI::IsLeashTargetNear() const
     }
     // 2026-11-17 21:4x (Chromaggus 21:34: his centre 14.6-16 yd from spot melee, melee idle 37-57%): on hidecast plans the
     // distance is to his edge (combat reach), so a big dragon near the spot counts as near. Other plans unchanged.
-    SizeFactor const size = GetBossExtras(m_leaderGuid).hideCastSpells.empty() ? SizeFactor::None : SizeFactor::CombatReach;
+    // 34 Sapphiron try 4 (user: "melees are not moving freely, if boss is out of their leash they just stand there"; his centre ~19.5 yd
+    // from spots p2/p3 with a 25 yd reach): Sapphiron plans measure to his edge too.
+    PartyBotPlanExtras const leashExtras = GetBossExtras(m_leaderGuid);
+    SizeFactor const size = leashExtras.hideCastSpells.empty() && !leashExtras.sapph ? SizeFactor::None : SizeFactor::CombatReach;
     float leash = m_role == ROLE_TANK ? PB_TANK_LEASH : PB_MELEE_LEASH;
     // 18:2x: phase 1 melee on their side's tank spot reach any drake (user try 5: "no leash for drakes"), the other side's too
     // (sides 92 yd apart; user try 6: "help the other side when the own side has none"). 18:3x (pass 1): phase 3 the same from
@@ -14572,7 +14801,17 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
     // (21:3x self-test 2: with fearcast too the damage dealers were held below OT1 for 75 s while OT1 fought drakes: reverted to
     // hidecast plans only; the fear cover tank is the off-tank with the most threat instead, GetFearCover.)
     PartyBotPlanExtras const capExtras = GetBossExtras(m_leaderGuid);
-    bool const ot1Second = !capExtras.hideCastSpells.empty();
+    // 34 (Sapphiron brief A3.2: he is taunt immune, so OT1 must be second on threat when the MT dies): Sapphiron plans too.
+    bool const ot1Second = !capExtras.hideCastSpells.empty() || capExtras.sapph;
+    // 34 Sapphiron try 3 (00:22-00:38: berserk at 15 min with him at 25%; damage dealers held back 155-460 s each: capped at 90% of
+    // OT1, and OT1 - never hit, no rage - only had ~36% of the MT's threat; MT 290k at 14 min): damage dealers measure against the
+    // tank he hits (the MT), not OT1. Replay of that fight: the cap goes from 0.9 x OT1 to 0.9 x MT (2.5x more room, top damage
+    // dealer at 31-45% of the MT). Cost: when the MT dies he goes to the top damage dealer, not OT1 (taunt immune).
+    if (capExtras.sapph && GetSlotOf(slots, me) == PB_TANK_SLOT_NONE && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    {
+        refName = pHolder->GetName();
+        return std::max(1.0f, pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)));
+    }
     if (ot1Second && GetSlotOf(slots, me) == PB_TANK_SLOT_OT1)
         for (auto const& slot : slots)
             if (slot.second == PB_TANK_SLOT_MT)
@@ -14990,8 +15229,8 @@ bool PartyBotAI::UpdateOffTankDelay()
     else if (m_pullWaitUntilMtSpot)
     {
         // 2026-11-17 (plan line pull tank onspot): no timer, no threat lead; starts once the boss attacks the MT on spot mt.
-        if (pBoss->IsInCombat() && IsBossOnMtSpot(pBoss))
-            end = "boss on the MT on spot mt";
+        if (pBoss->IsInCombat() && IsBossOnMtSpot(pBoss) && IsSapphMtAhead())
+            end = IsSapphPlan() ? "boss on the MT on spot mt, the MT has his threat" : "boss on the MT on spot mt";
     }
     else if (m_otWalked && WorldTimer::getMSTimeDiffToNow(m_otDelayStart) > PB_OT_DELAY_TIMEOUT)
         end = "timeout, boss never stayed on another tank";
@@ -15063,6 +15302,15 @@ bool PartyBotAI::UpdateOffTankThreatHold()
     if (m_role != ROLE_TANK)
         return false;
     Unit* pBoss = !m_otThreatHoldGuid.IsEmpty() ? me->GetMap()->GetUnit(m_otThreatHoldGuid) : me->GetVictim();
+    // 34 Sapphiron try 2 fix 1 (23:28:20: the off-tanks started the moment he reached spot mt, the MT had 26 threat; 4 Shield Slams
+    // took him at 264-909 threat, taunt immune: he stayed on OT3/OT1): the off-tanks (not the MT) count their next hit
+    // (PB_SAPPH_OT_NEXT_HIT) on top of their threat, and the hold is checked before their first attack too (no target yet). Replay of
+    // the try 2 threat (fight file): MT 1294 at 3.5 s, 1903 at 6.5 s, 2519 at 10.8 s -> off-tanks start ~6-8 s after the pull;
+    // healers stayed at or below 92% of the MT (a ranged switch needs 130%).
+    bool const sapphOt = IsSapphPlan() && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT;
+    if (!pBoss && sapphOt)
+        pBoss = GetSapphBoss();
+    float const nextHit = sapphOt ? PB_SAPPH_OT_NEXT_HIT : 0.0f;
     Unit* pHolder = pBoss && pBoss->IsAlive() && pBoss->IsInCombat() && pBoss->CanHaveThreatList() && IsBossTarget(pBoss) ?
         pBoss->GetVictim() : nullptr;
     char const* release = nullptr;
@@ -15075,9 +15323,9 @@ bool PartyBotAI::UpdateOffTankThreatHold()
     {
         myThreat = pBoss->GetThreatManager().getThreat(me);
         holderThreat = pBoss->GetThreatManager().getThreat(pHolder);
-        if (m_otThreatHoldGuid.IsEmpty() && myThreat < PB_OT_HOLD_HIGH * holderThreat)
+        if (m_otThreatHoldGuid.IsEmpty() && myThreat + nextHit < PB_OT_HOLD_HIGH * holderThreat)
             return false;
-        if (!m_otThreatHoldGuid.IsEmpty() && myThreat < PB_OT_HOLD_LOW * holderThreat)
+        if (!m_otThreatHoldGuid.IsEmpty() && myThreat + nextHit < PB_OT_HOLD_LOW * holderThreat)
             release = "threat low enough again";
     }
     if (release)
@@ -18480,7 +18728,14 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
     if (m_steppingBack && !IsSteppingBack())
         m_steppingBack = false;
 
-    if (m_role != ROLE_RANGE_DPS || !CanMoveOnOwn() || IsPullWaiting() || m_steppingBack || HasActiveBossProfile(m_leaderGuid) ||
+    // 34 Sapphiron try 4/6 (user: "hunters just melee instead of distancing themselves to shoot", "still not distancing ... doing
+    // nothing", "it should be basic system behaviour that can be put on or off depending on the boss fight"; 09:07-09:12: "no Auto
+    // Shot: too close (0.0 yd combat distance)" 20-30 yd from his centre - the dead zone counts from his 25 yd combat reach; the step
+    // back never ran: a bot holding its spot cannot move on its own): plan line "hunterstep on" = hunters step back also while
+    // holding a spot, to PB_STEP_BACK_TRIGGER + 4 yd outside his reach, straight away from him, and hold there (their spot comes back
+    // at the next phase change / spot order). No line: boss plans keep saved spots only (as before).
+    bool const sapph = HasActiveBossProfile(m_leaderGuid) && GetBossExtras(m_leaderGuid).hunterStep;
+    if (m_role != ROLE_RANGE_DPS || (!CanMoveOnOwn() && !sapph) || IsPullWaiting() || m_steppingBack || (HasActiveBossProfile(m_leaderGuid) && !sapph) ||
         me->GetCombatDistance(pVictim) >= PB_STEP_BACK_TRIGGER || pVictim->GetVictim() == me ||
         (m_stepBackTime && WorldTimer::getMSTimeDiffToNow(m_stepBackTime) < PB_STEP_BACK_INTERVAL))
         return false;
@@ -18492,20 +18747,24 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
 
     m_stepBackTime = WorldTimer::getMSTime();
 
+    float const stepDistance = sapph ? pVictim->GetCombatReach() + me->GetCombatReach() + PB_STEP_BACK_TRIGGER + 4.0f :
+        PB_STEP_BACK_DISTANCE;
     std::list<Unit*> enemies;
-    me->GetEnemyListInRadiusAround(me, PB_STEP_BACK_DISTANCE + PB_STEP_BACK_AGGRO_CLEARANCE + 10.0f, enemies);
+    me->GetEnemyListInRadiusAround(me, stepDistance + PB_STEP_BACK_AGGRO_CLEARANCE + 10.0f, enemies);
+    if (sapph) // the Blizzard / Wing Buffet npcs never fight (faction 14 / 114): no "enemy about to be pulled"
+        enemies.remove_if([](Unit* pUnit) { return pUnit->GetEntry() == PB_SAPPH_BLIZZARD_NPC || pUnit->GetEntry() == PB_SAPPH_BUFFET_NPC; });
 
     // Away from the target, towards the leader (straight away when the leader stands at the target);
-    // then up to 60 degrees to either side.
+    // then up to 60 degrees to either side. Sapphiron: straight away from him (keeps its side of him).
     Player* pLeader = GetPartyLeader();
-    float const baseAngle = pLeader && !pLeader->IsWithinDist(pVictim, PB_STEP_BACK_TRIGGER) ?
+    float const baseAngle = !sapph && pLeader && !pLeader->IsWithinDist(pVictim, PB_STEP_BACK_TRIGGER) ?
         pVictim->GetAngle(pLeader) : pVictim->GetAngle(me);
     static float const offsets[] = { 0.0f, M_PI_F / 6, -M_PI_F / 6, M_PI_F / 3, -M_PI_F / 3 };
     for (float offset : offsets)
     {
         float const angle = baseAngle + offset;
-        float x = pVictim->GetPositionX() + PB_STEP_BACK_DISTANCE * cos(angle);
-        float y = pVictim->GetPositionY() + PB_STEP_BACK_DISTANCE * sin(angle);
+        float x = pVictim->GetPositionX() + stepDistance * cos(angle);
+        float y = pVictim->GetPositionY() + stepDistance * sin(angle);
         float z = me->GetPositionZ();
         me->UpdateAllowedPositionZ(x, y, z);
         if (!IsSafeStepBackSpot(pVictim, x, y, z, enemies))
@@ -18513,11 +18772,13 @@ bool PartyBotAI::HunterStepBack(Unit* pVictim)
 
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Move] %s: steps back from %s (%.0f yd, on %s) -> %.0f yd",
             me->GetName(), GetLogName(pVictim).c_str(), me->GetCombatDistance(pVictim),
-            pVictim->GetVictim() ? GetLogName(pVictim->GetVictim()).c_str() : "nobody", PB_STEP_BACK_DISTANCE);
+            pVictim->GetVictim() ? GetLogName(pVictim->GetVictim()).c_str() : "nobody", stepDistance);
         m_steppingBack = true;
         m_stepBackFailGuid.Clear();
         if (me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
             me->InterruptSpell(CURRENT_GENERIC_SPELL);
+        if (sapph)
+            OrderHoldSpot(me->GetMapId(), x, y, z); // holds the new point (its spot would pull it back into the dead zone)
         me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
         return true;
     }
@@ -23949,7 +24210,13 @@ bool PartyBotAI::WalkAroundTwinsCaster(Creature const* pLor, float toX, float to
 {
     if (!pLor || !pLor->IsAlive())
         return false;
-    float const lx = pLor->GetPositionX(), ly = pLor->GetPositionY();
+    return WalkAroundPoint(pLor->GetPositionX(), pLor->GetPositionY(), toX, toY, toZ, safe, "[Twins]", pLor->GetName());
+}
+
+// 34: the walk-around of WalkAroundTwinsCaster for any point (Sapphiron: his spawn point before the pull). tag/what: log line.
+bool PartyBotAI::WalkAroundPoint(float lx, float ly, float toX, float toY, float toZ, float safe, char const* tag, char const* what,
+    float* viaX, float* viaY)
+{
     float const mx = me->GetPositionX(), my = me->GetPositionY();
     float const safe2 = safe * safe;
     if ((toX - lx) * (toX - lx) + (toY - ly) * (toY - ly) < safe2)
@@ -23974,9 +24241,14 @@ bool PartyBotAI::WalkAroundTwinsCaster(Creature const* pLor, float toX, float to
         me->UpdateAllowedPositionZ(x, y, z);
         if (std::fabs(z - me->GetPositionZ()) > 3.0f || !me->IsWithinLOS(x, y, z))
             continue;
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Twins] %s: walks around %s (%.1f yd, keeps %.0f yd): via %.1f %.1f", me->GetName(),
-            pLor->GetName(), me->GetDistance(pLor, SizeFactor::None), safe, x, y);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "%s %s: walks around %s (%.1f yd, keeps %.0f yd): via %.1f %.1f", tag, me->GetName(),
+            what, std::sqrt((mx - lx) * (mx - lx) + (my - ly) * (my - ly)), safe, x, y);
         me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        if (viaX && viaY)
+        {
+            *viaX = x;
+            *viaY = y;
+        }
         return true;
     }
     return false;
@@ -24832,6 +25104,32 @@ float AnchorLineDist(AnchorPoint const& p, AnchorPoint const& a, AnchorPoint con
 }
 }
 
+// 34 Sapphiron: the fixed Frost Breath zone. Frost Breath 28524 triggers 29318 (75k-125k frost, IGNORES line of sight) on everyone
+// within its radius (70 yd, spell radius index 25) of spell_target_position 29318 = a point behind the lair's entrance teleporter
+// (3493.45 -5375.38; arrival 3498.13 -5349.6, instance_naxxramas.h toFrostwyrmTPPos). Ice blocks do not help there: no spot, cover
+// point or block inside it (+ PB_SAPPH_ZONE_MARGIN) is used. Read from the server data, never hard-coded.
+#define PB_SAPPH_ZONE_SPELL 29318
+#define PB_SAPPH_ZONE_MARGIN 5.0f
+static bool GetSapphBreathZone(uint32 mapId, float& x, float& y, float& z, float& radius)
+{
+    SpellTargetPosition const* pPos = sSpellMgr.GetSpellTargetPosition(PB_SAPPH_ZONE_SPELL);
+    SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(PB_SAPPH_ZONE_SPELL);
+    if (!pPos || !pSpell || pPos->mapId != mapId)
+        return false;
+    x = pPos->x;
+    y = pPos->y;
+    z = pPos->z;
+    radius = Spells::GetSpellRadius(sSpellRadiusStore.LookupEntry(pSpell->EffectRadiusIndex[EFFECT_INDEX_0])) + PB_SAPPH_ZONE_MARGIN;
+    return true;
+}
+static bool IsInSapphBreathZone(uint32 mapId, float px, float py, float pz)
+{
+    float x, y, z, r;
+    if (!GetSapphBreathZone(mapId, x, y, z, r))
+        return false;
+    return (px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z) < r * r;
+}
+
 bool PartyBotAI::ComputeAnchorSpots(Player* pLeader, std::string const& planName, std::vector<std::string>& notes,
     std::vector<std::string>& problems, uint32* pPlaced)
 {
@@ -24977,6 +25275,9 @@ bool PartyBotAI::ComputeAnchorSpots(Player* pLeader, std::string const& planName
                 AnchorPoint p = { base.x + d * std::cos(angle), base.y + d * std::sin(angle), base.z };
                 if (CheckSpotPlace(pMap, base.x, base.y, base.z, p.x, p.y, p.z))
                     continue; // no floor here, lava, or a wall between
+                // 34 Sapphiron (user fix 1/2 2026-11-21): air and cover spots never inside the fixed Frost Breath zone.
+                if (ex.sapph && (place.spot == "mt" || place.spot.compare(0, 3, "air") == 0) && IsInSapphBreathZone(mapId, p.x, p.y, p.z))
+                    continue;
                 float const miss = limitMiss(place.spot, p, nullptr, nullptr);
                 if (miss > 0.01f && fallback && miss >= fallbackMiss)
                     continue;
@@ -25054,6 +25355,28 @@ bool PartyBotAI::ComputeAnchorSpots(Player* pLeader, std::string const& planName
             planName.c_str(), place.spot.c_str(), best.x, best.y, best.z, AnchorDist(base, best), place.from.c_str(),
             found ? "all rules met" : "CLOSEST POINT, a rule is not met");
     }
+    // 34 Sapphiron (user fix 2 2026-11-21: "Panel Check turns red if the MT spot is inside the 75 yd zone"): the MT stays on spot mt
+    // in the air phase, everyone else on air<n>: each one inside the fixed Frost Breath zone is a problem (red).
+    if (ex.sapph)
+    {
+        float zx, zy, zz, zr;
+        if (GetSapphBreathZone(mapId, zx, zy, zz, zr))
+            for (auto const& point : points)
+            {
+                std::string const& name = point.first;
+                if (name != "mt" && name != "anchor_center" && name.compare(0, 3, "air") != 0)
+                    continue;
+                AnchorPoint const& p = point.second;
+                float const d = std::sqrt((p.x - zx) * (p.x - zx) + (p.y - zy) * (p.y - zy) + (p.z - zz) * (p.z - zz));
+                if (d >= zr)
+                    continue;
+                char line[400];
+                snprintf(line, sizeof(line), "%s is inside the fixed Frost Breath zone on the ENTRANCE side of the room (%.0f yd from its "
+                    "centre, needs %.0f): it kills everyone there, ice blocks do not help. Save %s about %.0f yd farther from the entrance.",
+                    GetSpotLabel(name).c_str(), d, zr, GetSpotLabel(anchorOf(name)).c_str(), zr - d + 2.0f);
+                problems.push_back(line);
+            }
+    }
     // Save: the computed spots replace their old places (hand-saved or computed before); anchors and other spots stay.
     std::string owner;
     int32 const result = EditLeaderSpots(pLeader, [&computed](std::vector<PartyBotSpot>& spots)
@@ -25099,4 +25422,745 @@ bool PartyBotAI::SetAnchorLayout(Player* pLeader, std::string const& planName, s
         return false;
     profile.extras.layout = layout;
     return WriteBossProfile(profile);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 34 Sapphiron (plan line sapphiron; user brief claude/SAPPHIRON_BRIEF.md A1-E17, approved 2026-11-21 with fixes 1-4).
+// Facts (boss_sapphiron.cpp, spell_template / DBC 5875, PROJECT_STATE fact sheet): taunt immune; air phase 40 s after the pull,
+// then 50-70 s after each landing, never at or below 10% health. He walks to his spawn point (= lift-off point), hovers; Wing Buffet
+// knocks back within 15 yd of it every 1 s; 5 Icebolts at 6/9.5/13/16.5/20 s (target in an ice block 181247, splash 2625 frost
+// 10 yd); Frost Breath 28524 at ~22 s (7 s cast, kills everyone he sees: ice blocks block his sight) + 29318 on the fixed zone
+// (GetSapphBreathZone, no sight check); lands ~29 s, fights ~33 s. Threat is never wiped: in the air only ranged and healers add
+// threat (ranged stay capped under OT1). Air phase seen from the boss: in combat and hovering, walking to a point, or without a
+// target while not chasing (the walk to the lift-off point and the 4 s landing).
+#define PB_SAPPH_ENTRY 15989
+#define PB_SAPPH_ICEBOLT 28522                // stun + ice block on its target
+#define PB_SAPPH_BREATH 28524                 // Frost Breath (7 s cast)
+#define PB_SAPPH_BREATH_DUMMY 30101           // the falling ball, 0.5 s before the cast
+#define PB_SAPPH_LIFE_DRAIN 28542             // curse, 7-10 targets
+#define PB_SAPPH_FROST_AURA_TICK 28531        // Frost Aura damage (600 per tick)
+#define PB_SAPPH_TOTEM_AURA 10477             // Frost Resistance Totem rank 3 aura (+60, party, 20 yd)
+#define PB_SAPPH_ICEBLOCK_GO 181247
+#define PB_SAPPH_SEARCH 150.0f                // boss / ice blocks searched this far
+#define PB_SAPPH_BOLTS 5                      // icebolts per air phase (script)
+#define PB_SAPPH_HIDE_FALLBACK_MS 21000       // cover at the latest this long after he started hovering (bolt 5 at 20 s)
+#define PB_SAPPH_HIDE_BEHIND 2.5f             // cover point: this far behind the block, away from him
+#define PB_SAPPH_BLOCK_SLOTS 8                // bots per block (brief A4.5)
+#define PB_SAPPH_BUFFET_SAFE 17.0f            // Wing Buffet 15 yd from the lift-off point + 2
+#define PB_SAPPH_ROUTE_SAFE 25.0f             // before the pull: walks keep this from him / his spawn point (aggro 20 yd + 3 levels
+                                              // + body); 13:34 test: 30 was more than the spots' 26.6 yd, bots circled
+#define PB_SAPPH_WAIT_EXIT_MS 20000           // pull / landing wait: emergency exit when he is not on the MT spot this long
+#define PB_SAPPH_MANA_PCT 40.0f               // brief C10.d: mana potion below this, otherwise frost protection potion
+#define PB_SAPPH_VIA_REACHED 3.0f             // try 2 fix 7: the walk-around waypoint counts as reached this close
+#define PB_SAPPH_VIA_MAX_MS 8000              // try 8: .. or planned again after this long (stuck)
+#define PB_SAPPH_BUFFET_END_MS 21500          // try 2 fix 4: Wing Buffet despawns at the breath dummy (bolt 5 at 20 s + 1.5 s, script)
+#define PB_SAPPH_BREATH_LANDS_MS 29000        // .. Frost Breath hits ~29 s after he hovers (dummy 21.5 s, cast 22 s + 7 s; try 2: 29 s)
+#define PB_SAPPH_BREATH_CAST_MS 7500          // .. from the dummy to the hit (0.5 s + 7 s cast)
+#define PB_SAPPH_COVER_MARGIN_MS 1000         // .. a cover counts as reachable when the walk ends this long before the hit
+#define PB_SAPPH_TOTEM_REACH 20.0f            // try 2 fix 6: Frost Resistance Totem party aura reach (spell 10477 radius 20 yd)
+#define PB_SAPPH_TOTEM_LAND_LOG_MS 15000      // .. coverage line this long after each landing
+
+struct SapphAirState
+{
+    uint32 hoverMs = 0;                       // first tick he hovered in this air phase
+    uint32 groundMs = 0;                      // he chases a target again since (pull / landing)
+    uint32 pullMs = 0;                        // the pull (first ground tick of this fight)
+    bool air = false;
+    std::map<ObjectGuid, std::set<ObjectGuid>> claims; // ice block -> bots behind it
+    uint32 lastLogMs = 0;
+};
+static std::mutex s_sapphMutex;
+static std::map<ObjectGuid, SapphAirState> s_sapphAir;    // by boss guid
+
+bool PartyBotAI::IsSapphPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.sapph;
+}
+
+std::string PartyBotAI::GetSapphSpotName() const
+{
+    std::string const fight = GetFightSpotName();
+    if (!me->GetGroup())
+        return fight;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    std::string const party = std::to_string(uint32(me->GetSubGroup()) + 1);
+    bool const mt = m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT;
+    if (m_sapphPhase == 1 || m_sapphPhase == 2)
+    {
+        if (mt)
+            return "mt"; // user fix 2: the MT stays on its spot in the air phase (and hides from the breath like everyone)
+        std::string const air = "air" + party;
+        if (FindSpot(spots, air.c_str()))
+            return air;
+    }
+    if (m_role == ROLE_TANK)
+        return fight;
+    std::string const ground = "p" + party;
+    return FindSpot(spots, ground.c_str()) ? ground : fight;
+}
+
+static bool IsSapphAir(Creature const* pBoss)
+{
+    if (!pBoss->IsInCombat())
+        return false;
+    if (pBoss->HasUnitMovementFlag(MOVEFLAG_HOVER))
+        return true;
+    MovementGeneratorType const motion = pBoss->GetMotionMaster()->GetCurrentMovementGeneratorType();
+    return motion == POINT_MOTION_TYPE || (pBoss->GetTargetGuid().IsEmpty() && motion != CHASE_MOTION_TYPE);
+}
+
+bool PartyBotAI::UpdateSapphiron()
+{
+    if (!me->IsAlive() || !IsSapphPlan())
+    {
+        m_sapphPhase = 0;
+        return false;
+    }
+    Creature* pBoss = me->FindNearestCreature(PB_SAPPH_ENTRY, PB_SAPPH_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime();
+
+    // Before the pull (he is not born yet, or waits): a walk to its spot goes around his spawn point (brief A1: nobody walks into his
+    // 20 yd aggro). Center: him, else the saved Middle anchor. The pulling tank walks straight to spot pull.
+    if (!pBoss || !pBoss->IsInCombat())
+    {
+        m_sapphPhase = 0;
+        m_sapphAuraTicks = 0;
+        m_sapphManaLogged = 0;
+        m_sapphTotemLogged = false;
+        m_sapphLandedMs = 0;
+        if (pBoss) // a wipe / evade: the next pull starts a new air state (pull time, claims)
+        {
+            std::lock_guard<std::mutex> lock(s_sapphMutex);
+            s_sapphAir.erase(pBoss->GetObjectGuid());
+        }
+        if (m_holdPosition && !HasSpotPull() && me->GetMapId() == m_holdMapId &&
+            me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > 3.0f)
+        {
+            float cx = 0.0f, cy = 0.0f;
+            bool center = false;
+            if (pBoss)
+            {
+                cx = pBoss->GetPositionX();
+                cy = pBoss->GetPositionY();
+                center = true;
+            }
+            else if (PartyBotSpot const* pMiddle = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "anchor_middle"))
+            {
+                cx = pMiddle->x;
+                cy = pMiddle->y;
+                center = true;
+            }
+            // A bot already inside the circle just walks out to its spot (walking around from inside only circles).
+            bool const inside = center && me->GetDistance2d(cx, cy) < PB_SAPPH_ROUTE_SAFE;
+            // Try 2 fix 7 (user: "lag flying"; 157 walk lines: a new waypoint every second while walking): a new waypoint only once
+            // it reached the last one or stopped; walking to it, nothing else gives it a move order.
+            // try 8: a waypoint not reached within PB_SAPPH_VIA_MAX_MS (stuck on the ramp): plan the way again
+            if (m_sapphViaSet && me->IsMoving() && WorldTimer::getMSTimeDiff(m_sapphViaMs, now) < PB_SAPPH_VIA_MAX_MS &&
+                me->GetDistance2d(m_sapphViaX, m_sapphViaY, SizeFactor::None) > PB_SAPPH_VIA_REACHED)
+                return true;
+            m_sapphViaSet = false;
+            if (center && !inside && (me->IsMoving() ? WorldTimer::getMSTimeDiff(m_sapphWalkLogMs, now) >= 1000 : true))
+            {
+                m_sapphWalkLogMs = now ? now : 1;
+                if (WalkAroundPoint(cx, cy, m_holdX, m_holdY, m_holdZ, PB_SAPPH_ROUTE_SAFE, "[Sapph]",
+                    pBoss ? "Sapphiron (not fighting)" : "his spawn point (Middle)", &m_sapphViaX, &m_sapphViaY))
+                {
+                    m_sapphViaSet = true;
+                    m_sapphViaMs = now ? now : 1;
+                    return true;
+                }
+            }
+        }
+        else
+            m_sapphViaSet = false;
+        return false;
+    }
+    m_sapphViaSet = false;
+
+    // Shared air state of this fight (one per boss).
+    bool const air = IsSapphAir(pBoss);
+    uint32 hoverMs = 0, groundMs = 0, pullMs = 0;
+    bool airStarted = false, landed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_sapphMutex);
+        SapphAirState& st = s_sapphAir[pBoss->GetObjectGuid()];
+        if (air && !st.air)
+        {
+            st.air = true;
+            st.hoverMs = 0;
+            st.claims.clear();
+            airStarted = true;
+        }
+        else if (!air && st.air)
+        {
+            st.air = false;
+            st.groundMs = now ? now : 1;
+            landed = true;
+        }
+        if (!air && !st.groundMs)
+            st.groundMs = now ? now : 1; // the pull
+        if (!st.pullMs)
+            st.pullMs = now ? now : 1;
+        if (air && !st.hoverMs && pBoss->HasUnitMovementFlag(MOVEFLAG_HOVER))
+            st.hoverMs = now ? now : 1;
+        hoverMs = st.hoverMs;
+        groundMs = st.groundMs;
+        pullMs = st.pullMs;
+        if (airStarted || landed)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s %s (health %.0f%%)", pBoss->GetName(),
+                airStarted ? "AIR PHASE: walks to his lift-off point" : "LANDED: fights again", pBoss->GetHealthPercent());
+    }
+
+    UpdateSapphLogs(pBoss, pullMs);
+
+    // Brief A7.2: an MT healer died: the first living raid priest (not a melee healer) takes its job (raid healers just cover).
+    if (m_role == ROLE_HEALER && me->GetClass() == CLASS_PRIEST && m_healJob == PB_HEAL_JOB_RAID && !IsMeleeHealer())
+    {
+        PartyBotBossProfile profile;
+        if (GetActiveBossProfile(m_leaderGuid, profile) && profile.healTank)
+        {
+            uint8 tankHealers = 0;
+            Player* pFirstPriest = nullptr;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                            if (pMember->IsAlive() && pAI->GetLeaderGuid() == m_leaderGuid && pAI->GetRole() == ROLE_HEALER)
+                            {
+                                if (pAI->m_healJob == PB_HEAL_JOB_TANK)
+                                    ++tankHealers;
+                                else if (pMember->GetClass() == CLASS_PRIEST && pAI->m_healJob == PB_HEAL_JOB_RAID && !pAI->IsMeleeHealer() &&
+                                    (!pFirstPriest || pMember->GetGUIDLow() < pFirstPriest->GetGUIDLow()))
+                                    pFirstPriest = pMember;
+                            }
+            if (tankHealers < profile.healTank && pFirstPriest == me)
+            {
+                m_healJob = PB_HEAL_JOB_TANK;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: an MT healer died (%u of %u alive): takes the MT healer job", me->GetName(),
+                    uint32(tankHealers), uint32(profile.healTank));
+            }
+        }
+    }
+
+    // Brief C11: Life Drain (curse) is the decursers' first job, also while they hold back for threat or wait; druids not while
+    // the MT is below 35% (their heal first).
+    if ((me->GetClass() == CLASS_MAGE || me->GetClass() == CLASS_DRUID) && !me->IsNonMeleeSpellCasted(false, false, true) &&
+        me->GetShapeshiftForm() == FORM_NONE && !me->HasAura(PB_SAPPH_ICEBOLT))
+    {
+        bool mtLow = false;
+        for (auto const& slot : GetTankSlots())
+            if (slot.second == PB_TANK_SLOT_MT)
+                if (Player* pMt = ObjectAccessor::FindPlayer(slot.first))
+                    mtLow = pMt->IsAlive() && pMt->GetHealthPercent() < 35.0f;
+        RefreshPlanCache();
+        if (!(me->GetClass() == CLASS_DRUID && mtLow) && CastPlanDispel(m_planCache))
+            return true;
+    }
+
+    // Try 2 fix 6: the shaman's Frost Resistance Totem stands where its party stands (ground / air spot), before heals.
+    if (UpdateSapphTotem())
+        return true;
+
+    // Landing (brief A5): tanks and healers to their ground spots; damage dealers wait on theirs until he is on the MT on spot mt
+    // (+ plan dpsdelay), exactly like the pull (StartOnSpotPullWait).
+    if (!air && m_sapphPhase != 0)
+    {
+        m_sapphPhase = 0;
+        m_sapphLandedMs = now ? now : 1; // totem coverage line 15 s later
+        ReleaseSapphBlock();
+        m_sapphBreathSeen = false;
+        // Try 4 (dps "pull wait" 63 s each in 820 s, mostly after landings): only melee wait for him on the MT on spot mt (they stand at
+        // his front / tail otherwise); ranged start at once (the MT keeps a lead of 100k+ threat after the pull).
+        if (m_role == ROLE_MELEE_DPS)
+        {
+            StartOnSpotPullWait();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: he landed: waits on spot %s until he is on the MT on spot mt", me->GetName(),
+                m_roleSpotName.c_str());
+        }
+        else
+            GoToRoleSpot();
+        return false;
+    }
+    // Emergency exit (rule: every hold has one): pull / landing wait still on PB_SAPPH_WAIT_EXIT_MS after he fights on the ground.
+    if (!air && IsPullWaiting() && groundMs && WorldTimer::getMSTimeDiff(groundMs, now) > PB_SAPPH_WAIT_EXIT_MS &&
+        (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS))
+    {
+        Unit const* pVictim = pBoss->GetVictim();
+        char why[160];
+        snprintf(why, sizeof(why), "Sapphiron: EMERGENCY EXIT, not on the MT spot %u s after he fights (on %s)",
+            WorldTimer::getMSTimeDiff(groundMs, now) / 1000, pVictim ? pVictim->GetName() : "nobody");
+        EndPullWait(why);
+    }
+    if (!air)
+        return false;
+
+    // Air phase starts: everyone except the MT walks to its party's air spot; melee and tanks stop attacking.
+    if (m_sapphPhase == 0)
+    {
+        m_sapphPhase = 1;
+        m_sapphBreathSeen = false;
+        m_sapphNoCover = false;
+        m_sapphBlockCount = 0;
+        m_sapphStageCount = 0;
+        if (IsPullWaiting())
+            EndPullWait("Sapphiron air phase");
+        if (me->GetVictim() && (m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK))
+            me->AttackStop(true);
+        GoToRoleSpot();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: air phase: to spot %s (%.1f yd from %s's lift-off point)", me->GetName(),
+            m_roleSpotName.c_str(), me->GetDistance(pBoss, SizeFactor::None), pBoss->GetName());
+    }
+
+    // Cover from Frost Breath (brief A4.4/A4.5, user: after Icebolt 5, not 3): after the 5th ice block, at the breath (or its ball)
+    // cast, or PB_SAPPH_HIDE_FALLBACK_MS after he started hovering.
+    Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    uint32 const castId = pCast ? pCast->m_spellInfo->Id : 0;
+    bool const breathCast = castId == PB_SAPPH_BREATH || castId == PB_SAPPH_BREATH_DUMMY;
+    if (breathCast)
+        m_sapphBreathSeen = true;
+    std::list<GameObject*> blocks;
+    me->GetGameObjectListWithEntryInGrid(blocks, PB_SAPPH_ICEBLOCK_GO, PB_SAPPH_SEARCH);
+    blocks.remove_if([](GameObject* pGo) { return !pGo->isSpawned(); });
+    bool const hideNow = blocks.size() >= PB_SAPPH_BOLTS || breathCast ||
+        (hoverMs && WorldTimer::getMSTimeDiff(hoverMs, now) >= PB_SAPPH_HIDE_FALLBACK_MS);
+    // The breath landed: back toward the ground spots (he lands and fights ~4 s later).
+    if (m_sapphBreathSeen && !breathCast)
+    {
+        if (!m_sapphBreathEndMs)
+        {
+            m_sapphBreathEndMs = now ? now : 1;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: the breath landed (%s): walks to its ground spot", me->GetName(),
+                me->HasAura(PB_SAPPH_ICEBOLT) ? "in an ice block" : m_sapphPhase == 2 ? "was in cover" : "WAS NOT IN COVER");
+            m_sapphPhase = 3;
+            ReleaseSapphBlock();
+            GoToRoleSpot();
+        }
+        // Try 4 (08:30:08: the MT stood 4 s after the breath, then walked 60 yd; he landed and chased it around the room): melee and
+        // tanks attack nothing until he lands but walk back to their ground spot now.
+        if (m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK)
+        {
+            if (me->GetVictim())
+                me->AttackStop(true);
+            if (m_holdPosition)
+                ReturnToHoldSpot();
+            return true;
+        }
+        return false;
+    }
+    m_sapphBreathEndMs = 0;
+    if (hideNow && m_sapphPhase != 2 && m_sapphPhase != 3)
+        m_sapphPhase = 2;
+    if (m_sapphPhase == 2)
+        return UpdateSapphHide(pBoss, hoverMs, uint32(blocks.size()));
+
+    // Try 3: a bot far from its nearest ice block walks near it while the blocks come up.
+    if (!blocks.empty())
+        UpdateSapphStage(pBoss, uint32(blocks.size()));
+
+    // In the air before the cover: melee and tanks hold their air spot (he cannot be hit), ranged and healers fight from theirs.
+    if (m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK)
+    {
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (m_holdPosition)
+            ReturnToHoldSpot();
+        return true;
+    }
+    return false;
+}
+
+void PartyBotAI::ReleaseSapphBlock()
+{
+    if (m_sapphBlockGuid.IsEmpty())
+        return;
+    std::lock_guard<std::mutex> lock(s_sapphMutex);
+    for (auto& boss : s_sapphAir)
+    {
+        auto const itr = boss.second.claims.find(m_sapphBlockGuid);
+        if (itr != boss.second.claims.end())
+            itr->second.erase(me->GetObjectGuid());
+    }
+    m_sapphBlockGuid.Clear();
+}
+
+// Try 3 (user 2026-11-22: "they should start moving near the ice block nearest to them before they all are set"; fight 3: bots stood
+// on their air spots until block 5 and then had 55-74 yd to walk in 7-8 s, 24 picks NOT IN TIME, Kol died to the breath): in the air
+// phase, before the cover, each time a block comes up a bot looks at its nearest usable block (breath zone, floor, Chill and the Wing
+// Buffet circle as for the cover). Farther than PB_SAPPH_STAGE_FAR from that block's cover point: it walks now to a point
+// PB_SAPPH_STAGE_NEAR from it (on the line toward the bot, outside the buffet circle) and fights / waits there. Nearer: it stays on
+// its air spot (spread: the Icebolt splash hits 10 yd around its target). The cover itself is picked as before at block 5.
+#define PB_SAPPH_STAGE_FAR 35.0f              // farther than this from its nearest cover point: walks near it early (try 5: was 20;
+                                              // bots stay spread on their side, blocks come up among them)
+#define PB_SAPPH_STAGE_NEAR 12.0f             // .. to this far from the cover point (under 2 s of walking at the cover)
+void PartyBotAI::UpdateSapphStage(Creature* pBoss, uint32 blockCount)
+{
+    if (blockCount == m_sapphStageCount || me->HasAura(PB_SAPPH_ICEBOLT) || me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE))
+        return;
+    // Try 4 (08:31:19: the MT walked 35-60 yd off spot mt to a block early, then back): the MT stays on spot mt until the cover (it hides
+    // at its nearest block then) so it is back on the spot when he lands.
+    if (m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        return;
+    m_sapphStageCount = blockCount;
+    std::list<GameObject*> blocks;
+    me->GetGameObjectListWithEntryInGrid(blocks, PB_SAPPH_ICEBLOCK_GO, PB_SAPPH_SEARCH);
+    std::vector<PartyBotGroundDanger> dangers;
+    CollectGroundDangers(dangers);
+    float bestDist = 0.0f, coverX = 0.0f, coverY = 0.0f, coverZ = 0.0f;
+    GameObject* pBest = nullptr;
+    for (GameObject* pGo : blocks)
+    {
+        if (!pGo->isSpawned())
+            continue;
+        float const bx = pGo->GetPositionX(), by = pGo->GetPositionY(), bz = pGo->GetPositionZ();
+        float const angle = std::atan2(by - pBoss->GetPositionY(), bx - pBoss->GetPositionX());
+        float x = bx + PB_SAPPH_HIDE_BEHIND * std::cos(angle), y = by + PB_SAPPH_HIDE_BEHIND * std::sin(angle), z = bz;
+        me->UpdateAllowedPositionZ(x, y, z);
+        if (IsInSapphBreathZone(me->GetMapId(), bx, by, bz) || IsInSapphBreathZone(me->GetMapId(), x, y, z) ||
+            std::fabs(z - bz) > 3.0f || pBoss->GetDistance2d(x, y) < PB_SAPPH_BUFFET_SAFE || GetGroundDangerAt(dangers, x, y, z, 0.0f))
+            continue;
+        float const dist = me->GetDistance(x, y, z, SizeFactor::None);
+        if (!pBest || dist < bestDist)
+        {
+            pBest = pGo;
+            bestDist = dist;
+            coverX = x;
+            coverY = y;
+            coverZ = z;
+        }
+    }
+    if (!pBest || bestDist <= PB_SAPPH_STAGE_FAR)
+        return; // near enough (or nothing usable yet): stays spread on its air spot
+    float const toMe = std::atan2(me->GetPositionY() - coverY, me->GetPositionX() - coverX);
+    float x = coverX + PB_SAPPH_STAGE_NEAR * std::cos(toMe), y = coverY + PB_SAPPH_STAGE_NEAR * std::sin(toMe), z = coverZ;
+    me->UpdateAllowedPositionZ(x, y, z);
+    if (pBoss->GetDistance2d(x, y) < PB_SAPPH_BUFFET_SAFE || std::fabs(z - coverZ) > 3.0f || GetGroundDangerAt(dangers, x, y, z, 0.0f))
+    {
+        x = coverX; // the line toward it crosses the buffet circle / no floor there: right to the cover point
+        y = coverY;
+        z = coverZ;
+    }
+    OrderHoldSpot(me->GetMapId(), x, y, z);
+    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: walks near ice block %.1f %.1f early (it was %.1f yd from its cover; %u block(s) up)",
+        me->GetName(), pBest->GetPositionX(), pBest->GetPositionY(), bestDist, blockCount);
+}
+
+// Cover: an ice block whose block and cover point are outside the fixed breath zone (user fix 1), on its floor and not in Chill or
+// a Blizzard's trail; the cover point is PB_SAPPH_HIDE_BEHIND behind the block, away from him (the block between him and the bot).
+// Try 2 fix 4 (23:29:20: blocks 62-81 yd away were picked, the near one skipped for "wing buffet"; 10 died to the breath 9 s later):
+// the block is picked by walk time (path length / run speed) against the time left until the breath hits: the fastest block
+// reachable in time with a free place (8 per block, brief A4.5), else the fastest reachable one even if it is full (more than 8
+// behind one block beats no cover), else the fastest one at all (logged NOT IN TIME). The Wing Buffet circle only counts when the
+// bot would arrive before the buffet is gone (it despawns at the breath dummy, 21.5 s after he hovers). A block that comes up
+// after the pick (a later Icebolt) may be faster: the pick is made again. A bot in an ice block is immune and stunned: nothing to do.
+#define PB_SAPPH_ICEBLOCK_IMMUNE 31800       // the ice block's all-school immunity on its prisoner (27 s)
+bool PartyBotAI::UpdateSapphHide(Creature* pBoss, uint32 hoverMs, uint32 blockCount)
+{
+    if (me->HasAura(PB_SAPPH_ICEBOLT) || me->HasAura(PB_SAPPH_ICEBLOCK_IMMUNE)) // try 4: "NO COVER" spam from bots inside a block
+        return true;
+    if (me->GetVictim())
+        me->AttackStop(true);
+    GameObject* pBlock = !m_sapphBlockGuid.IsEmpty() ? me->GetMap()->GetGameObject(m_sapphBlockGuid) : nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    // No cover found last time and no new block since: look again once a second (path searches), meanwhile hold its spot.
+    if (m_sapphNoCover && blockCount == m_sapphBlockCount && WorldTimer::getMSTimeDiff(m_sapphWalkLogMs, now) < 1000)
+    {
+        if (m_holdPosition)
+            ReturnToHoldSpot();
+        return true;
+    }
+    if (!pBlock || !pBlock->isSpawned() || blockCount != m_sapphBlockCount)
+    {
+        ReleaseSapphBlock();
+        pBlock = nullptr;
+        uint32 const sinceHover = hoverMs ? WorldTimer::getMSTimeDiff(hoverMs, now) : 0;
+        // Time until the breath hits: the breath cast running, the dummy (ball) before it, else from his hover start.
+        Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        uint32 leftMs = PB_SAPPH_BREATH_LANDS_MS;
+        if (pCast && pCast->m_spellInfo->Id == PB_SAPPH_BREATH)
+            leftMs = pCast->GetCastedTime();
+        else if (pCast && pCast->m_spellInfo->Id == PB_SAPPH_BREATH_DUMMY)
+            leftMs = pCast->GetCastedTime() + PB_SAPPH_BREATH_CAST_MS;
+        else if (hoverMs)
+            leftMs = sinceHover < PB_SAPPH_BREATH_LANDS_MS ? PB_SAPPH_BREATH_LANDS_MS - sinceHover : 0;
+        bool const buffetUp = me->FindNearestCreature(PB_SAPPH_BUFFET_NPC, PB_SAPPH_SEARCH, true) != nullptr;
+        float const speed = std::max(1.0f, me->GetSpeed(MOVE_RUN));
+        std::vector<PartyBotGroundDanger> dangers;
+        CollectGroundDangers(dangers);
+
+        struct SapphCover { GameObject* pGo; float x, y, z, dist; uint32 walkMs; };
+        std::vector<SapphCover> covers;
+        std::string skipped;
+        std::list<GameObject*> blocks;
+        me->GetGameObjectListWithEntryInGrid(blocks, PB_SAPPH_ICEBLOCK_GO, PB_SAPPH_SEARCH);
+        uint32 spawned = 0;
+        for (GameObject* pGo : blocks)
+        {
+            if (!pGo->isSpawned())
+                continue;
+            ++spawned;
+            float const bx = pGo->GetPositionX(), by = pGo->GetPositionY(), bz = pGo->GetPositionZ();
+            float const angle = std::atan2(by - pBoss->GetPositionY(), bx - pBoss->GetPositionX());
+            float x = bx + PB_SAPPH_HIDE_BEHIND * std::cos(angle), y = by + PB_SAPPH_HIDE_BEHIND * std::sin(angle), z = bz;
+            me->UpdateAllowedPositionZ(x, y, z);
+            float const dist = me->GetDistance(x, y, z, SizeFactor::None);
+            PathFinder path(me);
+            path.calculate(x, y, z);
+            float const length = (path.getPathType() & PATHFIND_NORMAL) ? std::max(dist, path.Length()) : dist * 1.3f;
+            uint32 const walkMs = uint32(length / speed * 1000.0f);
+            char const* why = nullptr;
+            if (IsInSapphBreathZone(me->GetMapId(), bx, by, bz) || IsInSapphBreathZone(me->GetMapId(), x, y, z))
+                why = "breath zone";
+            else if (std::fabs(z - bz) > 3.0f)
+                why = "no floor";
+            else if (buffetUp && pBoss->GetDistance2d(x, y) < PB_SAPPH_BUFFET_SAFE && hoverMs && sinceHover + walkMs < PB_SAPPH_BUFFET_END_MS)
+                why = "wing buffet";
+            else if (GetGroundDangerAt(dangers, x, y, z, 0.0f))
+                why = "blizzard";
+            if (why)
+            {
+                skipped += std::string(skipped.empty() ? "" : ", ") + why;
+                continue;
+            }
+            covers.push_back({ pGo, x, y, z, dist, walkMs });
+        }
+        std::sort(covers.begin(), covers.end(), [](SapphCover const& a, SapphCover const& b) { return a.walkMs < b.walkMs; });
+        SapphCover const* pPick = nullptr;
+        char const* note = "";
+        {
+            std::lock_guard<std::mutex> lock(s_sapphMutex);
+            auto& claims = s_sapphAir[pBoss->GetObjectGuid()].claims;
+            for (SapphCover const& cover : covers)
+                if (cover.walkMs + PB_SAPPH_COVER_MARGIN_MS <= leftMs && claims[cover.pGo->GetObjectGuid()].size() < PB_SAPPH_BLOCK_SLOTS)
+                {
+                    pPick = &cover;
+                    break;
+                }
+            if (!pPick)
+                for (SapphCover const& cover : covers)
+                    if (cover.walkMs + PB_SAPPH_COVER_MARGIN_MS <= leftMs)
+                    {
+                        pPick = &cover;
+                        note = ", more than 8 behind it: no other block in time";
+                        break;
+                    }
+            if (!pPick && !covers.empty())
+            {
+                pPick = &covers.front();
+                note = ", NOT IN TIME";
+            }
+            if (pPick)
+                claims[pPick->pGo->GetObjectGuid()].insert(me->GetObjectGuid());
+        }
+        m_sapphBlockCount = blockCount;
+        m_sapphNoCover = false;
+        if (pPick)
+        {
+            pBlock = pPick->pGo;
+            m_sapphBlockGuid = pBlock->GetObjectGuid();
+            m_sapphHideX = pPick->x;
+            m_sapphHideY = pPick->y;
+            m_sapphHideZ = pPick->z;
+            me->InterruptNonMeleeSpells(false); // a running cast (Fireball) would keep it standing in his sight
+            OrderHoldSpot(me->GetMapId(), pPick->x, pPick->y, pPick->z);
+            me->GetMotionMaster()->MovePoint(0, pPick->x, pPick->y, pPick->z, PathMoveFlags(pPick->x, pPick->y, pPick->z));
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: cover behind ice block %.1f %.1f (%.1f yd, walk %.1f s, breath in %.1f s%s; "
+                "%u block(s)%s%s)", me->GetName(), pBlock->GetPositionX(), pBlock->GetPositionY(), pPick->dist, pPick->walkMs / 1000.0f,
+                leftMs / 1000.0f, note, spawned, skipped.empty() ? "" : ", skipped: ", skipped.c_str());
+        }
+        else
+        {
+            m_sapphWalkLogMs = now ? now : 1; // next look in 1 s (above)
+            m_sapphNoCover = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: NO COVER: %u ice block(s)%s%s", me->GetName(), spawned,
+                skipped.empty() ? "" : ", skipped: ", skipped.c_str());
+            if (m_holdPosition)
+                ReturnToHoldSpot();
+            return true;
+        }
+    }
+    if (!me->IsMoving() && me->GetDistance(m_sapphHideX, m_sapphHideY, m_sapphHideZ, SizeFactor::None) > 1.5f)
+        me->GetMotionMaster()->MovePoint(0, m_sapphHideX, m_sapphHideY, m_sapphHideZ, PathMoveFlags(m_sapphHideX, m_sapphHideY, m_sapphHideZ));
+    return true;
+}
+
+// Brief C10.d / D13: in the fight, mana users below 40% mana drink a mana potion; otherwise everyone keeps a Greater Frost Protection
+// Potion shield up (2 min shared cooldown). Jujus come back when they ran out (fight longer than their 10 min).
+bool PartyBotAI::UpdateSapphPotions()
+{
+    if (GetConsumeMode(m_leaderGuid, me->GetMapId()) == PB_CONSUMES_OFF)
+        return false;
+    if (me->GetPowerType() == POWER_MANA && me->GetMaxPower(POWER_MANA) && me->GetPowerPercent(POWER_MANA) < PB_SAPPH_MANA_PCT)
+    {
+        if (uint32 const itemId = GetBestSupplyRank(PB_MANA_POTIONS, me->GetLevel()))
+            if (UseSupplyItem(itemId, "Sapphiron, mana below 40%"))
+                return true;
+        return false; // potion on cooldown: keep it for mana
+    }
+    if (!me->HasAura(PB_SPELL_FROST_PROTECTION) && UseSupplyItem(PB_ITEM_FROST_PROTECTION, "Sapphiron, frost shield"))
+        return true;
+    for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
+        if (itemId == 12451 || itemId == 12460 || itemId == 12457) // Juju Power / Might / Chill
+            if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
+                if (!me->HasAura(pProto->Spells[0].SpellId) && UseSupplyItem(itemId, "Sapphiron, Juju ran out"))
+                    return true;
+    return false;
+}
+
+// Log lines for the first test (brief E16): Life Drain time on each bot, healer mana at 5 and 10 min, Frost Resistance Totem
+// coverage once per fight (60 s in).
+void PartyBotAI::UpdateSapphLogs(Creature* pBoss, uint32 pullMs)
+{
+    uint32 const now = WorldTimer::getMSTime();
+    bool const drained = me->HasAura(PB_SAPPH_LIFE_DRAIN);
+    if (drained && !m_sapphLifeDrainMs)
+        m_sapphLifeDrainMs = now ? now : 1;
+    else if (!drained && m_sapphLifeDrainMs)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: Life Drain gone after %.1f s", me->GetName(),
+            WorldTimer::getMSTimeDiff(m_sapphLifeDrainMs, now) / 1000.0f);
+        m_sapphLifeDrainMs = 0;
+    }
+    // Try 2 fix 6: timed from this fight's pull (the fight timer could still be an older fight's: 21 bots wrote the 60 s line at the
+    // pull, before any totem stood).
+    if (!pullMs)
+        return;
+    uint32 const fightMs = WorldTimer::getMSTimeDiff(pullMs, now);
+    if (m_role == ROLE_HEALER && m_sapphManaLogged < 2 && fightMs >= (m_sapphManaLogged + 1) * 5 * MINUTE * IN_MILLISECONDS)
+    {
+        ++m_sapphManaLogged;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: healer mana at %u min: %.0f%%", me->GetName(), uint32(m_sapphManaLogged) * 5,
+            me->GetPowerPercent(POWER_MANA));
+    }
+    char const* when = nullptr;
+    if (!m_sapphTotemLogged && fightMs >= MINUTE * IN_MILLISECONDS)
+    {
+        m_sapphTotemLogged = true;
+        when = "60 s after the pull";
+    }
+    else if (m_sapphLandedMs && WorldTimer::getMSTimeDiff(m_sapphLandedMs, now) >= PB_SAPPH_TOTEM_LAND_LOG_MS)
+    {
+        m_sapphLandedMs = 0;
+        when = "15 s after he landed";
+    }
+    if (when)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: %s: party %u, Frost Resistance Totem %s, frost resistance %d, health %.0f%%",
+            me->GetName(), when, uint32(me->GetSubGroup()) + 1, me->HasAura(PB_SAPPH_TOTEM_AURA) ? "yes" : "NO",
+            me->GetResistance(SPELL_SCHOOL_FROST), me->GetHealthPercent());
+    (void)pBoss;
+}
+
+Creature* PartyBotAI::GetSapphBoss() const
+{
+    return IsSapphPlan() ? me->FindNearestCreature(PB_SAPPH_ENTRY, PB_SAPPH_SEARCH, true) : nullptr;
+}
+
+// 34 Sapphiron try 3 (user 2026-11-22: "no shoot pull ... just have dps and offtanks WAIT a bit longer, so MT can grab him fast"):
+// damage dealers (after dpsdelay) and off-tanks start only once the MT has PB_SAPPH_START_THREAT on him; emergency exit
+// PB_SAPPH_START_MAX_MS after the pull. Replay: try 3 MT 3040 at 2 s, 4200 at 4 s (dpsdelay already holds the dps ~4 s; off-tanks
+// ~1 s later than before); try 2 (MT walked first) 1903 at 6.5 s, 2519 at 10.8 s -> the 10 s exit. Not a Sapphiron plan: true.
+#define PB_SAPPH_START_THREAT 4000.0f
+#define PB_SAPPH_START_MAX_MS 10000
+bool PartyBotAI::IsSapphMtAhead() const
+{
+    if (!IsSapphPlan())
+        return true;
+    Creature* pBoss = GetSapphBoss();
+    if (!pBoss || !pBoss->IsInCombat())
+        return true;
+    uint32 pullMs = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_sapphMutex);
+        auto const itr = s_sapphAir.find(pBoss->GetObjectGuid());
+        if (itr != s_sapphAir.end())
+            pullMs = itr->second.pullMs;
+    }
+    if (pullMs && WorldTimer::getMSTimeDiff(pullMs, WorldTimer::getMSTime()) >= PB_SAPPH_START_MAX_MS)
+        return true;
+    for (auto const& slot : GetTankSlots())
+        if (slot.second == PB_TANK_SLOT_MT)
+            if (Unit* pMt = me->GetMap()->GetUnit(slot.first))
+                return !pMt->IsAlive() || pBoss->GetThreatManager().getThreat(pMt) >= PB_SAPPH_START_THREAT;
+    return true; // no MT slot: nothing to wait for
+}
+
+// Try 2 fix 2 (23:28:32-23:28:58: bots left Chill only when it was under them, 67% slowed, 3.5k per 2 s; 9 died): the Blizzard npc
+// (16474, npc_sapphiron_blizzardAI) walks ~3 yd/s to a player 15+ yd away (MovePoint, picked again every 8-10 s and on arrival) and
+// drops Chill (28547: 3 yd, 15 s) where it is every 3 s. Ground danger: the npc itself and the trail it walks in the next
+// PB_SAPPH_BLIZZ_AHEAD_MS (points every PB_SAPPH_BLIZZ_STEP yd), radius Chill + PB_SAPPH_BLIZZ_MARGIN. Burning Chill is found as a
+// dynamic object already (CollectGroundDangers).
+#define PB_SAPPH_BLIZZ_RADIUS 3.0f            // Chill 28547 radius (effectRadiusIndex 15 = 3 yd)
+#define PB_SAPPH_BLIZZ_MARGIN 1.5f            // .. kept clear around the npc and its trail
+void PartyBotAI::AddSapphDangers(std::vector<PartyBotGroundDanger>& dangers) const
+{
+    if (!IsSapphPlan())
+        return;
+    std::list<Creature*> blizzards;
+    me->GetCreatureListWithEntryInGrid(blizzards, PB_SAPPH_BLIZZARD_NPC, PB_FIRE_SEARCH_RANGE);
+    float const radius = PB_SAPPH_BLIZZ_RADIUS + PB_SAPPH_BLIZZ_MARGIN;
+    for (Creature* pBlizzard : blizzards)
+    {
+        if (!pBlizzard->IsAlive())
+            continue;
+        float const bx = pBlizzard->GetPositionX(), by = pBlizzard->GetPositionY(), bz = pBlizzard->GetPositionZ();
+        dangers.push_back({ bx, by, bz, radius, 3000, "Blizzard", true });
+    }
+}
+
+// Try 2 fix 6 (23:28:25: each shaman dropped Frost Resistance Totem once; the parties walked to their air spots and the totems stayed
+// behind - the healer's heal job returns before the class code that drops totems, and Frost Aura keeps everyone hurt): while frostr
+// is worn, a shaman standing still (not in cover, not casting) drops its Frost Resistance Totem again when it has none or it stands
+// more than PB_SAPPH_TOTEM_REACH from it (the party stands with its shaman on its party / air spot). Its other totems: as before.
+bool PartyBotAI::UpdateSapphTotem()
+{
+    if (me->GetClass() != CLASS_SHAMAN || m_sapphPhase == 2 || me->IsMoving() || me->IsNonMeleeSpellCasted(false) ||
+        me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    SpellEntry const* pFrost = ChooseTotem(TOTEM_SLOT_FIRE);
+    if (!pFrost || (pFrost->Id != PB_SPELL_FROST_RES_TOTEM_3 && pFrost->Id != PB_SPELL_FROST_RES_TOTEM_2 &&
+        pFrost->Id != PB_SPELL_FROST_RES_TOTEM_1))
+        return false;
+    Totem const* pCurrent = me->GetTotem(TOTEM_SLOT_FIRE);
+    bool const missing = !pCurrent || pCurrent->GetUInt32Value(UNIT_CREATED_BY_SPELL) != pFrost->Id;
+    float const away = pCurrent ? me->GetDistance(pCurrent, SizeFactor::None) : 0.0f;
+    if (!missing && away <= PB_SAPPH_TOTEM_REACH)
+        return false;
+    if (!CanTryToCastSpell(me, pFrost) || DoCastSpell(me, pFrost) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: Frost Resistance Totem for party %u (%s)", me->GetName(),
+        uint32(me->GetSubGroup()) + 1, missing ? "none standing" : (std::string("the old one ") + std::to_string(uint32(away)) + " yd away").c_str());
+    return true;
+}
+
+// Hit lines: every Frost Breath hit (which spell, where, distance to the fixed zone, in cover), Icebolt splash, and the first 6
+// Frost Aura ticks of the fight with their times (300 or 600 frost per second).
+void PartyBotAI::OnSapphDamage(Unit* pAttacker, uint32 damage, SpellEntry const* pSpell)
+{
+    if (!pSpell || !IsSapphPlan())
+        return;
+    uint32 const id = pSpell->Id;
+    if (id == PB_SAPPH_FROST_AURA_TICK)
+    {
+        if (m_sapphAuraTicks >= 6)
+            return;
+        uint32 const now = WorldTimer::getMSTime();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: Frost Aura tick %u: %u frost (frost resistance %d), %u ms after the last",
+            me->GetName(), m_sapphAuraTicks + 1, damage, me->GetResistance(SPELL_SCHOOL_FROST),
+            m_sapphAuraLastMs ? WorldTimer::getMSTimeDiff(m_sapphAuraLastMs, now) : 0);
+        m_sapphAuraLastMs = now;
+        ++m_sapphAuraTicks;
+        return;
+    }
+    if (id != PB_SAPPH_BREATH && id != PB_SAPPH_ZONE_SPELL && id != PB_SAPPH_ICEBOLT)
+        return;
+    float zx = 0.0f, zy = 0.0f, zz = 0.0f, zr = 0.0f;
+    float const zoneDist = GetSapphBreathZone(me->GetMapId(), zx, zy, zz, zr) ?
+        me->GetDistance(zx, zy, zz, SizeFactor::None) : -1.0f;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Sapph] %s: HIT by %s (%u) for %u at %.1f %.1f %.1f: %.0f yd from the fixed breath zone centre "
+        "(zone %.0f yd), phase %u, cover block %s", me->GetName(), pSpell->SpellName[0].c_str(), id, damage, me->GetPositionX(),
+        me->GetPositionY(), me->GetPositionZ(), zoneDist, zr, uint32(m_sapphPhase), m_sapphBlockGuid.IsEmpty() ? "none" : "yes");
+    (void)pAttacker;
 }

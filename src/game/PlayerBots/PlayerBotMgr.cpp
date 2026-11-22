@@ -201,6 +201,11 @@ void PlayerBotMgr::OnPlayerInWorld(Player* player)
 static void UpdateBossProfiles(uint32 diff);
 static void UpdateSelfTest(uint32 diff); // 28 stage 4: boss plan self-test (selftest_request.txt)
 static void UpdateRaidLayouts();        // 2026-11-18: raid layout restore after Add Raid
+// 34 (Sapphiron, user 2026-11-21: "every party with a shaman keeps its totem"): roster lines may end in "group <1-8>"; the last
+// Add Raid's groups (class number -> raid group) beat the saved raid layout file for that leader.
+static std::vector<std::pair<Player*, PartyBotAI*>> GetLeaderBots(Player* pLeader);
+static std::mutex s_rosterGroupsMutex;
+static std::map<ObjectGuid, std::map<std::string, uint8>> s_rosterGroups;
 
 std::set<ObjectGuid> PlayerBotMgr::GetPartyBotLeaders() const
 {
@@ -2047,7 +2052,7 @@ bool ChatHandler::HandlePartyBotGearCommand(char* args)
         ExtractArg(&args);
     if (!normal && swap == PB_GEAR_SWAP_NONE && (!ExtractUInt32(&args, level) || level < 1 || level > 5))
     {
-        SendSysMessage("Usage: .partybot gear 1|2|3|4|5|fr|onyxia|nr|sr|frostr|4hm|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, 3 = pre-AQ40 outfit, 4 = pre-Naxx outfit, 5 = pre-Sapphiron/Kel'Thuzad outfit, fr/onyxia/nr/sr/frostr/4hm = gear swap (fr = FIRE resistance, nr/sr: gear level 3+, frostr = frost resistance: gear level 5, 4hm = fury tank set: gear level 4+), normal = undo it). Select a bot, or add 'all'.");
+        SendSysMessage("Usage: .partybot gear 1|2|3|4|5|fr|onyxia|nr|sr|frostr|4hm|normal [all]  (1 = pre-raid, 2 = MC/Onyxia/dungeon outfit, 3 = pre-AQ40 outfit, 4 = pre-Naxx outfit, 5 = pre-Sapphiron/Kel'Thuzad outfit, fr/onyxia/nr/sr/frostr/4hm = gear swap (fr = FIRE resistance, nr/sr: gear level 3+, frostr = frost resistance: gear level 4+, 4hm = fury tank set: gear level 4+), normal = undo it). Select a bot, or add 'all'.");
         SetSentErrorMessage(true);
         return false;
     }
@@ -2236,17 +2241,54 @@ bool ChatHandler::HandlePartyBotRaidCommand(char* args)
     }
     uint32 added = 0, failed = 0;
     char line[256];
+    // 34: "group <n>" at the end of a line puts that bot in raid group n (class numbers follow the file order, after the leader's
+    // bots of that class already in the raid).
+    Player* pRaidLeader = GetSession()->GetPlayer();
+    std::map<std::string, uint32> classCount;
+    for (auto const& bot : GetLeaderBots(pRaidLeader))
+    {
+        std::string number = bot.second->GetClassNumberName();
+        number.erase(std::find_if(number.begin(), number.end(), [](char c) { return std::isdigit(uint8(c)); }), number.end());
+        ++classCount[number];
+    }
+    std::map<std::string, uint8> groups;
     while (fgets(line, sizeof(line), pFile))
     {
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0] || line[0] == '#')
             continue;
-        if (HandlePartyBotAddCommand(line))
+        std::string text = line;
+        int8 wantedGroup = -1;
+        size_t const at = text.find(" group ");
+        if (at != std::string::npos)
+        {
+            int const number = atoi(text.c_str() + at + 7);
+            if (number >= 1 && number <= MAX_RAID_SUBGROUPS)
+                wantedGroup = int8(number - 1);
+            text.erase(at);
+        }
+        std::string classWord = text.substr(0, text.find(' '));
+        std::transform(classWord.begin(), classWord.end(), classWord.begin(), ::tolower);
+        std::vector<char> buffer(text.begin(), text.end());
+        buffer.push_back(0);
+        if (HandlePartyBotAddCommand(buffer.data()))
+        {
             ++added;
+            uint32 const number = ++classCount[classWord];
+            if (wantedGroup >= 0)
+                groups[classWord + std::to_string(number)] = uint8(wantedGroup);
+        }
         else
             ++failed;
     }
     fclose(pFile);
+    {
+        std::lock_guard<std::mutex> lock(s_rosterGroupsMutex);
+        if (groups.empty())
+            s_rosterGroups.erase(pRaidLeader->GetObjectGuid());
+        else
+            s_rosterGroups[pRaidLeader->GetObjectGuid()] = groups;
+    }
     SetSentErrorMessage(false);
     PSendSysMessage("Raid %s: %u bot(s) added, %u failed.", name.c_str(), added, failed);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: raid %s: %u added, %u failed", GetSession()->GetPlayer()->GetName(),
@@ -3773,6 +3815,195 @@ static void UpdatePlanMarkers()
         }
     }
 }
+// ---------------------------------------------------------------------------------------------
+// 2026-11-22 (user: visual spot system, "Fix 2: in-game markers"): suggested save points of a plan, read from
+// bosses/<map>_<plan>.mapinfo (lines "suggest <planspot> x y z <text>", in walk order; the same file draws the room PNGs,
+// tools/roommap.py). B-Teleport (step or button) shows one marker per point when the leader stands in the plan's map: Gizlock's
+// Dummy (friendly, no AI, immune: bots never target it), level = its number, red glow (20370, dummy aura). Selecting one names
+// its number and button. Saving that spot removes it; Spots green, B-Back, leaving the map or logging out remove all. Visual
+// only: no bot reads these markers, no fight rule looks at them. The user still saves every spot himself.
+static std::string ToLowerText(std::string text); // below
+#define PB_SUGGEST_GLOW 20370                // "Tag: Red Glow": dummy aura, visual only
+#define PB_SUGGEST_FOLDER "bosses"           // same folder as the plan files (PB_BOSS_FOLDER)
+struct SuggestMarker
+{
+    ObjectGuid guid;
+    std::string spot;                        // plan spot it suggests (anchor_middle)
+    std::string text;                        // what selecting it says
+};
+struct SuggestMarkers
+{
+    uint32 mapId = 0;
+    uint32 instanceId = 0;
+    std::string plan;
+    bool pending = true;                     // placed once the leader stands in the map (B-Teleport may change maps first)
+    std::vector<SuggestMarker> markers;
+    ObjectGuid lastNamed;
+};
+static std::map<ObjectGuid, SuggestMarkers> s_suggestMarkers; // leader -> suggested save points shown
+
+static void RemoveSuggestMarkers(ObjectGuid leaderGuid, char const* why)
+{
+    auto const itr = s_suggestMarkers.find(leaderGuid);
+    if (itr == s_suggestMarkers.end())
+        return;
+    uint32 removed = 0;
+    if (Map* pMap = sMapMgr.FindMap(itr->second.mapId, itr->second.instanceId))
+        for (SuggestMarker const& marker : itr->second.markers)
+            if (Creature* pMarker = pMap->GetCreature(marker.guid))
+            {
+                pMarker->DespawnOrUnsummon();
+                ++removed;
+            }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] suggested save markers of plan %s removed (%u, %s)", itr->second.plan.c_str(),
+        removed, why);
+    s_suggestMarkers.erase(itr);
+}
+
+// B-Teleport: the plan's suggested points are shown once the leader is in the map (world tick).
+static void RequestSuggestMarkers(Player* pLeader, uint32 mapId, std::string const& planName)
+{
+    RemoveSuggestMarkers(pLeader->GetObjectGuid(), "shown again");
+    std::ifstream file(std::string(PB_SUGGEST_FOLDER) + "/" + std::to_string(mapId) + "_" + planName + ".mapinfo");
+    if (!file)
+        return; // no suggested points for this plan
+    SuggestMarkers& shown = s_suggestMarkers[pLeader->GetObjectGuid()];
+    shown.mapId = mapId;
+    shown.plan = planName;
+    shown.pending = true;
+}
+
+static void PlaceSuggestMarkers(Player* pLeader, SuggestMarkers& shown)
+{
+    shown.pending = false;
+    shown.instanceId = pLeader->GetInstanceId();
+    std::ifstream file(std::string(PB_SUGGEST_FOLDER) + "/" + std::to_string(shown.mapId) + "_" + shown.plan + ".mapinfo");
+    std::vector<std::pair<std::string, std::string>> points; // spot, rest of line
+    std::vector<std::vector<float>> where;
+    for (std::string line; std::getline(file, line);)
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::istringstream in(line);
+        std::string key, spot;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (!(in >> key) || key != "suggest" || !(in >> spot >> x >> y >> z))
+            continue;
+        std::string text;
+        std::getline(in, text);
+        text.erase(0, text.find_first_not_of(' '));
+        points.emplace_back(ToLowerText(spot), text);
+        where.push_back({ x, y, z });
+    }
+    // The panel button of each spot (planspot <name> <style> <label>), e.g. anchor_center -> "Save MT spot".
+    std::map<std::string, std::string> buttons;
+    std::ifstream planFile(std::string(PB_SUGGEST_FOLDER) + "/" + std::to_string(shown.mapId) + "_" + shown.plan + ".txt");
+    for (std::string line; std::getline(planFile, line);)
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        std::istringstream in(line);
+        std::string key, spot, style, label;
+        if (in >> key >> spot >> style && key == "planspot" && std::getline(in, label))
+            buttons[ToLowerText(spot)] = label.substr(label.find_first_not_of(' ') == std::string::npos ? 0 : label.find_first_not_of(' '));
+    }
+    for (size_t i = 0; i < points.size(); ++i)
+    {
+        Creature* pMarker = pLeader->GetMap()->SummonCreature(PB_MARKER_ENTRY, where[i][0], where[i][1], where[i][2], 0.0f,
+            TEMPSUMMON_TIMED_DESPAWN, PB_MARKER_LIFETIME);
+        if (!pMarker)
+            continue;
+        pMarker->SetFactionTemplateId(35);
+        pMarker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PLAYER | UNIT_FLAG_IMMUNE_TO_NPC | UNIT_FLAG_PACIFIED);
+        pMarker->SetUInt32Value(UNIT_FIELD_LEVEL, uint32(i + 1)); // its number (target frame)
+        pMarker->AddAura(PB_SUGGEST_GLOW);
+        char text[320];
+        auto const button = buttons.find(points[i].first);
+        std::string const press = button != buttons.end() ? button->second : "Save " + points[i].first;
+        snprintf(text, sizeof(text), "%u of %u: stand on it and press %s. %s", uint32(i + 1), uint32(points.size()), press.c_str(),
+            points[i].second.c_str());
+        shown.markers.push_back({ pMarker->GetObjectGuid(), points[i].first, text });
+    }
+    ChatHandler(pLeader).PSendSysMessage("Boss Planner: %u suggested save point(s) marked (red glow, the number is the marker's level). "
+        "Click one to see its button.", uint32(shown.markers.size()));
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %u suggested save marker(s) shown for plan %s", pLeader->GetName(),
+        uint32(shown.markers.size()), shown.plan.c_str());
+}
+
+// A spot saved: its suggested marker goes.
+static void RemoveSuggestMarkerOf(ObjectGuid leaderGuid, std::string const& planName, std::string const& spot)
+{
+    auto const itr = s_suggestMarkers.find(leaderGuid);
+    if (itr == s_suggestMarkers.end() || itr->second.plan != planName)
+        return;
+    Map* pMap = sMapMgr.FindMap(itr->second.mapId, itr->second.instanceId);
+    auto& markers = itr->second.markers;
+    for (auto marker = markers.begin(); marker != markers.end();)
+    {
+        if (marker->spot != spot)
+        {
+            ++marker;
+            continue;
+        }
+        if (pMap)
+            if (Creature* pMarker = pMap->GetCreature(marker->guid))
+                pMarker->DespawnOrUnsummon();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] suggested save marker %s of plan %s removed (saved)", spot.c_str(), planName.c_str());
+        marker = markers.erase(marker);
+    }
+    if (markers.empty() && !itr->second.pending)
+        s_suggestMarkers.erase(itr);
+}
+
+// A plan button / step ran: B-Teleport shows the suggested points, B-Back removes them.
+static void OnPlanButtonRun(Player* pLeader, uint32 mapId, std::string const& planName, std::string const& label)
+{
+    std::string const lower = ToLowerText(label);
+    if (lower == "b-teleport")
+        RequestSuggestMarkers(pLeader, mapId, planName);
+    else if (lower == "b-back")
+        RemoveSuggestMarkers(pLeader->GetObjectGuid(), "B-Back");
+}
+
+// World tick: placed when the leader is in the map; gone when he leaves it or logs out; a selected one names its number.
+static void UpdateSuggestMarkers()
+{
+    for (auto itr = s_suggestMarkers.begin(); itr != s_suggestMarkers.end();)
+    {
+        ObjectGuid const leaderGuid = itr->first;
+        SuggestMarkers& shown = itr->second;
+        ++itr; // RemoveSuggestMarkers erases the entry
+        Player* pLeader = ObjectAccessor::FindPlayer(leaderGuid);
+        if (!pLeader)
+        {
+            RemoveSuggestMarkers(leaderGuid, "leader logged out");
+            continue;
+        }
+        if (shown.pending)
+        {
+            if (pLeader->IsInWorld() && !pLeader->IsBeingTeleported() && pLeader->GetMapId() == shown.mapId)
+                PlaceSuggestMarkers(pLeader, shown);
+            continue;
+        }
+        if (!pLeader->IsInWorld() || pLeader->GetMapId() != shown.mapId || pLeader->GetInstanceId() != shown.instanceId)
+        {
+            if (!pLeader->IsBeingTeleported())
+                RemoveSuggestMarkers(leaderGuid, "leader left the map");
+            continue;
+        }
+        ObjectGuid const selected = pLeader->GetSelectionGuid();
+        auto const marker = std::find_if(shown.markers.begin(), shown.markers.end(),
+            [&selected](SuggestMarker const& m) { return m.guid == selected; });
+        if (marker == shown.markers.end())
+            shown.lastNamed.Clear();
+        else if (shown.lastNamed != selected)
+        {
+            shown.lastNamed = selected;
+            ChatHandler(pLeader).PSendSysMessage("Suggested point %s", marker->text.c_str());
+        }
+    }
+}
+
 static std::map<ObjectGuid, ObjectGuid> s_bossAutoOff;        // leader -> boss switched off by hand (no auto while near)
 static uint32 s_bossTimer = 0;
 
@@ -3838,15 +4069,22 @@ void PlayerBotMgr::NoteRaidJoin(ObjectGuid leaderGuid)
 static void ApplyRaidLayout(Player* pLeader)
 {
     Group* pGroup = pLeader->GetGroup();
-    std::ifstream file(RaidLayoutFile(pLeader));
-    if (!pGroup || !pGroup->isRaidGroup() || !file)
-        return;
     std::map<std::string, uint8> wanted;
+    {
+        std::lock_guard<std::mutex> lock(s_rosterGroupsMutex);
+        auto const itr = s_rosterGroups.find(pLeader->GetObjectGuid());
+        if (itr != s_rosterGroups.end())
+            wanted = itr->second; // 34: the roster's own groups (raid_naxx.txt)
+    }
+    std::ifstream file(RaidLayoutFile(pLeader));
+    if (!pGroup || !pGroup->isRaidGroup() || (!file && wanted.empty()))
+        return;
     std::string number;
     uint32 sub = 0;
-    while (file >> number >> sub)
-        if (sub >= 1 && sub <= MAX_RAID_SUBGROUPS)
-            wanted[number] = uint8(sub - 1);
+    if (wanted.empty())
+        while (file >> number >> sub)
+            if (sub >= 1 && sub <= MAX_RAID_SUBGROUPS)
+                wanted[number] = uint8(sub - 1);
     std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
     auto const want = [&wanted](PartyBotAI const* pAI) -> int
     {
@@ -4760,6 +4998,7 @@ static void UpdateBossProfiles(uint32 diff)
         return;
     s_bossTimer = 0;
     UpdatePlanMarkers();
+    UpdateSuggestMarkers(); // 2026-11-22 suggested save points (B-Teleport)
     UpdatePlanQuickSaves();
 
     // Leaders: players with party bots (each checked once).
@@ -5264,6 +5503,61 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             sObjectMgr.DoGOData(worker);
             doorText += (doorText.empty() ? "" : ", ") + std::to_string(doorEntry) + (closed ? " reset" : found ? " not loaded" : " not on this map");
         }
+        // 34 (user 2026-11-21 "cant even start sapph": the bones are a one-charge trap): Sapphiron has no spawn, he is summoned. Reset
+        // = he forms the way his bones do it (instance data TYPE_SAPPHIRON 13 = SPECIAL 4: summoned 22 s later, instance_naxxramas.cpp),
+        // only when he is neither here nor forming already (never a second Sapphiron). Also after a kill.
+        // 34 (user 2026-11-21: "after wipe he is still spawned, he is supposed to be in skeleton pieces"; no reset button): B-Reset =
+        // Sapphiron gone, his bones (the birth trap, its saved spawn in this map) back, encounter NOT_STARTED. The bones form him
+        // again (with their animation) when a bot comes within 80 yd (GMs never do).
+        GameObject* pBones = nullptr;
+        uint32 bonesDbGuid = 0;
+        if (resetProfile.extras.sapph)
+        {
+            auto worker = [&](GameObjectDataPair const& pair)
+            {
+                if (pair.second.id == 181356 && pair.second.position.mapId == pMap->GetId()) // GO_SAPPHIRON_SPAWN
+                {
+                    bonesDbGuid = pair.first;
+                    pBones = pMap->GetGameObject(ObjectGuid(HIGHGUID_GAMEOBJECT, 181356, pair.first));
+                }
+                return bonesDbGuid != 0;
+            };
+            sObjectMgr.DoGOData(worker);
+        }
+        if (resetProfile.extras.sapph)
+        {
+            InstanceData* pInstance = pMap->GetInstanceData();
+            uint32 gone = 0;
+            std::list<Creature*> bosses;
+            pPlayer->GetCreatureListWithEntryInGrid(bosses, resetProfile.entry, 300.0f);
+            for (Creature* pBoss : bosses)
+                if (pBoss->IsAlive())
+                {
+                    pBoss->ForcedDespawn(0);
+                    ++gone;
+                }
+            if (pInstance)
+                pInstance->SetData(13, 0); // TYPE_SAPPHIRON = NOT_STARTED (also after a kill: practice again)
+            bool bonesBack = false;
+            // Used bones keep a 7 day respawn time (saved; after a restart they are not loaded at all): cleared, loaded again.
+            if (!pBones && bonesDbGuid)
+            {
+                pMap->GetPersistentState()->SaveGORespawnTime(bonesDbGuid, 0);
+                pBones = pMap->LoadGameObjectSpawn(bonesDbGuid);
+            }
+            if (pBones)
+            {
+                if (!pBones->isSpawned())
+                    pBones->Respawn();
+                bonesBack = true;
+            }
+            PSendSysMessage("Sapphiron reset: %s, encounter reset. %s", gone ? "he is gone" : "he was not here",
+                bonesBack ? "His bones are back: Get in position walks the raid in, the bones wake him (22 s)." :
+                "His bones could not be loaded here (log).");
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: Sapphiron reset: %u despawned, bones %s", pPlayer->GetName(), gone,
+                bonesBack ? "back" : "not found");
+            return true;
+        }
         ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);
         CreatureData const* pData = bossGuid.IsEmpty() ? nullptr : sObjectMgr.GetCreatureData(bossGuid.GetCounter());
         if (!pData || pData->position.mapId != pMap->GetId())
@@ -5353,7 +5647,12 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             // 28 stage 4: one plain sentence why (the panel's Boss Go step shows it).
             CreatureInfo const* pInfo = sObjectMgr.GetCreatureTemplate(profile.entry);
             std::string const bossName = pInfo ? pInfo->name : "The boss";
-            if (pBoss)
+            InstanceData* pSapphInstance = profile.extras.sapph ? pPlayer->GetMap()->GetInstanceData() : nullptr;
+            if (profile.extras.sapph && pSapphInstance && pSapphInstance->GetData(13) == 4) // TYPE_SAPPHIRON SPECIAL = forming
+                SendSysMessage("Sapphiron is forming from his bones (22 s after the first bot came near): press B-Go again when he stands.");
+            else if (profile.extras.sapph)
+                SendSysMessage("Sapphiron is not here: press B-Reset (his bones come back), then Get in position (the raid walking in wakes him).");
+            else if (pBoss)
                 PSendSysMessage("%s is dead: reset him first (Reset boss).", bossName.c_str());
             else
                 PSendSysMessage("%s is not in this instance (dead or not loaded): press Reset boss.", bossName.c_str());
@@ -6381,8 +6680,12 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
     std::string text;
     if (quick.shape == "spread")
     {
-        uint32 count = quick.single ? 1 : 0;
-        if (!quick.single)
+        // 2026-11-21 (user, Sapphiron: "cant save spots cause no raid here and i cant add raid before saving spots"): an anchor is
+        // one point that no bot stands on: saved as one point, also with no raid (any style).
+        bool const anchorSpot = !quick.names.empty() && std::all_of(quick.names.begin(), quick.names.end(),
+            [](std::string const& name) { return name.compare(0, 7, "anchor_") == 0; });
+        uint32 count = quick.single || anchorSpot ? 1 : 0;
+        if (!quick.single && !anchorSpot)
             for (auto const& bot : GetLeaderBots(pLeader))
                 if (UsesAnySpot(bot.second, quick.names, quick.prepare))
                     ++count;
@@ -6869,6 +7172,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
             RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, spotName);
+            RemoveSuggestMarkerOf(leaderGuid, planName, spotName); // 2026-11-22: its suggested marker goes
             // 2026-11-19: an anchor saved: every other spot of the plan is computed again (markers too).
             if (!plan.extras.anchors.empty() && spotName.compare(0, 7, "anchor_") == 0)
                 ReportAnchorSpots(pPlayer, mapId, planName, title + ": ");
@@ -6890,6 +7194,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         }
         auto const& entry = plan.actions[index - 1];
         PlanReply(pPlayer, title + ": " + entry.first + ".");
+        OnPlanButtonRun(pPlayer, mapId, planName, entry.first); // 2026-11-22: B-Teleport / B-Back suggested markers
         std::stringstream list(entry.second);
         for (std::string command; std::getline(list, command, ';');)
         {
@@ -6974,14 +7279,20 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             else if (!anchorProblems.empty())
                 answer(false, anchorProblems);
             else if (anchors)
+            {
+                RemoveSuggestMarkers(leaderGuid, "Spots green"); // 2026-11-22
                 answer(true, "All " + std::to_string(plan.planSpots.size()) + " anchors saved; " + std::to_string(plan.extras.places.size()) +
                     " spots computed, every rule met.");
+            }
             // 2026-11-17 (user Chromaggus: "remove all of this red text"): placement remarks never block the Spots step of a
             // breath-hiding plan (Check still lists them).
             else if (!onHide.empty() && plan.extras.hideCastSpells.empty())
                 answer(false, onHide + ". Save it again.");
             else
+            {
+                RemoveSuggestMarkers(leaderGuid, "Spots green"); // 2026-11-22
                 answer(true, "All " + std::to_string(plan.planSpots.size()) + " spots are saved.");
+            }
             return true;
         }
         else
@@ -7009,6 +7320,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 return true;
             }
         }
+        if (kind == "action")
+            OnPlanButtonRun(pPlayer, mapId, planName, step); // 2026-11-22: B-Teleport / B-Back suggested markers
         answer(true, step + " done.");
         return true;
     }
@@ -7189,6 +7502,14 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         // need them before the pull); boss go assigns them again.
         if (active.extras.twinsMelee)
             PlanReply(pPlayer, AssignTwinsSlots(pPlayer));
+        // 2026-11-21 (Sapphiron try 23:10: Get in position 1 s after Add Raid sent 0 bots; they followed the user into his middle):
+        // not done while the raid is still joining or empty, so the step does not move on.
+        if (GetLeaderBots(pPlayer).empty() || s_raidJoinMs.count(leaderGuid))
+        {
+            PlanReply(pPlayer, "Get in position: not done, the bots are still joining the raid. Press it again in a few seconds.");
+            SetSentErrorMessage(true);
+            return false;
+        }
         uint32 onPrepare = 0, onFight = 0;
         std::string without;
         for (auto const& bot : GetLeaderBots(pPlayer))

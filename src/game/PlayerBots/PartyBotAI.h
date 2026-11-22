@@ -337,6 +337,8 @@ struct PartyBotPlanExtras
     std::vector<PartyBotPlace> places;    // "place <spot> single|group from <p> toward <p> <yd>|full [angle <deg>] [range <min> <max>]"
     std::vector<PartyBotLimit> limits;    // "limit <spot> <spot> <min> <max>"
     std::map<std::string, float> spacing; // "spacing <yd> <spot> ..": these group spots use <yd> between bots (else the layout's)
+    bool sapph = false;                   // 34 "sapphiron": Sapphiron rules (air spots, ice block cover, breath zone, landing wait)
+    bool hunterStep = false;              // 34 "hunterstep on": hunters step out of the dead zone (from the boss edge) also on a spot
 };
 
 struct PartyBotBossProfile
@@ -976,8 +978,43 @@ public:
     uint32 m_twinsSafeWalkMs = 0;                        // pull priest: walking to its stair around both emperors since
     bool m_twinsSafeRouted = false;                      // .. its current walk was checked against both emperors
     bool m_twinsSlotSet = false;                         // its tank slot was set by the twins seat assignment
+    // 34 Sapphiron (plan line sapphiron, user brief claude/SAPPHIRON_BRIEF.md, approved 2026-11-21): air phase spots, ice block
+    // cover after Icebolt 5, the fixed Frost Breath zone, landing wait, decurse, tank healer replacement, potions, log lines.
+    bool IsSapphPlan() const;
+    bool UpdateSapphiron();                              // true = tick used
+    std::string GetSapphSpotName() const;                // ground: tank slot / party spot p<N>; air: air<N> (MT keeps mt)
+    bool UpdateSapphHide(Creature* pBoss, uint32 hoverMs, uint32 blockCount); // ice block cover from Frost Breath; true = walking / in cover
+    void ReleaseSapphBlock();                            // gives its ice block place back
+    bool UpdateSapphPotions();                           // frost protection / mana potion / Jujus in the fight; true = used one
+    void UpdateSapphLogs(Creature* pBoss, uint32 pullMs); // Life Drain times, healer mana at 5/10 min, totem coverage
+    void OnSapphDamage(Unit* pAttacker, uint32 damage, SpellEntry const* pSpell); // breath / aura / icebolt hit lines
+    void AddSapphDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Blizzard npcs + the trail they walk (try 2 fix 2)
+    bool UpdateSapphTotem();                             // Frost Resistance Totem dropped again before heals (try 2 fix 6)
+    void UpdateSapphStage(Creature* pBoss, uint32 blockCount); // air phase: walks near its nearest ice block early (try 3)
+    Creature* GetSapphBoss() const;                      // Sapphiron near this bot (sapphiron plan), else nullptr
+    bool IsSapphMtAhead() const;                         // dps / off-tanks may start: MT has 4000 threat (or 10 s); not sapph: true
+    bool WalkAroundPoint(float cx, float cy, float toX, float toY, float toZ, float safe, char const* tag, char const* what,
+        float* viaX = nullptr, float* viaY = nullptr);   // via: the waypoint it walks to (when it returns true)
+    uint8 m_sapphPhase = 0;                              // 0 ground, 1 air, 2 cover (ice block), 3 landing wait
+    ObjectGuid m_sapphBlockGuid;                         // ice block it hides behind
+    float m_sapphHideX = 0.0f, m_sapphHideY = 0.0f, m_sapphHideZ = 0.0f;
+    bool m_sapphBreathSeen = false;                      // the Frost Breath cast was seen in this air phase
+    uint32 m_sapphBreathEndMs = 0;                       // .. its cast ended (landed) at
+    uint32 m_sapphLifeDrainMs = 0;                       // Life Drain on this bot since (log)
+    uint32 m_sapphAuraTicks = 0;                         // Frost Aura ticks logged in this fight
+    uint32 m_sapphAuraLastMs = 0;
+    uint8 m_sapphManaLogged = 0;                         // healer mana lines logged (5 / 10 min)
+    bool m_sapphTotemLogged = false;                     // totem coverage line 60 s after the pull written
+    uint32 m_sapphLandedMs = 0;                          // he landed at (totem coverage line 15 s later; 0 = none due)
+    uint32 m_sapphWalkLogMs = 0;
+    bool m_sapphViaSet = false;                          // pre-pull walk-around: waypoint it walks to (no new order before it)
+    float m_sapphViaX = 0.0f, m_sapphViaY = 0.0f;
+    uint32 m_sapphViaMs = 0;                             // try 8: when it set that waypoint
+    uint32 m_sapphBlockCount = 0;                        // ice blocks standing when it picked its cover (a new one: pick again)
+    uint32 m_sapphStageCount = 0;                        // ice blocks standing at its last staging pick (try 3)
+    bool m_sapphNoCover = false;                         // its last pick found no cover (next look 1 s later or at a new block)
     bool m_twinsDrag = false;
-    uint32 m_twinsPullWalkMs = 0;                        // warrior puller: last walk order to Vek'nilash                            // warrior: brings Vek'nilash back (he is on someone else)
+    uint32 m_twinsPullWalkMs = 0;                       // warrior puller: last walk order to Vek'nilash                            // warrior: brings Vek'nilash back (he is on someone else)
     mutable uint32 m_twinsViewMs = 0;
     mutable int8 m_twinsHealSide = -1;                   // healer side cache (GetTwinsHealSide) ..
     mutable uint32 m_twinsHealSideMs = 0;                // .. computed at
@@ -1250,6 +1287,7 @@ public:
     bool m_inFireLogged = false;                 // F6: "burns in ..." logged
     uint32 m_inFireTime = 0;                     // F6: when the bot entered fire (ms)
     bool m_supplyBagFullLogged = false;          // "bags full" logged this fight
+    std::map<uint32, uint32> m_supplyFailMs;     // 34 (Sapphiron try 2: Juju tried every 0.3 s): item -> last failed use (retry after 30 s)
     uint32 m_bandageSpellId = 0;                 // spell of the bandage being channeled, 0 = none
     ObjectGuid m_bandageTargetGuid;              // enemy attacked before bandaging (re-attacked after)
     bool m_returningToHoldSpot = false;
