@@ -1913,6 +1913,16 @@ void CombatBotBaseAI::AddAllSpellReagents()
         if (pSpell)
             EnsureSpellReagents(pSpell);
     }
+    // User 2026-11-22 19:0x ("shaman will use ankh when able to"): Reincarnation (20608) is passive, so the loop above never gave its
+    // reagent: no shaman ever had an Ankh (17030), and the server offers the self-res only with one (Player::SelectResurrectionSpellId).
+    // The bot gets up with it on its own (PartyBotAI dead handling, PLAYER_SELF_RES_SPELL).
+    if (me->HasSpell(20608) && !me->HasItemCount(17030, 1))
+    {
+        ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(17030);
+        uint32 const count = pProto ? std::max<uint32>(1, pProto->GetMaxStackSize()) : 1;
+        AddItemToInventory(17030, count);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: gets %u Ankh for Reincarnation", me->GetName(), count);
+    }
 }
 
 // Supplies are free: before a cast (and on add/ding) the bot gets what the spell needs - every

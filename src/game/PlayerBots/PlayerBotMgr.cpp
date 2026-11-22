@@ -5787,6 +5787,40 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
                 return true;
             }
         }
+        // 35 Kel'Thuzad (plan line kelthuzad, brief A1.4): no pull. The MT (tank slot 1) steps into the start trigger (spot Middle);
+        // the raid waits on the Stage until the fight starts, then everyone walks to its phase 1 spot (PartyBotAI::UpdateKelThuzad).
+        if (profile.extras.kt)
+        {
+            InstanceData* pData = pPlayer->GetMap()->GetInstanceData();
+            if (pData && pData->GetData(14) != 0) // TYPE_KELTHUZAD: 0 = NOT_STARTED
+            {
+                SendSysMessage("Boss go: Kel'Thuzad's fight is already running. Wait for the reset (or B-Evade).");
+                SetSentErrorMessage(true);
+                return false;
+            }
+            Player* pMt = nullptr;
+            for (auto const& bot : GetLeaderBots(pPlayer))
+                if (bot.first->IsAlive() && bot.second->GetRole() == ROLE_TANK &&
+                    PartyBotAI::GetSlotOf(bot.second->GetTankSlots(), bot.first) == PB_TANK_SLOT_MT)
+                    pMt = bot.first;
+            bool middle = false;
+            for (PartyBotSpot const& spot : PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId()))
+                middle = middle || spot.name == "anchor_middle";
+            if (!pMt || !middle)
+            {
+                SendSysMessage(!pMt ? "Boss go: no living main tank bot (tank slot 1): nobody can start Kel'Thuzad." :
+                    "Boss go: spot Middle is not saved (Spots step).");
+                SetSentErrorMessage(true);
+                return false;
+            }
+            PartyBotPlanSwitches switches = PartyBotAI::GetPlanSwitches(pPlayer->GetObjectGuid());
+            switches.ktGo = true;
+            PartyBotAI::SetPlanSwitches(pPlayer->GetObjectGuid(), switches);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: B-Go: %s walks into the start trigger", pPlayer->GetName(), pMt->GetName());
+            PSendSysMessage("Boss go: %s%s walks into the start trigger (Middle). Everyone else waits on the Stage until the fight starts, "
+                "then walks to the middle.", done.c_str(), pMt->GetName());
+            return true;
+        }
         std::string reply;
         bool const ok = StartProfilePull(pPlayer, profile, pBoss, reply);
         PSendSysMessage("Boss go: %s%s", done.c_str(), reply.c_str());

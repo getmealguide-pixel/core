@@ -339,6 +339,9 @@ struct PartyBotPlanExtras
     std::map<std::string, float> spacing; // "spacing <yd> <spot> ..": these group spots use <yd> between bots (else the layout's)
     bool sapph = false;                   // 34 "sapphiron": Sapphiron rules (air spots, ice block cover, breath zone, landing wait)
     bool hunterStep = false;              // 34 "hunterstep on": hunters step out of the dead zone (from the boss edge) also on a spot
+    bool kt = false;                      // 35 "kelthuzad": Kel'Thuzad rules (Stage start, phase 1 adds, 5:20 move, MT pull, heal wait)
+    float ktMeleeYd = 12.0f;              //    "kelthuzad melee <yd>": phase 1 melee take a soldier this close (user 2026-11-22)
+    float ktNearYd = 20.0f;               //    ".. near <yd>": emergency / slow distance of soldiers and soul weavers (user 2026-11-22)
 };
 
 struct PartyBotBossProfile
@@ -413,6 +416,7 @@ struct PartyBotPlanSwitches
     bool dpsPause = false;                // damage dealers hold (pull wait) until switched off
     bool nuke = false;                    // damage dealers ignore the threat cap and the hide spots
     bool swapOff = false;                 // tank rotation (profile tankswap) off
+    bool ktGo = false;                    // 35 Kel'Thuzad: B-Go pressed: the MT steps into the start trigger
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -941,6 +945,7 @@ public:
     bool TryTwinsWarriorRush(Unit* pTarget);             // Intercept (Berserker Stance for it) toward its emperor
     bool HasTwinsStairs() const;                         // spots stairs_a + stairs_b saved: healers 50/50 on them
     bool TryTwinsSoulstone();                            // before the pull: warlock n soulstones its assigned tank
+    bool TrySoulstone();                                 // out of combat: warlock 1-4 keeps a soulstone on MT, OT1, priest 1, priest 2
     bool UpdateTwinsHeal(TwinsView const& view);
     int8 GetTwinsHealSide() const;
     void GetTwinsHealers(std::vector<std::pair<Player*, uint32>>& healers) const; // living healers in the map + healer number
@@ -995,6 +1000,64 @@ public:
     bool IsSapphMtAhead() const;                         // dps / off-tanks may start: MT has 4000 threat (or 10 s); not sapph: true
     bool WalkAroundPoint(float cx, float cy, float toX, float toY, float toZ, float safe, char const* tag, char const* what,
         float* viaX = nullptr, float* viaY = nullptr);   // via: the waypoint it walks to (when it returns true)
+    // 35 Kel'Thuzad (plan line kelthuzad, user brief KT_BRIEF.md, part 2 approved 2026-11-22): Stage start, phase 1 roles, 5:20 move,
+    // MT pull to the middle, heal wait at 5:35.
+    bool IsKtPlan() const;
+    bool IsKtAddFighting() const;
+    // After the 5:20 yell (the alcove adds are gone): the real phase is 2/3, or this bot is held in phase 1 by leftover adds.
+    bool IsKtPostYell() const { return m_ktAddsLeft || m_ktPhase >= 2; }
+    bool UpdateKtWeaverHold(uint32 now);                // off-tank: holds a leftover soul weaver from its side; true = tick used
+    bool UpdateKelThuzad();                              // true = tick used
+    std::string GetKtSpotName() const;                   // its spot in the current phase
+    std::string GetKtSpotNameFor(uint8 phase, bool homeBusy) const; // .. in a phase (0 Stage, 1 phase 1, 2 yell, 3 phase 2)
+    bool IsKtForbidden(Unit const* pTarget) const;       // soldiers for melee/tanks, phase 1 circle, MT clean, DPS wait
+    bool UpdateKtAddTank();                              // off-tanks pick up abominations / soul weavers; true = tick used
+    bool UpdateKtFrostNova();                            // a mage roots a soldier that came close; true = cast
+    void LogKtAdds(Creature* pKt, uint32 now);           // [KT] add positions every 5 s (one bot per raid)
+    bool HasFreeKtOffTank() const;                       // an off-tank holds fewer than 2 abominations
+    bool UpdateKtMeleeBehind(uint32 now);                // melee step behind an abomination a tank holds; true = moving
+    float GetKtReach() const;                            // ranged: max range of its main spell with talents
+    Unit* GetKtP1Target(char const*& reason) const;      // phase 1 target of a damage dealer (user priority list 2026-11-22)
+    std::vector<Player*> GetKtRaid() const;              // living raid members in the map (bots and players)
+    bool UpdateKtHealerDamage();                         // phase 1: a healer with nothing to heal hits a soldier / weaver
+    ObjectGuid m_ktHealDmgGuid;                          // .. its last damage target (log once per target)
+    bool UpdateKtConcussive();                           // a hunter slows a soldier that came close; true = cast
+    void UpdateKtAddWatch(uint32 now);                   // acceptance lines: each soldier / weaver death, distance, reached
+    void CheckKtWastedCast(uint32 now);                  // a cast interrupted because its add died (counted, logged)
+    bool IsKtLogger() const;                             // the raid's first living bot writes the raid-wide lines
+    uint32 m_ktAddsLeftMs = 0;                           // after the yell: phase 1 soldiers / weavers still fighting (checked every 500 ms)
+    bool m_ktAddsLeft = false;
+    bool m_ktDetonateOut = false;                        // walked out of the stack for Detonate Mana
+    mutable uint32 m_ktPickMs = 0;                       // phase 1 target pick cache (250 ms)
+    mutable ObjectGuid m_ktPickGuid;
+    mutable char const* m_ktPickReason = "";
+    uint32 m_ktWatchMs = 0;                              // last add watch scan
+    float m_ktStackX = 0.0f, m_ktStackY = 0.0f;          // centre of spot kt_p1 (the stack; anchor_middle if missing)
+    ObjectGuid m_ktCastGuid;                             // the add its current cast aims at ..
+    uint32 m_ktCastId = 0;                               // .. that spell ..
+    uint32 m_ktCastEndMs = 0;                            // .. and when the cast would end
+    uint8 m_ktPhase = 0;                                 // 0 not started, 1 phase 1, 2 the 5:20 yell, 3 phase 2 (he fights)
+    bool m_ktHomeBusy = false;                           // he still stands within 12 yd of anchor_kthome
+    bool m_ktMtWalk = false;                             // phase 2: the MT has threat and walks him to the middle
+    bool m_ktMidValid = false;                           // anchor_middle known (m_ktMidX / Y)
+    float m_ktMidX = 0.0f, m_ktMidY = 0.0f;
+    uint32 m_ktStartMs = 0;                              // the encounter was seen IN_PROGRESS since
+    uint32 m_ktP2Ms = 0;                                 // phase 2 began at
+    uint32 m_ktArriveMs = 0;                             // he arrived on the middle at (damage dealers start 3 s later)
+    uint32 m_ktSyncMs = 0;                               // last walk to a phase spot
+    uint32 m_ktTriggerMs = 0;                            // MT: start trigger last sent
+    mutable uint32 m_ktHeldLogMs = 0;                    // wait log throttle
+    ObjectGuid m_ktGrabGuid;                             // off-tank: the add it walks to
+    ObjectGuid m_ktWeaverGuid;                           // off-tank after the yell: the soul weaver it holds from the side
+    float m_ktWeaverSide = 1.0f;                         // .. which side (+1 / -1 along the circle), fixed when it took it
+    uint32 m_ktWeaverMoveMs = 0;                         // .. last walk order
+    uint32 m_ktGrabMs = 0;
+    ObjectGuid m_ktGrabEndGuid;                          // the add of the last grab that ended ..
+    uint32 m_ktGrabEndMs = 0;                            // .. at (no new grab on it for 3 s)
+    uint32 m_ktAddLogMs = 0;                             // last add position line
+    uint32 m_ktBehindMs = 0;                             // last step behind an abomination
+    uint32 m_ktMeetMs = 0;                               // off-tank: last walk to the meeting point
+    bool m_ktAbomIn = false;                             // off-tank: holds an abomination at the stack edge
     uint8 m_sapphPhase = 0;                              // 0 ground, 1 air, 2 cover (ice block), 3 landing wait
     ObjectGuid m_sapphBlockGuid;                         // ice block it hides behind
     float m_sapphHideX = 0.0f, m_sapphHideY = 0.0f, m_sapphHideZ = 0.0f;
