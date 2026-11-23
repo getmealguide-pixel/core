@@ -26,6 +26,7 @@
 #include "GridNotifiersImpl.h"
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <sstream>
 #include <fstream>
@@ -4066,6 +4067,52 @@ void PlayerBotMgr::NoteRaidJoin(ObjectGuid leaderGuid)
     s_raidJoinMs[leaderGuid] = WorldTimer::getMSTime();
 }
 
+// Moves the leader's bots to the raid group want() names (-1 = stays): into a free slot, else a swap with a bot there that belongs
+// elsewhere (never the leader or a bot already in place). passes > 1: again for the moves a full group blocked the first time.
+static void MoveBotsToSubgroups(Player* pLeader, std::function<int(Player const*, PartyBotAI const*)> const& want, char const* what, uint32 passes)
+{
+    Group* pGroup = pLeader->GetGroup();
+    if (!pGroup || !pGroup->isRaidGroup())
+        return;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    uint32 moved = 0, stuck = 0;
+    for (uint32 pass = 0; pass < passes; ++pass)
+    {
+        stuck = 0;
+        for (auto const& bot : bots)
+        {
+            int const target = want(bot.first, bot.second);
+            if (target < 0 || pGroup->GetMemberGroup(bot.first->GetObjectGuid()) == uint8(target))
+                continue;
+            if (pGroup->HasFreeSlotSubGroup(uint8(target)))
+            {
+                pGroup->ChangeMembersGroup(bot.first, uint8(target));
+                ++moved;
+                continue;
+            }
+            Player* pSwap = nullptr;
+            for (auto const& other : bots)
+                if (other.first != bot.first && pGroup->GetMemberGroup(other.first->GetObjectGuid()) == uint8(target) &&
+                    want(other.first, other.second) != target)
+                {
+                    pSwap = other.first;
+                    break;
+                }
+            if (pSwap)
+            {
+                pGroup->SwapMembersSubGroups(bot.first, pSwap);
+                ++moved;
+            }
+            else
+                ++stuck;
+        }
+        if (!stuck)
+            break;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: %s: %u bot(s) moved%s", pLeader->GetName(), what, moved,
+        stuck ? (", " + std::to_string(stuck) + " could not (their group is full of bots that belong there)").c_str() : "");
+}
+
 static void ApplyRaidLayout(Player* pLeader)
 {
     Group* pGroup = pLeader->GetGroup();
@@ -4085,43 +4132,11 @@ static void ApplyRaidLayout(Player* pLeader)
         while (file >> number >> sub)
             if (sub >= 1 && sub <= MAX_RAID_SUBGROUPS)
                 wanted[number] = uint8(sub - 1);
-    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
-    auto const want = [&wanted](PartyBotAI const* pAI) -> int
+    MoveBotsToSubgroups(pLeader, [&wanted](Player const*, PartyBotAI const* pAI) -> int
     {
         auto const itr = wanted.find(pAI->GetClassNumberName());
         return itr == wanted.end() ? -1 : int(itr->second);
-    };
-    uint32 moved = 0, stuck = 0;
-    for (auto const& bot : bots)
-    {
-        int const target = want(bot.second);
-        if (target < 0 || pGroup->GetMemberGroup(bot.first->GetObjectGuid()) == uint8(target))
-            continue;
-        if (pGroup->HasFreeSlotSubGroup(uint8(target)))
-        {
-            pGroup->ChangeMembersGroup(bot.first, uint8(target));
-            ++moved;
-            continue;
-        }
-        // Full: swap with a bot there that belongs elsewhere (never the leader or a bot already in place).
-        Player* pSwap = nullptr;
-        for (auto const& other : bots)
-            if (other.first != bot.first && pGroup->GetMemberGroup(other.first->GetObjectGuid()) == uint8(target) &&
-                want(other.second) != target)
-            {
-                pSwap = other.first;
-                break;
-            }
-        if (pSwap)
-        {
-            pGroup->SwapMembersSubGroups(bot.first, pSwap);
-            ++moved;
-        }
-        else
-            ++stuck;
-    }
-    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: raid layout restored: %u bot(s) moved%s", pLeader->GetName(), moved,
-        stuck ? (", " + std::to_string(stuck) + " could not (their group is full of bots that belong there)").c_str() : "");
+    }, "raid layout restored", 1);
 }
 
 static void UpdateRaidLayouts()
@@ -4773,6 +4788,82 @@ static void UpdateTwinsMonitor(Player* pLeader, BossProfileState& state, PartyBo
 
 // Ends the leader's active profile: own gear back (dead bots: once alive), a waiting opening is
 // cancelled; follow = the bots follow again (boss death: role spots, camps and waits end).
+// 36 Four Horsemen (user 2026-11-23: "make the group organizing as well so shamans and imp buff affects important players"): while
+// the plan is on, corner group k (PartyBotAI::GetFhmGroupPlan) = raid groups 2k+1 and 2k+2: its shamans' totems and its warlock's
+// Imp (Blood Pact) reach the bots that stand and walk with them. Shamans and warlocks first, split over the 2 groups; tanks (they
+// rotate on their own) fill the free places. The leader stays where he is. The roster's own groups come back when the plan ends.
+static std::string ApplyFhmParties(Player* pLeader)
+{
+    Group* pGroup = pLeader->GetGroup();
+    if (!pGroup || !pGroup->isRaidGroup())
+        return "Four Horsemen groups: not a raid.";
+    std::map<ObjectGuid, std::pair<int8, uint8>> const plan = PartyBotAI::GetFhmGroupPlan(pGroup, pLeader->GetObjectGuid());
+    uint32 room[MAX_RAID_SUBGROUPS];
+    for (uint8 sub = 0; sub < MAX_RAID_SUBGROUPS; ++sub)
+        room[sub] = MAX_GROUP_SIZE;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (!dynamic_cast<PartyBotAI*>(pMember->AI())) // the leader (and any player) keeps its place
+                --room[pGroup->GetMemberGroup(pMember->GetObjectGuid())];
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetLeaderBots(pLeader);
+    std::map<ObjectGuid, uint8> wanted;
+    for (int8 corner = 0; corner < 4; ++corner)
+    {
+        std::vector<std::pair<uint32, Player*>> members; // shamans, warlocks, then the rest
+        for (auto const& bot : bots)
+        {
+            auto const itr = plan.find(bot.first->GetObjectGuid());
+            if (itr == plan.end() || itr->second.first != corner)
+                continue;
+            uint8 const cls = bot.first->GetClass();
+            members.push_back({ cls == CLASS_SHAMAN ? 0u : cls == CLASS_WARLOCK ? 1u : 2u, bot.first });
+        }
+        std::stable_sort(members.begin(), members.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        uint8 const subA = uint8(corner * 2), subB = uint8(corner * 2 + 1);
+        uint32 inA = 0, inB = 0;
+        for (auto const& member : members)
+        {
+            bool const toA = room[subA] > inA && (inA <= inB || room[subB] <= inB);
+            if (toA)
+                wanted[member.second->GetObjectGuid()] = subA, ++inA;
+            else if (room[subB] > inB)
+                wanted[member.second->GetObjectGuid()] = subB, ++inB;
+        }
+        room[subA] -= inA;
+        room[subB] -= inB;
+    }
+    for (auto const& bot : bots) // tanks (and anyone left): the free places
+        if (!wanted.count(bot.first->GetObjectGuid()))
+            for (uint8 sub = 0; sub < MAX_RAID_SUBGROUPS; ++sub)
+                if (room[sub])
+                {
+                    wanted[bot.first->GetObjectGuid()] = sub;
+                    --room[sub];
+                    break;
+                }
+    MoveBotsToSubgroups(pLeader, [&wanted](Player const* pBot, PartyBotAI const*) -> int
+    {
+        auto const itr = wanted.find(pBot->GetObjectGuid());
+        return itr == wanted.end() ? -1 : int(itr->second);
+    }, "Four Horsemen groups (corner k = raid groups 2k+1, 2k+2)", 3);
+    std::string text = "Four Horsemen groups:";
+    static char const* const names[4] = { "Thane", "Mograine", "Zeliek", "Blaumeux" };
+    for (int8 corner = 0; corner < 4; ++corner)
+    {
+        uint32 healers = 0, dps = 0;
+        for (auto const& entry : plan)
+            if (entry.second.first == corner)
+            {
+                Player* pBot = ObjectAccessor::FindPlayer(entry.first);
+                PartyBotAI const* pAI = pBot ? dynamic_cast<PartyBotAI const*>(pBot->AI()) : nullptr;
+                (pAI && pAI->GetRole() == ROLE_HEALER ? healers : dps)++;
+            }
+        text += std::string(" ") + names[corner] + " start: groups " + std::to_string(corner * 2 + 1) + "+" + std::to_string(corner * 2 + 2) +
+            " (" + std::to_string(healers) + " healers, " + std::to_string(dps) + " damage)" + (corner < 3 ? ";" : ".");
+    }
+    return text;
+}
+
 static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
 {
     auto const itr = s_bossStates.find(pLeader->GetObjectGuid());
@@ -4781,6 +4872,7 @@ static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
     std::string const name = itr->second.name;
     uint32 const mapId = itr->second.mapId;
     bool const hadGear = itr->second.gear != PB_GEAR_SWAP_NONE;
+    bool const fhmGroups = PartyBotAI::GetBossExtras(pLeader->GetObjectGuid()).fhm; // 36: the roster's own groups come back below
     TwinsFightSummary(pLeader, itr->second, why); // 2026-11-19 Twin Emperors fight report (kill)
     s_bossStates.erase(itr);
     ClearTwinsSlots(pLeader); // 2026-11-19: twins seats end with the plan
@@ -4795,6 +4887,8 @@ static void DeactivateBossProfile(Player* pLeader, char const* why, bool follow)
         else
             bot.second->CancelBossOpening(why);
     }
+    if (fhmGroups)
+        ApplyRaidLayout(pLeader); // 36 Four Horsemen: back to the roster's groups (raid_naxx.txt: Sapphiron / Kel'Thuzad layout)
     std::string text = "Boss profile " + name + " OFF (" + why + ")";
     if (hadGear)
         text += ": " + std::to_string(restored) + " bot(s) put their own gear back";
@@ -4809,6 +4903,8 @@ static void ActivateBossProfile(Player* pLeader, PartyBotBossProfile const& prof
     DeactivateBossProfile(pLeader, ("profile " + profile.name + " takes over").c_str(), false);
     s_bossAutoOff.erase(pLeader->GetObjectGuid());
     PartyBotAI::SetActiveBossProfile(pLeader->GetObjectGuid(), &profile);
+    if (profile.extras.fhm)
+        PartyBotAI::ClearFhmPull(pLeader->GetObjectGuid()); // 36: no old B-Go pending (try 18:18: new raid pulled at Get in position)
     BossProfileState& state = s_bossStates[pLeader->GetObjectGuid()];
     state = BossProfileState();
     state.name = profile.name;
@@ -4838,6 +4934,81 @@ static void ActivateBossProfile(Player* pLeader, PartyBotBossProfile const& prof
     SendPlanPhase(pLeader, profile.mapId, profile.name, "prepare");
 }
 
+// 36 Four Horsemen (plan line fourhorsemen): the 4 corner tanks (first 4 tanks in slot order) walk to spot pull, the Horsemen
+// come to them; everyone else waits on its spot (stage) for the pull timer, then walks to its corner (PartyBotAI::UpdateFourHorsemen).
+static bool StartFhmPull(Player* pLeader, PartyBotBossProfile const& profile, std::string& reply)
+{
+    for (uint32 entry : { 16064u, 16062u, 16063u, 16065u })
+    {
+        Creature* pHorseman = pLeader->FindNearestCreature(entry, 250.0f, true);
+        if (!pHorseman)
+        {
+            reply = "All 4 Horsemen must be alive and near you (press B-Respawn).";
+            return false;
+        }
+        if (pHorseman->IsInCombat())
+        {
+            reply = std::string(pHorseman->GetName()) + " is already fighting: no pull.";
+            return false;
+        }
+    }
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    std::string missing;
+    for (char const* name : { "stage", "pull", "rest", "thane_tank", "thane_group", "mograine_tank", "mograine_group", "zeliek_tank",
+        "zeliek_group", "blaumeux_tank", "blaumeux_group" })
+        if (!FindTwinsSpot(spots, name)) // any spot by exact name
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+    {
+        reply = "Spots not saved: " + missing + ". No pull.";
+        return false;
+    }
+    PartyBotAI::StartFhmPull(pLeader->GetObjectGuid());
+    BossMessage(pLeader, ApplyFhmParties(pLeader)); // the corner groups' parties (again: bots added since Get in position)
+    uint32 const duration = (profile.pullSeconds ? profile.pullSeconds : 20) * IN_MILLISECONDS;
+    uint32 tanks = 0, waiting = 0;
+    std::string names;
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (!bot.first->IsAlive())
+            continue;
+        if (bot.second->GetRole() == ROLE_TANK && bot.second->GetFhmStartCorner() >= 0)
+        {
+            ++tanks;
+            names += (names.empty() ? "" : ", ") + std::string(bot.first->GetName());
+            bot.second->GoToRoleSpot(); // spot pull (GetFhmSpotName)
+        }
+        // Try 17:27 (Mograine's tank died 29 s after B-Go, no heal: his healers waited 20 s on stage, then walked ~124 yd): healers
+        // wait only the plan's healwait (healwait 0: none; they walk to their corner as soon as the Horsemen fight).
+        // Try 17:54: the 4 resting tanks waited on stage beside Thane, took his 20 s mark there and could not take Thane's corner
+        // over (a tank takes a corner only with 0 marks of him): they go to spot rest at once (out of every mark).
+        else if (bot.second->GetRole() == ROLE_TANK)
+            ++waiting;
+        else if (bot.second->GetRole() == ROLE_HEALER && profile.healWaitSeconds >= 0)
+        {
+            if (profile.healWaitSeconds > 0)
+                bot.second->StartPullWait(uint32(profile.healWaitSeconds) * IN_MILLISECONDS, true);
+            ++waiting;
+        }
+        else
+        {
+            bot.second->StartPullWait(duration, true);
+            ++waiting;
+        }
+    }
+    if (tanks < 4)
+    {
+        reply = "Only " + std::to_string(tanks) + " corner tanks (need 4: tanks + fury warriors with the plan on).";
+        return false;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: B-Go: corner tanks %s walk to spot pull; %u bots wait %u s", pLeader->GetName(),
+        names.c_str(), waiting, duration / IN_MILLISECONDS);
+    reply = "Four Horsemen pull: " + names + " walk to spot pull; " + std::to_string(waiting) + " bots wait " +
+        std::to_string(duration / IN_MILLISECONDS) + " s (healers " + (profile.healWaitSeconds >= 0 ?
+        std::to_string(profile.healWaitSeconds) : std::to_string(duration / IN_MILLISECONDS)) + " s), then go to their corners.";
+    return true;
+}
+
 // The pull step of boss go (also after the sweep). False: reply = why not.
 static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile, Creature* pBoss, std::string& reply)
 {
@@ -4853,6 +5024,8 @@ static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile
     }
     if (profile.extras.twinsMelee) // 2026-11-19 Twin Emperors: two pullers at once
         return StartTwinsPull(pLeader, profile, reply);
+    if (profile.extras.fhm) // 36 Four Horsemen: 4 corner tanks at once
+        return StartFhmPull(pLeader, profile, reply);
     switch (profile.pull)
     {
         case PB_BOSS_PULL_NONE:
@@ -5038,6 +5211,21 @@ static void UpdateBossProfiles(uint32 diff)
                 if ((pBoss = FindProfileBoss(pLeader, state.entry, std::max(profile.radius, 60.0f))))
                     state.bossGuid = pBoss->GetObjectGuid();
             }
+            // 36 Four Horsemen: the fight ends with the last Horseman; a dead one hands the plan to a living one.
+            if (!state.bossGuid.IsEmpty() && pBoss && !pBoss->IsAlive() && PartyBotAI::GetBossExtras(leaderGuid).fhm)
+                for (uint32 entry : { 16064u, 16062u, 16063u, 16065u })
+                {
+                    ObjectGuid const nextGuid = sObjectMgr.GetOneCreatureByEntry(entry);
+                    Creature* pNext = nextGuid.IsEmpty() ? nullptr : pLeader->GetMap()->GetCreature(nextGuid);
+                    if (pNext && pNext->IsAlive())
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: %s is dead, the plan follows %s", pLeader->GetName(),
+                            pBoss->GetName(), pNext->GetName());
+                        state.bossGuid = pNext->GetObjectGuid();
+                        pBoss = pNext;
+                        break;
+                    }
+                }
             if (!state.bossGuid.IsEmpty() && (!pBoss || !pBoss->IsAlive()))
             {
                 if (pBoss && !pBoss->IsAlive())
@@ -6782,10 +6970,12 @@ static bool HandlePlanQuickClick(Player* pLeader, float x, float y, float z)
             count = 1;
             text = " (no bot stands on it in any phase: one point).";
         }
+        // 2026-11-23 (user, Four Horsemen, 2nd time: "cant save spots cause i dont have raid and i cant add raid until i save spots"):
+        // with no raid yet, a spread save makes points for a full raid (40, nearest the marker first); the bots use the first ones.
         if (!count)
         {
-            PlanReply(pLeader, "Quick save " + group + ": not saved, no bot in your raid uses these spots (add the raid first).");
-            return true;
+            count = 40;
+            text = " (no raid yet: points for a full raid, the bots take the nearest ones).";
         }
         std::string skipped;
         std::vector<PartyBotSpotPoint> const points = PartyBotAI::BuildSpreadPoints(pMap, x, y, cz, count, quick.yards, skipped);
@@ -7219,6 +7409,27 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             for (auto const& bot : GetLeaderBots(pPlayer))
                 if (UsesAnySpot(bot.second, names, false))
                     ++needed;
+            // 2026-11-23 (user, 2nd time: "cant save spots cause i dont have raid and i cant add raid until i save spots"): with no
+            // raid yet, the spread is saved at once as points for a full raid (40) around where you stand, nearest first.
+            if (!needed && GetLeaderBots(pPlayer).empty())
+            {
+                std::string skipped;
+                float const cx = pPlayer->GetPositionX(), cy = pPlayer->GetPositionY();
+                float cz = pPlayer->GetPositionZ();
+                std::vector<PartyBotSpotPoint> const points = PartyBotAI::BuildSpreadPoints(pPlayer->GetMap(), cx, cy, cz, 40,
+                    planSpot->yards, skipped);
+                if (points.empty() || !PartyBotAI::SaveSpreadSpots(pPlayer, names, planSpot->yards, points, planName))
+                {
+                    PlanReply(pPlayer, label + " not saved: no free ground around you.");
+                    return true;
+                }
+                PlanReply(pPlayer, label + " saved: " + std::to_string(points.size()) + " points " + FormatYards(planSpot->yards) +
+                    " apart around you (no raid yet: points for a full raid, the bots take the nearest ones).");
+                PlanReply(pPlayer, PlanStateLine(mapId, planName, spotName, true));
+                RefreshPlanSettingsAfterSave(pPlayer, mapId, planName, spotName);
+                RemoveSuggestMarkerOf(leaderGuid, planName, spotName);
+                return true;
+            }
             if (!needed)
             {
                 PlanReply(pPlayer, label + " not started: no bot in your raid stands on " + spotName + " (add the raid first).");
@@ -7360,8 +7571,13 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             bool const anchors = !plan.extras.anchors.empty();
             if (anchors && missing.empty())
                 ReportAnchorSpots(pPlayer, mapId, planName, title + ": ", &anchorProblems);
+            // 36 Four Horsemen: mark ranges, spell range, Meteor stack, Holy Wrath spacing, rest out of every mark.
+            std::string const fhmProblems = plan.extras.fhm && missing.empty() ?
+                PartyBotAI::CheckFhmSpots(spots, inMap ? pPlayer->GetMap() : nullptr) : std::string();
             if (!missing.empty())
                 answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
+            else if (!fhmProblems.empty())
+                answer(false, fhmProblems + ". Save it again.");
             else if (!anchorProblems.empty())
                 answer(false, anchorProblems);
             else if (anchors)
@@ -7611,6 +7827,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 ++onFight;
         }
         stateItr->second.prepare = true;
+        if (active.extras.fhm) // 36 Four Horsemen: the corner groups' parties (totems, Blood Pact); no old B-Go pending
+        {
+            PartyBotAI::ClearFhmPull(pPlayer->GetObjectGuid());
+            PlanReply(pPlayer, ApplyFhmParties(pPlayer));
+        }
         // 28 stage 4 (user: no potions or preparing at the pull): gear swap and flasks happen here, before Boss Go.
         std::string const gear = ApplyProfileGear(pPlayer, stateItr->second);
         if (!gear.empty())

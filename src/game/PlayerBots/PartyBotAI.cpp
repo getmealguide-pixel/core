@@ -628,7 +628,10 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
     }
 
     // 2026-11-19 Twin Emperors (user brief "Never: AoE (room bugs)"): no harmful area or chain spell while the twins plan is on.
-    if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) && IsTwinsPlan())
+    // 36 Four Horsemen (try 18:04:31: the puller's Cleave / Demoralizing Shout beside all 4 Horsemen gave him 536 threat on Zeliek,
+    // more than Zeliek's tank: Zeliek left his corner): the same rule.
+    if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) &&
+        (IsTwinsPlan() || IsFhmPlan()))
         return false;
     // 2026-11-19 22:4x (user): no Blade Flurry during Twins (its second hit would land on a normal bug next to Vek'nilash).
     if (me->GetClass() == CLASS_ROGUE && pSpellEntry == m_spells.rogue.pBladeFlurry && IsTwinsPlan())
@@ -1869,6 +1872,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     {
         m_wasDead = false;
         RepairGear("revived");
+        OnFhmRevived(); // 36 Four Horsemen: a tank gives up its corner job
     }
 
     // User 2026-11-14: a new bot joins ready. What it spends out of a fight in its first
@@ -1940,6 +1944,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     // 35 Kel'Thuzad plan (line kelthuzad): Stage start, phase 1 adds, 5:20 move, MT pull to the middle, heal wait.
     if (UpdateKelThuzad())
+        return;
+    // 36 Four Horsemen plan (line fourhorsemen): corners, mark rotation, spots, fury tanks (the tank hand-off: UpdateTankRotation).
+    if (UpdateFourHorsemen())
         return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
@@ -2410,7 +2417,8 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 char const* const twinsWhy = GetTwinsForbidReason(pVictim);
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Mark] %s: leaves %s (%s%s)", me->GetName(), GetLogName(pVictim).c_str(),
                     IsUntouchableRazorgore(pVictim) ? "Razorgore while eggs stand" : IsMutatedPlayer(pVictim) ? "mutated player, never attacked" :
-                    twinsWhy ? twinsWhy : pKiter ? "kited by " : "CC mark",
+                    twinsWhy ? twinsWhy : IsFhmForbidden(pVictim) ? "Four Horsemen: not its corner's Horseman (or Zeliek for melee)" :
+                    pKiter ? "kited by " : "CC mark",
                     pKiter && !IsUntouchableRazorgore(pVictim) ? pKiter->GetName() : "");
                 me->AttackStop(true);
                 pVictim = nullptr;
@@ -4077,6 +4085,7 @@ void PartyBotAI::CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers
     }
     AddTwinsDangers(dangers); // 2026-11-19 Twin Emperors: Explode bugs (15 yd, 3 s)
     AddSapphDangers(dangers); // 34 Sapphiron: Blizzard npcs and the trail they walk
+    AddFhmDangers(dangers);   // 36 Four Horsemen: Blaumeux's Void Zones (creature 16697, 3 yd, drift slowly)
     // 35 Kel'Thuzad (test 16:56:32: one Shadow Fissure under the held stack killed 6, 84-139k each): creature 16129 (spell 27810 on a
     // random player, never his top threat) casts Void Blast 27812 3 s later, 5 yd (claude/KT_CHECKLIST.md): everyone steps out.
     if (IsKtPlan())
@@ -4109,6 +4118,14 @@ PartyBotGroundDanger const* PartyBotAI::GetGroundDangerAt(std::vector<PartyBotGr
 // ranged damage dealers their target within PB_FIRE_RANGED_REACH and sight.
 bool PartyBotAI::IsGoodFireEscapeSpot(float x, float y, float z) const
 {
+    // 36 Four Horsemen: the tanks stand on 4 corners 100+ yd apart: a healer keeps the tank of its own corner (the one its
+    // Horseman attacks) in range and sight.
+    if (m_role == ROLE_HEALER && IsFhmPlan())
+    {
+        Creature const* pHorseman = GetFhmHorseman(m_fhmCorner);
+        Unit const* pTank = pHorseman ? pHorseman->GetVictim() : nullptr;
+        return !pTank || (pTank->GetDistance(x, y, z) <= HEAL_TARGET_RANGE && pTank->IsWithinLOS(x, y, z));
+    }
     if (m_role == ROLE_HEALER)
     {
         for (auto const& itr : GetTankSlots())
@@ -4122,7 +4139,7 @@ bool PartyBotAI::IsGoodFireEscapeSpot(float x, float y, float z) const
         if (Unit const* pVictim = me->GetVictim())
             return pVictim->GetDistance(x, y, z) <= PB_FIRE_RANGED_REACH && pVictim->IsWithinLOS(x, y, z);
     // 34 Sapphiron: melee and tanks step sideways along his melee reach (no step back in through the Chill they left).
-    if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && IsSapphPlan())
+    if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && (IsSapphPlan() || IsFhmPlan())) // 36: Four Horsemen too
         if (Unit const* pVictim = me->GetVictim())
             return pVictim->GetDistance2d(x, y, SizeFactor::None) + 1.0f <= me->GetCombatReachToTarget(pVictim, false, 0.0f, true);
     return true;
@@ -4140,9 +4157,10 @@ bool PartyBotAI::UpdateGroundFire()
     // (to a point still in his melee reach when there is one), and out of the trail the Blizzard walks next (AddSapphDangers).
     bool const sapph = IsSapphPlan();
     bool const kt = IsKtPlan(); // 35 Kel'Thuzad: everyone steps out of a Shadow Fissure (AddKt dangers in CollectGroundDangers)
-    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt &&
+    bool const fhm = IsFhmPlan(); // 36 Four Horsemen: everyone steps out of a Void Zone, melee and tanks too (still in his reach)
+    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt && !fhm &&
         (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
-    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt) || // 2026-11-17: only saved spots
+    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt && !fhm) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -4184,7 +4202,9 @@ bool PartyBotAI::UpdateGroundFire()
     // A tank holding its target walks it out: fire on the tank or on the target (landing or burning)
     // -> the tank steps so far out that the target, following into melee, stands outside too.
     // 34 Sapphiron: not him (25 yd reach: the walk would be 30+ yd; Chill does not hurt him): the tank only steps out of it itself.
-    Unit* pHeld = !sapph && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
+    // 36 Four Horsemen (try 18:10: Blaumeux's tank "walks Lady Blaumeux out of Void Zone" 25 times in 30 s, two points back and forth:
+    // she stayed in his reach and never followed): the tank only steps out of it itself (in reach, like Sapphiron).
+    Unit* pHeld = !sapph && !fhm && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
     if (!pFire && pHeld)
         pFire = GetGroundDangerAt(dangers, pHeld->GetPositionX(), pHeld->GetPositionY(), pHeld->GetPositionZ(), 0.0f);
     if (!pFire)
@@ -4295,6 +4315,9 @@ bool PartyBotAI::UpdateGroundFire()
     // 46-128k): the stack stands among adds and him, so every point failed the "no enemy about to be pulled" check. Void Blast is death:
     // a Fissure step-out falls back to the first point out of every danger and in sight, enemies or not.
     bool const lethal = pFire->spellName == "Shadow Fissure";
+    // 36 Four Horsemen: a Void Zone kills in ~3 s (3959-4840 shadow every second): when no point keeps the role, the first free
+    // point in sight (like the Fissure, but the normal checks are tried first).
+    bool const voidZone = pFire->spellName == "Void Zone" && IsFhmPlan();
     bool fallback = false;
     float fallX = 0.0f, fallY = 0.0f, fallZ = 0.0f;
     for (float offset : offsets)
@@ -4310,7 +4333,8 @@ bool PartyBotAI::UpdateGroundFire()
             continue;
         // Test 17:43:02 (a Fissure under the stack: 4 bots stepped 11 yd out to the south, the side the weavers came from; 2 of them
         // were the weavers' targets, then Wails killed 20): a Fissure step-out takes the free point nearest the stack centre.
-        if (lethal && (!fallback || (m_ktMidValid && std::hypot(x - m_ktStackX, y - m_ktStackY) < std::hypot(fallX - m_ktStackX, fallY - m_ktStackY))))
+        if ((lethal || (voidZone && !fallback)) &&
+            (!fallback || (m_ktMidValid && std::hypot(x - m_ktStackX, y - m_ktStackY) < std::hypot(fallX - m_ktStackX, fallY - m_ktStackY))))
         {
             fallback = true;
             fallX = x; fallY = y; fallZ = z;
@@ -4922,6 +4946,22 @@ bool PartyBotAI::UpdateSurvival()
                 p2 ? "Kel'Thuzad from 3:20, frost shield" : "Kel'Thuzad phase 1, shadow shield"))
             return true;
     }
+    // 36 Four Horsemen (user 2026-11-23: "make the consumables specific for horsemen too so no unneeded protection pots"): marks and
+    // Void Zones are shadow (the raid-wide damage); Meteor (split) and Righteous Fire are fire on the tanks at Thane / Mograine; no
+    // frost or nature. Tanks keep a Greater Fire Protection Potion shield, damage dealers a Greater Shadow Protection Potion shield
+    // (mana users below 40% mana: the mana potion rule below first), healers none in the fight (the shared 2 min potion cooldown is
+    // for Major Mana Potions). Everyone drinks the shadow one before the pull (QueueConsumes). The generic fire rule is off here.
+    bool const fhmPots = IsFhmPlan();
+    if (fhmPots && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF &&
+        !(me->GetPowerType() == POWER_MANA && me->GetMaxPower(POWER_MANA) && me->GetPowerPercent(POWER_MANA) < 40.0f))
+    {
+        if (m_role == ROLE_TANK && !me->HasAura(PB_SPELL_FIRE_PROTECTION) &&
+            UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "Four Horsemen tank, fire shield (Righteous Fire, Meteor)"))
+            return true;
+        if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && !me->HasAura(PB_SPELL_SHADOW_PROTECTION) &&
+            UseSupplyItem(PB_ITEM_SHADOW_PROTECTION, "Four Horsemen, shadow shield (marks, Void Zone)"))
+            return true;
+    }
     bool const twinsWarlock = IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me));
     if (twinsWarlock && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_SHADOW_PROTECTION) &&
         UseSupplyItem(PB_ITEM_SHADOW_PROTECTION, "Twins warlock tank, shadow shield"))
@@ -4931,7 +4971,7 @@ bool PartyBotAI::UpdateSurvival()
     // fix56 (test 09:27: 39 Greater Fire Protection Potions at 2:00 and 5 more in phase 2 on Kel'Thuzad, no fire damage in the fight;
     // each one blocked the shared 2 min potion cooldown for the mana / frost potions): never on the KT plan (its own rule above).
     if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && !manaKeepsPotion &&
-        !twinsWarlock && !IsKtPlan() && HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
+        !twinsWarlock && !IsKtPlan() && !fhmPots && HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
         UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
         return true;
@@ -5257,6 +5297,9 @@ void PartyBotAI::QueueConsumes(char const* why)
             m_consumeQueue.push_back(PB_ITEM_SHADOW_PROTECTION);
         m_consumeQueue.push_back(PB_ITEM_FROST_PROTECTION);
     }
+    // 36 Four Horsemen: Greater Shadow Protection Potion before the pull (marks, Void Zones), at Get in position.
+    if (IsFhmPlan() && !bossGo)
+        m_consumeQueue.push_back(PB_ITEM_SHADOW_PROTECTION);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -7218,6 +7261,10 @@ bool PartyBotAI::UpdateCombatRebirth()
                 }
         if (!pFar)
             return false;
+        // 36 Four Horsemen (try 17:54: a druid walked 145 yd across the room for a dead tank, through other corners' marks): no
+        // Rebirth walk on this plan (a dead tank in Rebirth range is still taken).
+        if (IsFhmPlan())
+            return false;
         {
             std::lock_guard<std::mutex> lock(s_rebirthMutex);
             auto const claim = s_rebirthClaims.find(pFar->GetObjectGuid());
@@ -7544,6 +7591,8 @@ Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
             return pTotem;
     if (Unit* pAdd = GetNefAddTarget(reason)) // 2026-11-18 sides plans: drakes by victim (MT, healers, rest)
         return pAdd;
+    if (Unit* pHorseman = GetFhmTarget(reason)) // 36 Four Horsemen: the Horseman of its corner
+        return pHorseman;
     return GetKillOrderTarget(reason); // 25
 }
 
@@ -7606,6 +7655,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
         return true;
     // 35 Kel'Thuzad: soldiers (melee, tanks), the phase 1 safe circle, the clean MT, damage dealers until he is on the middle.
     if (IsKtForbidden(pTarget))
+        return true;
+    // 36 Four Horsemen: only the Horseman of its own corner (melee: not Zeliek), never a spirit or a Void Zone.
+    if (IsFhmForbidden(pTarget))
         return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
@@ -9421,6 +9473,9 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
     // Raids: the pet is sent only at a world boss that is on a tank (never at whelps / trash); 25: the boss
     // profile's "pets on" sends it at the master's target (adds).
     // 2026-11-19 Twin Emperors (user brief: "pets passive; hunter pets only on a Mutated bug").
+    // 36 Four Horsemen: never at another corner's Horseman, never at Zeliek (Holy Wrath jumps 10 yd through a pet beside his tank).
+    if (IsFhmPlan() && (IsFhmForbidden(pVictim) || (pVictim->GetTypeId() == TYPEID_UNIT && pVictim->GetEntry() == 16063 /* Zeliek */)))
+        return;
     if (IsTwinsPlan() && !(me->GetClass() == CLASS_HUNTER && pVictim->HasAura(802 /* Mutate Bug */) &&
         pVictim->GetTypeId() == TYPEID_UNIT && (pVictim->GetEntry() == 15316 || pVictim->GetEntry() == 15317)))
         return;
@@ -9497,6 +9552,10 @@ bool PartyBotAI::IsSafeStepBackSpot(Unit const* pVictim, float x, float y, float
         // 2026-11-19 23:4x (Twins test 23:41: every Blizzard / Explode Bug step-out found "no safe spot": ~110 neutral bugs in the
         // room counted as enemies about to be pulled): a neutral creature does not attack by itself; it never blocks a step.
         if (!pEnemy->IsHostileTo(me) && !pEnemy->IsInCombat())
+            continue;
+        // 36 Four Horsemen (try 17:18: "in Void Zone, no safe spot to step out to, stays" x13, the Blaumeux tank and 10 more died): the
+        // Void Zone, the spirits and the other corners' Horsemen are forbidden targets, not crowd control to keep clear of: no block.
+        if (pEnemy->GetTypeId() == TYPEID_UNIT && IsFhmForbidden(pEnemy))
             continue;
         float const distance = pEnemy->GetDistance(x, y, z);
         if (distance < PB_STEP_BACK_CC_CLEARANCE &&
@@ -10323,6 +10382,8 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                     problem("kelthuzad takes melee <yd> near <yd>");
             }
         }
+        else if (key == "fourhorsemen")
+            profile.extras.fhm = true; // 36: Four Horsemen rules (creature, mark and spot names are fixed in the code)
         else if (key == "hunterstep") // 34 (user 2026-11-22: "basic system behaviour that can be put on or off depending on the boss")
         {
             std::string value;
@@ -11029,6 +11090,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "sapphiron\n";
     if (ex.kt)
         file << "kelthuzad melee " << ex.ktMeleeYd << " near " << ex.ktNearYd << '\n';
+    if (ex.fhm)
+        file << "fourhorsemen\n";
     if (ex.hunterStep)
         file << "hunterstep on\n";
     if (!ex.roster.empty())
@@ -11678,7 +11741,8 @@ uint8 PartyBotAI::GetBossRotateStacks(ObjectGuid leaderGuid)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
     auto const itr = s_activeBoss.find(leaderGuid);
-    return itr == s_activeBoss.end() || !itr->second.tanksOnSpot ? 0 : itr->second.rotateStacks;
+    // 36 Four Horsemen: the rotate value is the corner mark limit (tanks move between corners, no tanks onspot).
+    return itr == s_activeBoss.end() || (!itr->second.tanksOnSpot && !itr->second.extras.fhm) ? 0 : itr->second.rotateStacks;
 }
 
 bool PartyBotAI::IsBossCapTopTank(ObjectGuid leaderGuid)
@@ -12440,7 +12504,7 @@ void PartyBotAI::RemoveOtherLevelFireTestItems(uint8 gearLevel)
     {
         std::set<uint32> items = GetFireTestItems(me->GetClass(), m_role, level);
         for (PartyBotGearSwap const swap : { PB_GEAR_SWAP_NR, PB_GEAR_SWAP_SR, PB_GEAR_SWAP_FROSTR, PB_GEAR_SWAP_4HM }) // 33: frostr, 4hm
-            for (uint32 itemId : GetResistTestItems(swap, me->GetClass(), m_role, level))
+            for (uint32 itemId : GetResistTestItems(swap, me->GetClass(), m_fhmFury ? ROLE_MELEE_DPS : m_role, level)) // 36: real role
                 items.insert(itemId);
         return items;
     };
@@ -12574,7 +12638,9 @@ std::string PartyBotAI::ApplyGearSwap(PartyBotGearSwap swap, bool testFill, uint
         for (auto const& piece : GetFireFill(me->GetClass(), m_role, gearLevel))
             fill(piece.itemId, piece.slot, piece.enchantId);
     // 30: the nature/shadow set of the role (gear level 3+).
-    std::vector<PartyBotSwapFill> const resistFill = resistSwap ? GetResistFill(swap, me->GetClass(), m_role, gearLevel, mainTank) :
+    // 36: a fury warrior tanking for the Four Horsemen plan still gets the fury warriors' 4hm tank set (gear is by its real role).
+    std::vector<PartyBotSwapFill> const resistFill = resistSwap ? GetResistFill(swap, me->GetClass(), m_fhmFury ? ROLE_MELEE_DPS : m_role,
+        gearLevel, mainTank) :
         std::vector<PartyBotSwapFill>();
     if (testFill && me->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
         for (auto const& piece : resistFill)
@@ -14068,6 +14134,9 @@ std::string PartyBotAI::GetRoleSpotName() const
         // 35 Kel'Thuzad: Stage, phase 1, the 5:20 move, phase 2 slots.
         if (m_planCache.kt)
             return GetKtSpotName();
+        // 36 Four Horsemen: stage, pull, rest, its corner's tank / group spot.
+        if (m_planCache.fhm)
+            return GetFhmSpotName();
         // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
         // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
         // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
@@ -14157,6 +14226,27 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
                 add("anchor_kthome");
                 add("mt");
             }
+        }
+        // 36 Four Horsemen: every spot it can use in the fight (corners rotate).
+        if (m_planCache.fhm)
+        {
+            add("stage");
+            add("rest");
+            for (char const* name : { "thane", "mograine", "zeliek", "blaumeux" })
+            {
+                std::string const n = name;
+                if (m_role == ROLE_TANK)
+                    add(n + "_tank");
+                else if (m_role == ROLE_MELEE_DPS)
+                {
+                    if (n != "zeliek") // melee skip Zeliek's corner
+                        add(n + "_tank");
+                }
+                else
+                    add(n + "_group");
+            }
+            if (m_role == ROLE_TANK)
+                add("pull");
         }
     }
     return names;
@@ -14600,16 +14690,33 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     float spacing = spot.yards > 0.0f ? spot.yards : PB_SPOT_CLOSE_SPACING;
     if (sapphParty && !sapphAir && m_sapphPhase == 1)
         spacing = PB_SAPPH_AIR_SPACING;
+    // 36 Four Horsemen: Holy Wrath jumps 10 yd (+ bodies) and doubles each jump: Zeliek's group stands 12 yd apart.
+    if (spot.name == "zeliek_group" && IsFhmPlan())
+        spacing = std::max(spacing, 12.0f);
+    // 36 Four Horsemen (try 18:10: places of blaumeux_group inside a Void Zone: "waits beside its spot" <-> walk to it, every second):
+    // a place within a Void Zone (3 yd + 2.5) is not used; the bots take the next free places.
+    std::list<Creature*> voidZones;
+    if (IsFhmPlan())
+        me->GetCreatureListWithEntryInGrid(voidZones, 16697 /* Void Zone */, 200.0f);
     uint32 valid = 0;
     for (uint32 slot = 0; slot < PB_SPOT_CLOSE_MAX_SLOTS; ++slot)
     {
         float dx, dy;
         GetHexSlotOffset(slot, spacing, dx, dy);
         float const px = spot.x + dx, py = spot.y + dy;
+        if (std::any_of(voidZones.begin(), voidZones.end(), [px, py](Creature const* pZone)
+            { return pZone->IsAlive() && std::hypot(px - pZone->GetPositionX(), py - pZone->GetPositionY()) < 5.5f; }))
+            continue;
         float const pz = me->GetMap()->GetHeight(px, py, spot.z + 3.0f);
         if (slot && (pz <= INVALID_HEIGHT || std::fabs(pz - spot.z) > PB_SPOT_FLOOR_TOLERANCE ||
             !me->GetMap()->isInLineOfSight(spot.x, spot.y, spot.z + 2.0f, px, py, pz + 2.0f)))
             continue;
+        // 36 Four Horsemen: with more than 7 bots the 2nd ring of Zeliek's group reached his tank (Holy Wrath jumps 10 yd): never a
+        // place within 13 yd of the zeliek tank spot.
+        if (spot.name == "zeliek_group" && IsFhmPlan())
+            if (PartyBotSpot const* pZeliekTank = FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "zeliek_tank"))
+                if (std::hypot(px - pZeliekTank->x, py - pZeliekTank->y) < 13.0f)
+                    continue;
         if (valid++ == index)
         {
             x = px;
@@ -14850,6 +14957,10 @@ bool PartyBotAI::UpdateSpotGrab()
                 }
     }
 
+    // 36 Four Horsemen (user 2026-11-23: tank dragging only at the pull, never during the fight; try 17:34:12: Thane's tank left his
+    // corner to grab Zeliek 137 yd away): no run-out grab on this plan (the corner hand-off and rescue taunts stay).
+    if (m_grabBossGuid.IsEmpty() && IsFhmPlan())
+        return false;
     if (m_grabBossGuid.IsEmpty())
     {
         uint8 const mySlot = GetSlotOf(slots, me);
@@ -15371,6 +15482,9 @@ bool PartyBotAI::UpdateThreatCap()
         if (Creature* pVictim = me->GetVictim() ? me->GetVictim()->ToCreature() : nullptr)
             if (pVictim->IsAlive() && (pVictim->GetEntry() == m_planCache.twinsMelee || pVictim->GetEntry() == m_planCache.twinsCaster))
                 pBoss = pVictim;
+    // 36 Four Horsemen: the cap is on the Horseman of its corner (none while it rests or walks to rest).
+    if (IsFhmPlan())
+        pBoss = GetFhmHorseman(m_fhmCorner);
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
     {
         m_aggroRunToMt = false;
@@ -15808,7 +15922,9 @@ bool PartyBotAI::UpdateOffTankDelay()
 // is bombed (Burning Adrenaline): then the off-tanks build all they can to take over when he dies.
 bool PartyBotAI::UpdateOffTankThreatHold()
 {
-    if (m_role != ROLE_TANK)
+    // 36 Four Horsemen (try 18:27: all 4 on the puller; Thane's corner tank "holds back on Thane (threat 0 = 0% of Uwagunile's)",
+    // never hit or taunted him; the puller died at 13 s): every tank has its own Horseman here, no off-tank hold.
+    if (m_role != ROLE_TANK || IsFhmPlan())
         return false;
     Unit* pBoss = !m_otThreatHoldGuid.IsEmpty() ? me->GetMap()->GetUnit(m_otThreatHoldGuid) : me->GetVictim();
     // 34 Sapphiron try 2 fix 1 (23:28:20: the off-tanks started the moment he reached spot mt, the MT had 26 threat; 4 Shield Slams
@@ -17885,6 +18001,9 @@ void PartyBotAI::UpdateBackupTakeover()
 // PB_HIDE_TAUNT_MARGIN_S, or being cast. Once a second, tanks onspot, boss held by a tank.
 bool PartyBotAI::UpdateTankRotation()
 {
+    // 36 Four Horsemen: the same rotation job over 4 corners (a resting tank takes a corner at the holder's limit).
+    if (IsFhmPlan())
+        return UpdateFhmTankRotation();
     if (m_role != ROLE_TANK || !me->IsAlive() || !me->IsInCombat() || !m_holdPosition || m_roleSpotName.empty() || m_hiding ||
         WaitsForMtSpot() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
         return false;
@@ -29629,6 +29748,928 @@ bool PartyBotAI::UpdateKtHealerDamage()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: healer damage: wand on %s (%s)", me->GetName(), GetLogName(pTarget).c_str(), reason);
         }
         return true;
+    }
+    return false;
+}
+
+// ===================================================================================================================================
+// 36 Four Horsemen (plan line fourhorsemen; tactic V1 "everyone rotates", plan approved by the user 2026-11-23; facts: PROJECT_STATE
+// "4HM FACT SHEET" + "4HM RESEARCH CHECK"). Each Horseman is held on his own corner (spot <name>_tank). Healers and ranged of the
+// group on that corner stand on <name>_group, melee on <name>_tank (Zeliek: melee wait on zeliek_group and leave him alone: Holy
+// Wrath jumps 10 yd and doubles each jump). Marks every 12 s (first 20 s after the pull) stack for 75 s. Every bot leaves a corner
+// at the plan's rotate value (3) of that Horseman's mark and walks clockwise to the next living corner whose mark it carries none of
+// (none: spot rest, out of every mark). Healers start staggered (first corner: 1 / 2 / 3 marks by healer number) so a corner keeps 2
+// of its 3 healers while groups walk. 8 tanks (fury warriors tank while the plan is on): the first 4 in slot order hold the corners,
+// the others wait on rest; at the holder's 2nd mark a clean resting tank walks in and taunts after the 3rd, the holder then rests
+// (UpdateFhmTankRotation, called by UpdateTankRotation).
+// Pull (user 2026-11-23: tank dragging allowed only at the pull, only to the tank's own saved corner spot, never in the fight): B-Go
+// sends the 4 corner tanks to spot pull (StartFhmPull); the Horsemen come to them, each taunts its own and walks him to its corner;
+// everyone else waits on spot stage until the pull timer ends.
+// ===================================================================================================================================
+#define PB_FHM_MAP 533
+#define PB_FHM_DATA 8                 // TYPE_FOUR_HORSEMEN (naxxramas.h): IN_PROGRESS 1, SPECIAL 4 (a Horseman died), DONE 3, FAIL 2
+#define PB_FHM_VOID_ZONE 16697        // Blaumeux's Void Zone: Consumption 28865 every 1 s within 3 yd, 90 s, drifts slowly
+#define PB_FHM_VOID_RADIUS 3.0f
+#define PB_FHM_SEARCH 180.0f        // the 4 corners are at most 159 yd apart
+#define PB_FHM_ZELIEK 2
+#define PB_FHM_DEFAULT_ROTATE 3
+#define PB_FHM_HEAL_THREAT_STEP 300.0f  // one heal's threat share on each of 4 Horsemen (0.5 x ~2.4k / 4)
+#define PB_FHM_HEAL_THREAT_PCT 0.9f     // a healer stays below 90% of the threat of the tank a Horseman hits
+#define PB_FHM_HEAL_EMERGENCY_PCT 25.0f // a tank below this is healed anyway
+#define PB_FHM_PULL_VALID_MS 25000     // a B-Go without a fight this long after it is over (corner tanks stay on stage)
+#define PB_FHM_GRAB_LEAD 1.1f          // a corner tank walks its Horseman away only with this lead over everyone else's threat
+#define PB_FHM_PULL_GRAB_MS 18000      // after B-Go: the corner tanks grab and walk; no take-over from a tank before this
+#define PB_FHM_TRANSIT_YD 25.0f         // farther than this from its new place: walking between corners (no casts)
+#define PB_FHM_REACH_WAIT_MS 1500       // a corner tank out of its Horseman's reach this long steps up to him
+#define PB_FHM_PULL_REACH_WAIT_MS 500   // .. at the pull (he is on the puller)
+struct FhmHorseman { uint32 entry; uint32 spirit; uint32 mark; float range; char const* name; };
+static FhmHorseman const s_fhmHorsemen[4] = {
+    { 16064, 16778, 28832, 65.0f, "thane" },     // Meteor: 20 yd, split between the players within 8 yd of its target
+    { 16062, 16775, 28834, 70.0f, "mograine" },  // Righteous Fire on his tank's hits
+    { 16063, 16777, 28835, 70.0f, "zeliek" },    // Holy Wrath: 35 yd, jumps 10 yd, doubles each jump
+    { 16065, 16776, 28833, 65.0f, "blaumeux" },  // Void Zone under a random player within 45 yd
+};
+struct FhmState
+{
+    uint32 pullMs = 0;                            // B-Go pressed (StartFhmPull); gone when the fight ends
+    ObjectGuid claims[4];                         // corner -> the tank walking in to take it over
+    uint32 auditMs = 0;                           // last raid-wide summary line
+    uint32 alarmMs = 0;                           // last "on a non-tank" line
+};
+static std::mutex s_fhmMutex;
+static std::map<ObjectGuid, FhmState> s_fhm;      // by leader
+
+static int8 FhmIndexOf(uint32 entry)
+{
+    for (int8 i = 0; i < 4; ++i)
+        if (s_fhmHorsemen[i].entry == entry)
+            return i;
+    return -1;
+}
+
+static bool IsFhmFightOn(Player* pPlayer)
+{
+    InstanceData* pData = pPlayer->GetMap()->GetInstanceData();
+    uint32 const state = pData ? pData->GetData(PB_FHM_DATA) : 0;
+    return state == 1 /* IN_PROGRESS */ || state == 4 /* SPECIAL: one died, the others fight on */;
+}
+
+// The corners in clockwise order seen from above (north up), from the saved tank spots. False: a tank spot is not saved.
+static bool GetFhmOrder(std::vector<PartyBotSpot> const& spots, int8 order[4])
+{
+    float x[4], y[4], cx = 0.0f, cy = 0.0f;
+    for (int8 i = 0; i < 4; ++i)
+    {
+        PartyBotSpot const* pSpot = FindSpot(spots, (std::string(s_fhmHorsemen[i].name) + "_tank").c_str());
+        if (!pSpot)
+            return false;
+        x[i] = pSpot->x;
+        y[i] = pSpot->y;
+        cx += x[i] / 4.0f;
+        cy += y[i] / 4.0f;
+    }
+    std::vector<std::pair<float, int8>> bearing;
+    for (int8 i = 0; i < 4; ++i)
+        bearing.push_back({ std::atan2(-(y[i] - cy), x[i] - cx), i }); // compass bearing (x = north, -y = east): clockwise = rising
+    std::sort(bearing.begin(), bearing.end());
+    for (int8 i = 0; i < 4; ++i)
+        order[i] = bearing[i].second;
+    return true;
+}
+
+static uint8 GetFhmStacksOf(Unit const* pUnit, int8 corner)
+{
+    if (!pUnit || corner < 0 || corner > 3)
+        return 0;
+    SpellAuraHolder const* pHolder = pUnit->GetSpellAuraHolder(s_fhmHorsemen[corner].mark);
+    return pHolder ? uint8(pHolder->GetStackAmount()) : 0;
+}
+
+bool PartyBotAI::IsFhmPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid) || me->GetMapId() != PB_FHM_MAP)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.fhm;
+}
+
+void PartyBotAI::ClearFhmPull(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_fhmMutex);
+    s_fhm.erase(leaderGuid);
+}
+
+void PartyBotAI::StartFhmPull(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_fhmMutex);
+    FhmState& state = s_fhm[leaderGuid];
+    state = FhmState();
+    state.pullMs = WorldTimer::getMSTime();
+    if (!state.pullMs)
+        state.pullMs = 1;
+}
+
+Creature* PartyBotAI::GetFhmHorseman(int8 corner) const
+{
+    if (corner < 0 || corner > 3)
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (!m_fhmGuidMs || WorldTimer::getMSTimeDiff(m_fhmGuidMs, now) >= 2000)
+    {
+        m_fhmGuidMs = now ? now : 1;
+        for (int8 i = 0; i < 4; ++i)
+        {
+            Creature* pFound = me->FindNearestCreature(s_fhmHorsemen[i].entry, PB_FHM_SEARCH, true);
+            m_fhmGuid[i] = pFound ? pFound->GetObjectGuid() : ObjectGuid();
+        }
+    }
+    Creature* pHorseman = m_fhmGuid[corner].IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_fhmGuid[corner]);
+    return pHorseman && pHorseman->IsAlive() ? pHorseman : nullptr;
+}
+
+uint8 PartyBotAI::GetFhmStacks(int8 corner) const
+{
+    return GetFhmStacksOf(me, corner);
+}
+
+// 2026-11-23 (user: "make the group organizing as well so shamans and imp buff affects important players"): the corner groups,
+// class-balanced and the same in every bot and in the raid party layout (PlayerBotMgr ApplyFhmParties: corner k = raid groups
+// 2k+1 and 2k+2). Healers in class order (shamans, priests, druids) each to the corner with the fewest healers (then the fewest of
+// its class); damage dealers (warlocks, hunters, mages, rogues, others) to the corner with the fewest damage dealers (then the
+// fewest of its class); melee never to Zeliek's corner (Holy Wrath jumps through them).
+std::map<ObjectGuid, std::pair<int8, uint8>> PartyBotAI::GetFhmGroupPlan(Group* pGroup, ObjectGuid leaderGuid)
+{
+    std::map<ObjectGuid, std::pair<int8, uint8>> plan;
+    if (!pGroup)
+        return plan;
+    static uint8 const healerOrder[] = { CLASS_SHAMAN, CLASS_PRIEST, CLASS_DRUID, CLASS_PALADIN };
+    static uint8 const dpsOrder[] = { CLASS_WARLOCK, CLASS_HUNTER, CLASS_MAGE, CLASS_ROGUE, CLASS_WARRIOR, CLASS_DRUID, CLASS_SHAMAN,
+        CLASS_PRIEST, CLASS_PALADIN };
+    auto const rankOf = [](uint8 const* order, size_t n, uint8 cls) { for (size_t i = 0; i < n; ++i) if (order[i] == cls) return uint32(i); return uint32(n); };
+    struct Entry { ObjectGuid guid; bool healer; bool melee; uint8 cls; uint32 rank; uint32 number; };
+    std::vector<Entry> entries;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        PartyBotAI const* pAI = pMember ? dynamic_cast<PartyBotAI const*>(pMember->AI()) : nullptr;
+        if (!pAI || pAI->GetLeaderGuid() != leaderGuid || pAI->GetRole() == ROLE_TANK || pAI->GetRole() == ROLE_INVALID)
+            continue;
+        bool const healer = pAI->GetRole() == ROLE_HEALER;
+        uint8 const cls = pMember->GetClass();
+        entries.push_back({ pMember->GetObjectGuid(), healer, pAI->GetRole() == ROLE_MELEE_DPS, cls,
+            healer ? rankOf(healerOrder, 4, cls) : rankOf(dpsOrder, 9, cls), pAI->GetClassNumber() });
+    }
+    std::sort(entries.begin(), entries.end(), [](Entry const& a, Entry const& b)
+    {
+        if (a.healer != b.healer)
+            return a.healer;
+        if (a.rank != b.rank)
+            return a.rank < b.rank;
+        return a.number < b.number;
+    });
+    uint32 count[2][4] = {};                 // [healer][corner]
+    std::map<uint8, uint32> classCount[4];   // per corner
+    for (Entry const& e : entries)
+    {
+        int8 best = -1;
+        for (int8 c = 0; c < 4; ++c)
+        {
+            if (e.melee && c == 2 /* Zeliek */)
+                continue;
+            if (best < 0 || count[e.healer][c] < count[e.healer][best] ||
+                (count[e.healer][c] == count[e.healer][best] && classCount[c][e.cls] < classCount[best][e.cls]))
+                best = c;
+        }
+        plan[e.guid] = { best, uint8(count[e.healer][best]) }; // its place among the healers / damage dealers of the corner
+        ++count[e.healer][best];
+        ++classCount[best][e.cls];
+    }
+    return plan;
+}
+
+// First corner: tanks = the first 4 living tanks in slot order (MT, OT1, OT2, OT3) hold Thane, Mograine, Zeliek, Blaumeux; the
+// others rest. Healers and damage dealers: their corner group (GetFhmGroupPlan).
+int8 PartyBotAI::GetFhmStartCorner() const
+{
+    if (m_role == ROLE_TANK)
+    {
+        PartyBotTankSlotMap const& slots = GetTankSlots();
+        uint8 const mine = GetSlotOf(slots, me);
+        if (mine == PB_TANK_SLOT_NONE)
+            return -1;
+        int8 rank = 0;
+        for (auto const& itr : slots)
+            if (itr.first != me->GetObjectGuid() && itr.second < mine)
+                if (Player const* pTank = ObjectAccessor::FindPlayer(itr.first))
+                    if (pTank->IsAlive() && pTank->IsInMap(me))
+                        ++rank;
+        return rank < 4 ? rank : -1;
+    }
+    std::map<ObjectGuid, std::pair<int8, uint8>> const plan = GetFhmGroupPlan(me->GetGroup(), m_leaderGuid);
+    auto const itr = plan.find(me->GetObjectGuid());
+    return itr == plan.end() ? int8(0) : itr->second.first;
+}
+
+uint8 PartyBotAI::GetFhmFirstLeave() const
+{
+    uint8 limit = GetBossRotateStacks(m_leaderGuid);
+    if (!limit)
+        limit = PB_FHM_DEFAULT_ROTATE;
+    if (m_role == ROLE_TANK)
+        return limit;
+    // The healers and the damage dealers of a corner group leave their first corner after 1, 2, 3 marks (by their place): a corner
+    // keeps about 2/3 of its people while the others walk. Try 1 (Loxe 17:19:13, 8.8-12.5k): when a whole group walked, Thane's
+    // Meteor (split within 8 yd) hit his tank alone.
+    std::map<ObjectGuid, std::pair<int8, uint8>> const plan = GetFhmGroupPlan(me->GetGroup(), m_leaderGuid);
+    auto const itr = plan.find(me->GetObjectGuid());
+    return itr == plan.end() ? limit : std::min<uint8>(limit, uint8(itr->second.second % limit) + 1);
+}
+
+bool PartyBotAI::IsFhmHolder() const
+{
+    if (m_role != ROLE_TANK || m_fhmCorner < 0)
+        return false;
+    Creature const* pHorseman = GetFhmHorseman(m_fhmCorner);
+    return pHorseman && pHorseman->GetVictim() == me;
+}
+
+std::string PartyBotAI::GetFhmSpotName() const
+{
+    if (!m_fhmStarted)
+    {
+        if (m_role == ROLE_TANK)
+        {
+            bool pulled = false;
+            {
+                std::lock_guard<std::mutex> lock(s_fhmMutex);
+                auto const itr = s_fhm.find(m_leaderGuid);
+                // Try 18:18-18:21 (bots removed after a pull, a new raid added: its corner tanks walked to spot pull at Get in
+                // position and pulled): a B-Go counts only while the fight is on or within PB_FHM_PULL_VALID_MS of it.
+                pulled = itr != s_fhm.end() && itr->second.pullMs &&
+                    (IsFhmFightOn(me) || WorldTimer::getMSTimeDiff(itr->second.pullMs, WorldTimer::getMSTime()) < PB_FHM_PULL_VALID_MS);
+            }
+            int8 const start = m_fhmStart >= -1 ? m_fhmStart : GetFhmStartCorner();
+            if (start >= 0 && (pulled || IsFhmFightOn(me)))
+                return "pull";
+        }
+        return "stage";
+    }
+    if (m_fhmCorner < 0)
+        return "rest";
+    std::string const name = s_fhmHorsemen[m_fhmCorner].name;
+    if (m_role == ROLE_TANK)
+        return !m_fhmGrabbed && !m_fhmIncoming ? "pull" : name + "_tank";
+    if (m_role == ROLE_MELEE_DPS && m_fhmCorner != PB_FHM_ZELIEK)
+        return name + "_tank";
+    return name + "_group";
+}
+
+bool PartyBotAI::IsFhmForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || !IsFhmPlan())
+        return false;
+    uint32 const entry = pTarget->GetEntry();
+    if (entry == PB_FHM_VOID_ZONE)
+        return true;
+    for (FhmHorseman const& horseman : s_fhmHorsemen)
+        if (entry == horseman.spirit)
+            return true; // a dead Horseman's spirit: rooted, only marks
+    int8 const index = FhmIndexOf(entry);
+    if (index < 0)
+        return false;
+    if (index != m_fhmCorner)
+        return true; // only the Horseman of its own corner (resting / waiting: none)
+    return m_role == ROLE_MELEE_DPS && index == PB_FHM_ZELIEK; // Holy Wrath would jump through the melee
+}
+
+Unit* PartyBotAI::GetFhmTarget(char const*& reason) const
+{
+    if (m_fhmCorner < 0 || !IsFhmPlan())
+        return nullptr;
+    Creature* pHorseman = GetFhmHorseman(m_fhmCorner);
+    if (!pHorseman || !pHorseman->IsInCombat() || IsFhmForbidden(pHorseman))
+        return nullptr;
+    reason = "Four Horsemen: its corner";
+    return pHorseman;
+}
+
+void PartyBotAI::AddFhmDangers(std::vector<PartyBotGroundDanger>& dangers) const
+{
+    if (!IsFhmPlan())
+        return;
+    std::list<Creature*> zones;
+    me->GetCreatureListWithEntryInGrid(zones, PB_FHM_VOID_ZONE, PB_FIRE_SEARCH_RANGE);
+    for (Creature* pZone : zones)
+        if (pZone->IsAlive())
+            dangers.push_back({ pZone->GetPositionX(), pZone->GetPositionY(), pZone->GetPositionZ(), PB_FHM_VOID_RADIUS + 1.0f, 90000,
+                "Void Zone", false });
+}
+
+// Spots step: every rule the corners need (marks 65 / 70 yd measured from his tank spot, +3 yd for the bodies).
+std::string PartyBotAI::CheckFhmSpots(std::vector<PartyBotSpot> const& spots, Map const* pMap)
+{
+    std::string problems;
+    auto const add = [&problems](std::string const& text) { problems += (problems.empty() ? "" : "; ") + text; };
+    auto const dist = [](PartyBotSpot const* a, PartyBotSpot const* b)
+    {
+        return std::sqrt((a->x - b->x) * (a->x - b->x) + (a->y - b->y) * (a->y - b->y) + (a->z - b->z) * (a->z - b->z));
+    };
+    PartyBotSpot const* pTank[4];
+    PartyBotSpot const* pGroup[4];
+    for (int8 i = 0; i < 4; ++i)
+    {
+        pTank[i] = FindSpot(spots, (std::string(s_fhmHorsemen[i].name) + "_tank").c_str());
+        pGroup[i] = FindSpot(spots, (std::string(s_fhmHorsemen[i].name) + "_group").c_str());
+        if (!pTank[i] || !pGroup[i])
+            return ""; // not saved yet: the step lists the missing buttons
+    }
+    PartyBotSpot const* pRest = FindSpot(spots, "rest");
+    for (int8 i = 0; i < 4; ++i)
+    {
+        std::string const name = s_fhmHorsemen[i].name;
+        for (int8 j = 0; j < 4; ++j)
+        {
+            if (j == i)
+                continue;
+            float const need = s_fhmHorsemen[j].range + 3.0f;
+            if (j > i && dist(pTank[i], pTank[j]) < std::max(need, s_fhmHorsemen[i].range + 3.0f))
+                add(name + " tank and " + s_fhmHorsemen[j].name + " tank are " + std::to_string(int(dist(pTank[i], pTank[j]))) +
+                    " yd apart (need " + std::to_string(int(std::max(need, s_fhmHorsemen[i].range + 3.0f))) + ": marks)");
+            if (dist(pGroup[i], pTank[j]) < need)
+                add(name + " group is " + std::to_string(int(dist(pGroup[i], pTank[j]))) + " yd from " + s_fhmHorsemen[j].name +
+                    " tank (need " + std::to_string(int(need)) + ": his marks)");
+        }
+        float const toTank = dist(pGroup[i], pTank[i]);
+        if (toTank > 28.0f)
+            add(name + " group is " + std::to_string(int(toTank)) + " yd from its tank spot (max 28: spell range)");
+        if (i == 0 && toTank > 5.0f)
+            add("thane group must stand on the thane tank spot (" + std::to_string(int(toTank)) + " yd, max 5: Meteor is shared within 8 yd)");
+        if (i == PB_FHM_ZELIEK && pGroup[i]->style == PB_SPOT_SPREAD)
+            add("zeliek group was saved as Spread (fixed points 2-5 yd apart): set Style to plan and save it again (its bots stand 12 yd apart)");
+        if (i == PB_FHM_ZELIEK && toTank < 24.0f)
+            add("zeliek group is " + std::to_string(int(toTank)) + " yd from the zeliek tank spot (min 24: its bots stand 12 yd apart, "
+                "none within 12 of the tank: Holy Wrath jumps 10 yd)");
+        if (pMap && !pMap->isInLineOfSight(pGroup[i]->x, pGroup[i]->y, pGroup[i]->z + 2.0f, pTank[i]->x, pTank[i]->y, pTank[i]->z + 2.0f))
+            add(name + " group cannot see its tank spot");
+        if (pRest && dist(pRest, pTank[i]) < s_fhmHorsemen[i].range + 3.0f)
+            add("rest is " + std::to_string(int(dist(pRest, pTank[i]))) + " yd from " + name + " tank (need " +
+                std::to_string(int(s_fhmHorsemen[i].range + 3.0f)) + ": out of every mark)");
+    }
+    return problems;
+}
+
+// UpdateTankRotation for the Four Horsemen plan: the hand-off between a corner's holder and a resting tank. Once per 500 ms.
+bool PartyBotAI::UpdateFhmTankRotation()
+{
+    if (m_role != ROLE_TANK || !me->IsAlive() || !m_fhmStarted || !IsFhmFightOn(me))
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_rotateCheckMs && WorldTimer::getMSTimeDiff(m_rotateCheckMs, now) < 500)
+        return false;
+    m_rotateCheckMs = now ? now : 1;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    int8 order[4];
+    if (!GetFhmOrder(spots, order))
+        return false;
+    uint8 limit = GetBossRotateStacks(m_leaderGuid);
+    if (!limit)
+        limit = PB_FHM_DEFAULT_ROTATE;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    auto const releaseClaim = [this](int8 corner)
+    {
+        std::lock_guard<std::mutex> lock(s_fhmMutex);
+        ObjectGuid& claim = s_fhm[m_leaderGuid].claims[corner];
+        if (claim == me->GetObjectGuid())
+            claim.Clear();
+    };
+    auto const toRest = [&](char const* why)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: leaves %s (%u marks): %s -> rest", me->GetName(),
+            s_fhmHorsemen[m_fhmCorner].name, uint32(GetFhmStacks(m_fhmCorner)), why);
+        if (m_fhmIncoming)
+            releaseClaim(m_fhmCorner);
+        m_fhmLast = m_fhmCorner;
+        m_fhmCorner = -1;
+        m_fhmGrabbed = false;
+        m_fhmIncoming = false;
+    };
+    auto const taunt = [&](Creature* pHorseman, char const* why) -> bool
+    {
+        if (m_fhmTauntMs && WorldTimer::getMSTimeDiff(m_fhmTauntMs, now) < 1000)
+            return false;
+        Unit* pOld = pHorseman->GetVictim();
+        // Try 18:18:20 (Zeliek's tank grabbed him with Mocking Blow: 6 s fixate, 139 threat; he went back to the puller at 321):
+        // Taunt (threat set to the top) first, Mocking Blow only while Taunt is not ready.
+        std::vector<SpellEntry const*> taunts(m_spellListTaunt.begin(), m_spellListTaunt.end());
+        std::stable_sort(taunts.begin(), taunts.end(), [](SpellEntry const* a, SpellEntry const* b)
+            { return (a->SpellName[0] == "Taunt") > (b->SpellName[0] == "Taunt"); });
+        for (auto const& pSpell : taunts)
+            if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pHorseman, pSpell) && DoCastSpell(pHorseman, pSpell) == SPELL_CAST_OK)
+            {
+                m_fhmTauntMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: %s on %s off %s (%u marks) - %s", me->GetName(), pSpell->SpellName[0].c_str(),
+                    s_fhmHorsemen[m_fhmCorner].name, pOld ? pOld->GetName() : "nobody", uint32(GetFhmStacksOf(pOld, m_fhmCorner)), why);
+                return true;
+            }
+        return false;
+    };
+
+    Creature* pMine = m_fhmCorner >= 0 ? GetFhmHorseman(m_fhmCorner) : nullptr;
+    // Try 17:54 (a Void Zone on spot blaumeux_tank: relief tank Emod "waits beside its spot", shot his bow 13 times, never in Taunt
+    // reach; Blaumeux's tank reached 7 marks): a holding or incoming tank near its Horseman but out of his melee reach for
+    // PB_FHM_REACH_WAIT_MS steps up to him (melee reach, user-approved; he does not move: no drag), out of every ground danger.
+    // Try 18:27 (Thane 8.4 yd from his corner tank on spot pull, beyond the puller: no Taunt for 13 s): at the pull too (shorter wait).
+    bool const pullGrab = m_fhmCorner >= 0 && !m_fhmGrabbed && !m_fhmIncoming;
+    if (pMine && (m_fhmGrabbed || m_fhmIncoming || pullGrab) && pMine->IsInCombat() && !me->CanReachWithMeleeAutoAttack(pMine) &&
+        me->GetDistance(pMine, SizeFactor::None) < 35.0f && !me->IsMoving())
+    {
+        if (!m_fhmOutReachMs)
+            m_fhmOutReachMs = now ? now : 1;
+        else if (WorldTimer::getMSTimeDiff(m_fhmOutReachMs, now) >= (pullGrab ? PB_FHM_PULL_REACH_WAIT_MS : PB_FHM_REACH_WAIT_MS))
+        {
+            std::vector<PartyBotGroundDanger> dangers;
+            CollectGroundDangers(dangers);
+            float const reach = std::max(1.0f, pMine->GetCombatReach() + me->GetCombatReach() - 1.0f);
+            float const base = pMine->GetAngle(me);
+            for (float offset : { 0.0f, 0.6f, -0.6f, 1.2f, -1.2f, 1.8f, -1.8f, 2.6f, -2.6f })
+            {
+                float x = pMine->GetPositionX() + reach * std::cos(base + offset);
+                float y = pMine->GetPositionY() + reach * std::sin(base + offset);
+                float z = pMine->GetPositionZ();
+                me->UpdateAllowedPositionZ(x, y, z);
+                if (GetGroundDangerAt(dangers, x, y, z, PB_FIRE_SPOT_MARGIN) || !me->IsWithinLOS(x, y, z))
+                    continue;
+                // Review 2026-11-23: a plain move was undone by the hold-spot return (step up, walk back, step up ..): the point
+                // becomes its hold point, its spot name stays (its next spot change walks it on as before).
+                std::string const own = m_roleSpotName;
+                OrderHoldSpot(me->GetMapId(), x, y, z);
+                m_roleSpotName = own;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: out of %s's reach %.1f s: steps up to him (%.1f yd)", me->GetName(),
+                    s_fhmHorsemen[m_fhmCorner].name, WorldTimer::getMSTimeDiff(m_fhmOutReachMs, now) / 1000.0f,
+                    me->GetDistance(x, y, z, SizeFactor::None));
+                m_fhmOutReachMs = 0;
+                break;
+            }
+        }
+    }
+    else
+        m_fhmOutReachMs = 0;
+    // The corner tank at the pull: taunts its own Horseman, walks him to its corner once no other Horseman attacks it.
+    if (m_fhmCorner >= 0 && !m_fhmGrabbed && !m_fhmIncoming)
+    {
+        if (!pMine)
+        {
+            toRest("he is dead");
+            return false;
+        }
+        if (pMine->GetVictim() == me)
+        {
+            for (int8 i = 0; i < 4; ++i)
+                if (i != m_fhmCorner)
+                    if (Creature const* pOther = GetFhmHorseman(i))
+                        if (pOther->GetVictim() == me)
+                            return false; // the first one they saw: waits on spot pull until that one's tank took him
+            // A real hold before walking away (a Mocking Blow only fixates for 6 s): PB_FHM_GRAB_LEAD over everyone else's threat;
+            // until then it keeps hitting him where it stands and taunts again when Taunt is ready.
+            float const mine = pMine->GetThreatManager().getThreat(me);
+            float others = 0.0f;
+            for (auto const* pRef : pMine->GetThreatManager().getThreatList())
+                if (pRef->getTarget() && pRef->getTarget() != me)
+                    others = std::max(others, pRef->getThreat());
+            if (mine < others * PB_FHM_GRAB_LEAD)
+                return me->CanReachWithMeleeAutoAttack(pMine) && taunt(pMine, "pull: threat lead");
+            m_fhmGrabbed = true;
+            m_fhmLeaveAt = std::max<uint8>(m_fhmLeaveAt, limit);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: holds %s: walks him to spot %s_tank", me->GetName(),
+                s_fhmHorsemen[m_fhmCorner].name, s_fhmHorsemen[m_fhmCorner].name);
+            return false;
+        }
+        return me->CanReachWithMeleeAutoAttack(pMine) && taunt(pMine, "pull");
+    }
+    // The holder: rests once another tank took him at its limit; takes him back from a non-tank.
+    if (m_fhmCorner >= 0 && m_fhmGrabbed)
+    {
+        if (!pMine)
+        {
+            toRest("he is dead");
+            return false;
+        }
+        Unit* pVictim = pMine->GetVictim();
+        uint8 const stacks = GetFhmStacks(m_fhmCorner);
+        bool const victimTank = pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE;
+        // Review 2026-11-23: also before the limit when the tank he hits took this corner over (it out-threatened this one early):
+        // otherwise this one stayed "holding" on the corner and took a mark after the limit.
+        Player* pVictimPlayer = pVictim && pVictim != me ? pVictim->ToPlayer() : nullptr;
+        PartyBotAI const* pVictimAI = pVictimPlayer ? dynamic_cast<PartyBotAI const*>(pVictimPlayer->AI()) : nullptr;
+        bool const sameCorner = pVictimAI && pVictimAI->m_role == ROLE_TANK && pVictimAI->m_fhmCorner == m_fhmCorner;
+        if (pVictim != me && victimTank && (stacks >= limit || sameCorner))
+        {
+            toRest((std::string("taken over by ") + pVictim->GetName()).c_str());
+            return false;
+        }
+        if (pVictim && pVictim != me && !victimTank && me->CanReachWithMeleeAutoAttack(pMine))
+            return taunt(pMine, "takes him back from a non-tank");
+        return false;
+    }
+    // A tank walking in: taunts once the holder carries the limit (or he attacks no tank).
+    if (m_fhmCorner >= 0 && m_fhmIncoming)
+    {
+        if (!pMine)
+        {
+            toRest("he is dead");
+            return false;
+        }
+        Unit* pVictim = pMine->GetVictim();
+        if (pVictim == me)
+        {
+            releaseClaim(m_fhmCorner);
+            m_fhmIncoming = false;
+            m_fhmGrabbed = true;
+            m_fhmLeaveAt = limit;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: holds %s (taken over; %u marks of him)", me->GetName(),
+                s_fhmHorsemen[m_fhmCorner].name, uint32(GetFhmStacks(m_fhmCorner)));
+            return false;
+        }
+        bool const victimTank = pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE;
+        if ((!victimTank || GetFhmStacksOf(pVictim, m_fhmCorner) >= limit) && me->CanReachWithMeleeAutoAttack(pMine))
+            return taunt(pMine, victimTank ? "takes over at the limit" : "takes him from a non-tank");
+        return false;
+    }
+    // A resting tank: takes a corner whose holder has limit - 1 marks or more, or whose Horseman attacks no tank. Only a corner
+    // whose mark it carries none of; clockwise from the corner it left; one tank per corner.
+    int8 start = 0;
+    for (int8 i = 0; i < 4; ++i)
+        if (order[i] == m_fhmLast)
+            start = int8(i + 1);
+    for (int8 k = 0; k < 4; ++k)
+    {
+        int8 const corner = order[(start + k) % 4];
+        Creature* pHorseman = GetFhmHorseman(corner);
+        if (!pHorseman || !pHorseman->IsInCombat() || GetFhmStacks(corner))
+            continue;
+        Unit* pVictim = pHorseman->GetVictim();
+        Player* pVictimPlayer = pVictim ? pVictim->ToPlayer() : nullptr;
+        PartyBotAI const* pVictimAI = pVictimPlayer ? dynamic_cast<PartyBotAI const*>(pVictimPlayer->AI()) : nullptr;
+        bool const held = pVictimAI && pVictimAI->m_role == ROLE_TANK && pVictimAI->m_fhmCorner == corner;
+        if (held && GetFhmStacksOf(pVictim, corner) + 1 < limit)
+            continue;
+        // Try 18:04:20 (all 4 Horsemen on the puller for 4 s: the 4 resting tanks each walked in to "take over" a corner and raced its
+        // holder): in the first PB_FHM_PULL_GRAB_MS after B-Go a corner is taken over only from a non-tank.
+        if (!held && pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE)
+        {
+            uint32 pullMs = 0;
+            {
+                std::lock_guard<std::mutex> lock(s_fhmMutex);
+                auto const itr = s_fhm.find(m_leaderGuid);
+                pullMs = itr != s_fhm.end() ? itr->second.pullMs : 0;
+            }
+            if (pullMs && WorldTimer::getMSTimeDiff(pullMs, now) < PB_FHM_PULL_GRAB_MS)
+                continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_fhmMutex);
+            ObjectGuid& claim = s_fhm[m_leaderGuid].claims[corner];
+            if (!claim.IsEmpty() && claim != me->GetObjectGuid())
+            {
+                Player const* pClaimer = ObjectAccessor::FindPlayer(claim);
+                if (pClaimer && pClaimer->IsAlive() && pClaimer->IsInMap(me))
+                    continue;
+            }
+            claim = me->GetObjectGuid();
+        }
+        m_fhmCorner = corner;
+        m_fhmIncoming = true;
+        m_fhmGrabbed = false;
+        m_fhmLeaveAt = limit;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: walks in to take %s over from %s (%u marks)", me->GetName(),
+            s_fhmHorsemen[corner].name, pVictim ? pVictim->GetName() : "nobody", uint32(GetFhmStacksOf(pVictim, corner)));
+        return false;
+    }
+    return false;
+}
+
+// Review 2026-11-23: a tank that died gives up its corner job and its take-over claim when it gets up (Soulstone / Rebirth): it is a
+// resting tank again. Before, it still "held" a Horseman another tank had taken (marks over the limit). Dead bots never reach
+// UpdateFourHorsemen (UpdateAI stops early), so UpdateAI calls this on the first tick alive again; a dead claimer's claim is ignored.
+void PartyBotAI::OnFhmRevived()
+{
+    m_fhmRunTo = -1;
+    if (m_role != ROLE_TANK || m_fhmCorner < 0 || !IsFhmPlan())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(s_fhmMutex);
+        auto const itr = s_fhm.find(m_leaderGuid);
+        if (itr != s_fhm.end() && itr->second.claims[m_fhmCorner] == me->GetObjectGuid())
+            itr->second.claims[m_fhmCorner].Clear();
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: back alive: gives up corner %s, rests", me->GetName(), s_fhmHorsemen[m_fhmCorner].name);
+    m_fhmLast = m_fhmCorner;
+    m_fhmCorner = -1;
+    m_fhmGrabbed = false;
+    m_fhmIncoming = false;
+}
+
+bool PartyBotAI::UpdateFourHorsemen()
+{
+    bool const plan = IsFhmPlan();
+    // Fury warriors are 4 of the 8 tanks while the plan is on (gear 4hm puts their tank set on); damage dealers again after it.
+    // No talent change (the role command would re-talent them).
+    if (plan && !m_fhmFury && m_role == ROLE_MELEE_DPS && me->GetClass() == CLASS_WARRIOR && !me->IsInCombat())
+    {
+        m_role = ROLE_TANK;
+        m_fhmFury = true;
+        ResetSpellData();
+        PopulateSpellData();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: fury warrior tanks while the Four Horsemen plan is on", me->GetName());
+    }
+    else if (!plan && m_fhmFury && !me->IsInCombat())
+    {
+        m_role = ROLE_MELEE_DPS;
+        m_fhmFury = false;
+        ResetSpellData();
+        PopulateSpellData();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: plan off: melee damage dealer again", me->GetName());
+    }
+    if (!plan)
+    {
+        m_fhmCorner = -1;
+        m_fhmLast = -1;
+        m_fhmLeaveAt = 0;
+        m_fhmStarted = false;
+        m_fhmGrabbed = false;
+        m_fhmIncoming = false;
+        m_fhmStart = -2;
+        m_fhmRunTo = -1;
+        return false;
+    }
+    if (!me->IsAlive())
+    {
+        m_fhmRunTo = -1;
+        return false;
+    }
+    uint32 const now = WorldTimer::getMSTime();
+    // A healer / damage dealer a Horseman attacks runs to that Horseman's tank spot: his tank there taunts him back (no tank leaves
+    // its corner: user 2026-11-23, no tank drag in the fight). Tries 2 and 3: every wipe began with a Horseman loose on non-tanks
+    // (Zeliek summoned priest Agafu across the room), then Holy Wrath / marks / Meteor through the other corners. Checked every tick.
+    if (m_fhmRunTo >= 0)
+    {
+        Creature const* pChaser = GetFhmHorseman(m_fhmRunTo);
+        if (pChaser && pChaser->GetVictim() == me && IsFhmFightOn(me))
+            return true; // keeps running (no casts, no spot walk)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: %s no longer on it: back to its spot", me->GetName(), s_fhmHorsemen[m_fhmRunTo].name);
+        m_fhmRunTo = -1;
+        m_roleSpotName.clear();
+        m_fhmSyncMs = 0;
+    }
+    if (m_fhmSyncMs && WorldTimer::getMSTimeDiff(m_fhmSyncMs, now) < 500)
+        return false;
+    m_fhmSyncMs = now ? now : 1;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    int8 order[4];
+    if (!GetFhmOrder(spots, order))
+        return false; // tank spots not saved: the Spots step names them
+    if (m_role != ROLE_TANK && IsFhmFightOn(me))
+        for (int8 i = 0; i < 4; ++i)
+            if (Creature const* pChaser = GetFhmHorseman(i))
+                if (pChaser->GetVictim() == me)
+                    if (PartyBotSpot const* pTankSpot = FindSpot(spots, (std::string(s_fhmHorsemen[i].name) + "_tank").c_str()))
+                    {
+                        m_fhmRunTo = i;
+                        if (me->IsNonMeleeSpellCasted(false))
+                            me->InterruptNonMeleeSpells(false);
+                        me->GetMotionMaster()->MovePoint(0, pTankSpot->x, pTankSpot->y, pTankSpot->z,
+                            PathMoveFlags(pTankSpot->x, pTankSpot->y, pTankSpot->z));
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] LOOSE %s on %s: it runs to spot %s_tank (%.0f yd) for his tank",
+                            s_fhmHorsemen[i].name, me->GetName(), s_fhmHorsemen[i].name,
+                            me->GetDistance(pTankSpot->x, pTankSpot->y, pTankSpot->z, SizeFactor::None));
+                        return true;
+                    }
+    uint8 limit = GetBossRotateStacks(m_leaderGuid);
+    if (!limit)
+        limit = PB_FHM_DEFAULT_ROTATE;
+    bool const fight = IsFhmFightOn(me);
+    if (!fight && m_fhmStarted)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: fight over: rotation reset", me->GetName());
+        std::lock_guard<std::mutex> lock(s_fhmMutex);
+        s_fhm.erase(m_leaderGuid);
+    }
+    if (!fight)
+    {
+        m_fhmCorner = -1;
+        m_fhmLast = -1;
+        m_fhmLeaveAt = 0;
+        m_fhmStarted = false;
+        m_fhmGrabbed = false;
+        m_fhmIncoming = false;
+        m_fhmStart = -2;
+        m_fhmRunTo = -1;
+    }
+    else if (!m_fhmStarted)
+    {
+        if (m_fhmStart == -2)
+            m_fhmStart = GetFhmStartCorner();
+        bool const cornerTank = m_role == ROLE_TANK && m_fhmStart >= 0;
+        if (cornerTank || !IsPullWaiting())
+        {
+            m_fhmStarted = true;
+            m_fhmCorner = m_role == ROLE_TANK && !cornerTank ? int8(-1) : m_fhmStart;
+            m_fhmLeaveAt = GetFhmFirstLeave();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: starts %s%s (leaves after %u marks)", me->GetName(),
+                m_fhmCorner < 0 ? "on rest" : "on corner ", m_fhmCorner < 0 ? "" : s_fhmHorsemen[m_fhmCorner].name, uint32(m_fhmLeaveAt));
+        }
+    }
+    else if (m_role != ROLE_TANK)
+    {
+        // Healers and damage dealers: leave at the limit (or when he died) for the next living corner clockwise whose mark they carry
+        // at most limit - 2 of, else rest.
+        auto const nextClean = [&](int8 from) -> int8
+        {
+            int8 start = 0;
+            for (int8 i = 0; i < 4; ++i)
+                if (order[i] == from)
+                    start = int8(i + 1);
+            for (int8 k = 0; k < 4; ++k)
+            {
+                int8 const corner = order[(start + k) % 4];
+                if (m_role == ROLE_MELEE_DPS && corner == PB_FHM_ZELIEK)
+                    continue; // melee leave Zeliek alone (Holy Wrath jumps through them): 3 corners, a lap still > 75 s
+                // At most limit - 2 old marks of him (it still takes 2+ there and leaves at the limit): the raid waiting on stage
+                // beside Thane's corner gets 1 Thane mark at the 20 s mark.
+                if (GetFhmHorseman(corner) && GetFhmStacks(corner) + 2 <= limit)
+                    return corner;
+            }
+            return -1;
+        };
+        if (m_fhmCorner >= 0)
+        {
+            uint8 const stacks = GetFhmStacks(m_fhmCorner);
+            bool const dead = !GetFhmHorseman(m_fhmCorner);
+            if (dead || stacks >= m_fhmLeaveAt)
+            {
+                int8 const next = nextClean(m_fhmCorner);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: leaves %s (%u marks%s) -> %s", me->GetName(), s_fhmHorsemen[m_fhmCorner].name,
+                    uint32(stacks), dead ? ", he is dead" : "", next < 0 ? "rest" : s_fhmHorsemen[next].name);
+                m_fhmLast = m_fhmCorner;
+                m_fhmCorner = next;
+                m_fhmLeaveAt = limit;
+            }
+        }
+        else
+        {
+            int8 const next = nextClean(m_fhmLast);
+            if (next >= 0)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: rest -> %s (clean of his mark)", me->GetName(), s_fhmHorsemen[next].name);
+                m_fhmCorner = next;
+                m_fhmLeaveAt = limit;
+            }
+        }
+    }
+
+    // Acceptance line: a mark over the limit (any Horseman).
+    if (fight && (!m_fhmOverLogMs || WorldTimer::getMSTimeDiff(m_fhmOverLogMs, now) >= 11000))
+        for (int8 i = 0; i < 4; ++i)
+            if (GetFhmStacks(i) > limit)
+            {
+                m_fhmOverLogMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] OVER: %s carries %u marks of %s (limit %u), on %s", me->GetName(),
+                    uint32(GetFhmStacks(i)), s_fhmHorsemen[i].name, uint32(limit), m_fhmCorner < 0 ? "rest" : s_fhmHorsemen[m_fhmCorner].name);
+                break;
+            }
+
+    // Raid-wide lines (one bot): a Horseman on a non-tank at once, a summary every 12 s.
+    if (fight && IsKtLogger())
+    {
+        bool alarm = false, summary = false;
+        {
+            std::lock_guard<std::mutex> lock(s_fhmMutex);
+            FhmState& state = s_fhm[m_leaderGuid];
+            summary = !state.auditMs || WorldTimer::getMSTimeDiff(state.auditMs, now) >= 12000;
+            if (summary)
+                state.auditMs = now ? now : 1;
+            alarm = !state.alarmMs || WorldTimer::getMSTimeDiff(state.alarmMs, now) >= 2000;
+        }
+        PartyBotTankSlotMap const& slots = GetTankSlots();
+        std::string text;
+        bool loose = false;
+        for (int8 i = 0; i < 4; ++i)
+        {
+            Creature* pHorseman = GetFhmHorseman(i);
+            if (!pHorseman)
+            {
+                text += std::string(text.empty() ? "" : " | ") + s_fhmHorsemen[i].name + " dead";
+                continue;
+            }
+            Unit* pVictim = pHorseman->GetVictim();
+            bool const tank = pVictim && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE;
+            loose = loose || (pHorseman->IsInCombat() && pVictim && !tank);
+            char part[160];
+            snprintf(part, sizeof(part), "%s %.0f%% on %s%s (%u marks)", s_fhmHorsemen[i].name, pHorseman->GetHealthPercent(),
+                pVictim ? pVictim->GetName() : "nobody", pVictim && !tank ? " NOT A TANK" : "", uint32(GetFhmStacksOf(pVictim, i)));
+            text += std::string(text.empty() ? "" : " | ") + part;
+        }
+        if (summary || (loose && alarm))
+        {
+            if (loose)
+            {
+                std::lock_guard<std::mutex> lock(s_fhmMutex);
+                s_fhm[m_leaderGuid].alarmMs = now ? now : 1;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s%s", loose ? "LOOSE: " : "", text.c_str());
+        }
+    }
+
+    // Pets: never on a Horseman its master may not hit (another corner, Zeliek for a melee pet's chain).
+    if (Pet* pPet = me->GetPet())
+        if (Unit* pPetVictim = pPet->GetVictim())
+            if (pPetVictim->GetTypeId() == TYPEID_UNIT && FhmIndexOf(pPetVictim->GetEntry()) >= 0 &&
+                (IsFhmForbidden(pPetVictim) || FhmIndexOf(pPetVictim->GetEntry()) == PB_FHM_ZELIEK))
+            {
+                pPet->AttackStop();
+                pPet->InterruptNonMeleeSpells(false);
+                if (CharmInfo* pCharm = pPet->GetCharmInfo())
+                {
+                    pCharm->SetIsCommandAttack(false);
+                    pCharm->SetCommandState(COMMAND_FOLLOW);
+                }
+                pPet->GetMotionMaster()->MoveFollow(me, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: %s leaves %s (Four Horsemen: %s)", me->GetName(), GetLogName(pPet).c_str(),
+                    GetLogName(pPetVictim).c_str(), FhmIndexOf(pPetVictim->GetEntry()) == PB_FHM_ZELIEK ? "Holy Wrath jumps" : "not its corner");
+            }
+
+    // Its spot of the moment.
+    std::string const want = GetFhmSpotName();
+    if (!want.empty() && want != m_roleSpotName && FindSpot(spots, want.c_str()))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: spot %s -> %s", me->GetName(), m_roleSpotName.empty() ? "none" : m_roleSpotName.c_str(),
+            want.c_str());
+        GoToRoleSpot();
+    }
+
+    // Try 17:54 (Xupabihiwa: 107 yd in 25 s, still in Thane's mark range 12 s after leaving: 4th mark; 162 OVER lines): healers and
+    // damage dealers walking between corners cast nothing until within PB_FHM_TRANSIT_YD of their new place (out of the old marks).
+    if (fight && m_role != ROLE_TANK && m_fhmStarted && m_fhmCorner >= 0 && m_holdPosition && !m_roleSpotName.empty() &&
+        m_roleSpotName != "stage" && me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_FHM_TRANSIT_YD)
+    {
+        if (me->IsNonMeleeSpellCasted(false))
+            me->InterruptNonMeleeSpells(false);
+        if (!me->IsMoving())
+        {
+            // A Void Zone came onto its place: a fresh place (GetOwnSpotPoint leaves Void Zones out), never the old one.
+            std::vector<PartyBotGroundDanger> dangers;
+            CollectGroundDangers(dangers);
+            if (GetGroundDangerAt(dangers, m_holdX, m_holdY, m_holdZ, 0.0f))
+                m_roleSpotName.clear(); // the spot sync below walks it to its new place next tick
+            else
+                GoToRoleSpot();
+        }
+        return true;
+    }
+
+    // Try 17:34:12 (Zeliek left his tank at 439 threat for priest Agafu at 931, 130 yd away in Thane's corner, summoned him and killed
+    // him; healing threat goes to every Horseman in the fight, split): a healer holds its heals while its threat on any fighting
+    // Horseman plus one heal's share (PB_FHM_HEAL_THREAT_STEP) would reach PB_FHM_HEAL_THREAT_PCT of the tank he hits. A tank below
+    // PB_FHM_HEAL_EMERGENCY_PCT health is healed anyway.
+    if (fight && m_role == ROLE_HEALER)
+    {
+        PartyBotTankSlotMap const& slots = GetTankSlots();
+        Creature const* pTight = nullptr;
+        float tightMine = 0.0f, tightTank = 0.0f;
+        for (int8 i = 0; i < 4; ++i)
+        {
+            Creature* pHorseman = GetFhmHorseman(i);
+            Unit* pVictim = pHorseman && pHorseman->IsInCombat() ? pHorseman->GetVictim() : nullptr;
+            if (!pVictim || pVictim == me || GetSlotOf(slots, pVictim) == PB_TANK_SLOT_NONE)
+                continue;
+            float const mine = pHorseman->GetThreatManager().getThreat(me);
+            float const tank = pHorseman->GetThreatManager().getThreat(pVictim);
+            if (mine + PB_FHM_HEAL_THREAT_STEP >= tank * PB_FHM_HEAL_THREAT_PCT && (!pTight || tank - mine < tightTank - tightMine))
+            {
+                pTight = pHorseman;
+                tightMine = mine;
+                tightTank = tank;
+            }
+        }
+        bool emergency = false;
+        if (pTight)
+            for (auto const& slot : slots)
+                if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
+                    if (pTank->IsAlive() && pTank->IsInMap(me) && pTank->GetHealthPercent() < PB_FHM_HEAL_EMERGENCY_PCT &&
+                        me->IsWithinDistInMap(pTank, HEAL_TARGET_RANGE))
+                        emergency = true;
+        if (pTight && !emergency)
+        {
+            if (me->IsNonMeleeSpellCasted(false))
+                me->InterruptNonMeleeSpells(false);
+            if (!m_fhmHealHoldLogMs || WorldTimer::getMSTimeDiff(m_fhmHealHoldLogMs, now) >= 3000)
+            {
+                m_fhmHealHoldLogMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[4HM] %s: holds heals (threat %.0f on %s, his tank %s %.0f)", me->GetName(), tightMine,
+                    pTight->GetName(), pTight->GetVictim() ? pTight->GetVictim()->GetName() : "?", tightTank);
+            }
+            return true;
+        }
     }
     return false;
 }
