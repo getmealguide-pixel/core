@@ -309,6 +309,7 @@ class ChatHandler
         bool HandlePartyBotStealthCommand(char * args);
         bool HandlePartyBotRaidCommand(char * args);
         bool HandlePartyBotConsumesCommand(char * args);
+        bool HandlePartyBotWorldBuffCommand(char * args);
         bool HandlePartyBotWaitCommand(char * args);
         bool HandlePartyBotThreatCapCommand(char * args);
         bool HandlePartyBotBossCommand(char * args);

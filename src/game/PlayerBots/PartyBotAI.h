@@ -1011,7 +1011,8 @@ public:
     std::string GetKtSpotName() const;                   // its spot in the current phase
     std::string GetKtSpotNameFor(uint8 phase, bool homeBusy) const; // .. in a phase (0 Stage, 1 phase 1, 2 yell, 3 phase 2)
     bool IsKtForbidden(Unit const* pTarget) const;       // soldiers for melee/tanks, phase 1 circle, MT clean, DPS wait
-    bool UpdateKtAddTank();                              // off-tanks pick up abominations / soul weavers; true = tick used
+    bool UpdateKtShackle();                              // fix47: priests shackle up to 3 Guardians of Icecrown; true = tick used
+    bool UpdateKtAddTank();                             // off-tanks pick up abominations / soul weavers; true = tick used
     bool UpdateKtFrostNova();                            // a mage roots a soldier that came close; true = cast
     void LogKtAdds(Creature* pKt, uint32 now);           // [KT] add positions every 5 s (one bot per raid)
     bool HasFreeKtOffTank() const;                       // an off-tank holds fewer than 2 abominations
@@ -1019,14 +1020,53 @@ public:
     float GetKtReach() const;                            // ranged: max range of its main spell with talents
     Unit* GetKtP1Target(char const*& reason) const;      // phase 1 target of a damage dealer (user priority list 2026-11-22)
     std::vector<Player*> GetKtRaid() const;              // living raid members in the map (bots and players)
+    bool UpdateKtMageSoldierBlast();                     // fix53: mage emergency Fire Blast on a soldier within 12 yd; true = cast
+    bool UpdateKtSoldierDots();                          // fix53: warlock Corruption / hunter Serpent Sting on near soldiers; true = cast
+    uint32 m_ktDotDiagMs = 0;                            // fix55: last "soldier DoTs check" log line (every 5 s)
+    uint32 m_ktWeaverLooseMs = 0;                        // fix60b: since when a weaver is off its tank (adds hold restart)
+    bool m_ktSteppedIn = false;                          // fix62: phase 2 ranged stepped in toward him (hold point, not its spot)
+    uint32 m_ktOutRangeMs = 0;                           // fix62: since when out of its reach of him
+    void UpdateKtRangeStepIn(Creature const* pKt, std::vector<PartyBotSpot> const& spots, uint8 phase, uint32 now);
+    bool m_ktSoldierDotCast = false;                     // fix56: UpdateKtSoldierDots is casting (CanTryToCastSpell lets the DoT through)
+    bool IsKtAlcoveSafe(float x, float y) const;         // fix56: point keeps PB_KT_ALCOVE_SAFE from every alcove centre
+    bool UpdateKtLifeTap();                              // fix55: KT phase 1 warlock Life Tap below 80% mana above 85% health
+    bool IsKtAbomTarget(Unit const* pVictim) const;      // fix51: KT plan, victim an abomination (burst cooldowns, Concussion Blow)
+    bool IsKtAbomSettledOnMe(Unit const* pAbom) const;   // fix52: it attacks me, stands in my reach, held 3 s (Concussion Blow)
+    bool UpdateKtWarlockDots();                          // fix51: phase 1 warlock DoTs every held abomination above 30%; true = cast
     bool UpdateKtHealerDamage();                         // phase 1: a healer with nothing to heal hits a soldier / weaver
     ObjectGuid m_ktHealDmgGuid;                          // .. its last damage target (log once per target)
     bool UpdateKtConcussive();                           // a hunter slows a soldier that came close; true = cast
     void UpdateKtAddWatch(uint32 now);                   // acceptance lines: each soldier / weaver death, distance, reached
     void CheckKtWastedCast(uint32 now);                  // a cast interrupted because its add died (counted, logged)
     bool IsKtLogger() const;                             // the raid's first living bot writes the raid-wide lines
-    uint32 m_ktAddsLeftMs = 0;                           // after the yell: phase 1 soldiers / weavers still fighting (checked every 500 ms)
+    // fix36 (user spec 2026-11-22 20:3x, claude/kt_layout.py): phase 2 layout, front tank, Chains threat wipe, no res in the fight.
+    bool IsKtHoldOffBoss() const;                        // fix59: KT phase 2, a non-front tank keeps off him (not in the Chains rush)
+    uint32 GetKtWipeAgeMs() const;                       // ms since the last Chains threat wipe (UINT32_MAX: none in the last 60 s)
+    void UpdateKtWipe(uint32 now);                       // sees a fresh Chains aura on a raid member: wipe time
+    Player* UpdateKtFrontTank(uint32 now);               // phase 2: the tank on spot mt (MT, OT1 while the MT is chained / after)
+    Player* GetKtFrontTank() const;                      // .. the last one picked (nullptr: none yet)
+    int GetKtMeleeHealCluster() const;                   // healer: 0 cluster a, 1 cluster b, -1 a ring healer
+    bool UpdateKtClusterHeal();                          // melee-cluster healer: its 3 melee first; true = cast
+    mutable std::string m_ktSlotName;                    // phase 2 slot of a melee / ranged / healer (GetKtSpotNameFor) ..
+    mutable uint32 m_ktSlotMs = 0;                       // .. worked out at (kept 1 s: the roster walk is 40 x 40)
+    mutable int m_ktHealCluster = -1;                    // GetKtMeleeHealCluster ..
+    mutable uint32 m_ktHealClusterMs = 0;                // .. worked out at (kept 1 s)
+    bool m_rebirthWalk = false;                          // fix41: walked into Rebirth range (back to its spot after the cast)
+    bool UpdateKtFrostBlastHeal();                       // fix41: every healer heals the most hurt Frost Blast victim first
+    bool UpdateKtFrostWard();                            // fix60b: mages keep Frost Ward up from the yell
+    bool UpdateKtVolleyHeal();                           // fix57: before the next Volley, whoever it would kill first
+    bool UpdateKtPolyWalk(SpellEntry const* pPoly);      // fix41: KT mage walks into Polymorph range of an un-CC'd chained member
+    void UpdateKtWeaverWalk(float midX, float midY);     // fix43: KT mage / warlock walks toward a far weaver (max 19.5 yd out)
+    uint32 m_ktWalkEndMs = 0;                            // fix49: when the last weaver walk ended
+    ObjectGuid m_ktWalkGuid;                            // fix45: the weaver of the current walk
+    bool m_ktWeaverWalk = false;                        // .. walked off its spot for that
+    bool m_polyWalk = false;                            // .. walked off its spot for that (back once nothing is left to sheep)
+    uint32 m_ktSelfResLogMs = 0;                         // fix41: self-res wait for the Volley logged (0: not yet this death)
+    uint32 m_ktClusterMs = 0;                           // melee: last move of its cluster point round him
+    uint32 m_ktAddsLeftMs = 0;                         // after the yell: phase 1 soldiers / weavers still fighting (checked every 500 ms)
     bool m_ktAddsLeft = false;
+    uint32 m_ktAddsSeenMs = 0;                         // fix53: last time a holding add was seen (the hold ends PB_KT_ADDS_RELEASE_MS later)
+    uint32 m_ktFightsMs = 0;                           // fix42: when he started fighting (raw phase 3), 0 = not
     bool m_ktDetonateOut = false;                        // walked out of the stack for Detonate Mana
     mutable uint32 m_ktPickMs = 0;                       // phase 1 target pick cache (250 ms)
     mutable ObjectGuid m_ktPickGuid;
@@ -1036,6 +1076,7 @@ public:
     ObjectGuid m_ktCastGuid;                             // the add its current cast aims at ..
     uint32 m_ktCastId = 0;                               // .. that spell ..
     uint32 m_ktCastEndMs = 0;                            // .. and when the cast would end
+    bool m_raidPoisonChosen = false;                     // rogue: Instant Poison on both weapons chosen (UpdateOutOfCombatAI_Rogue)
     uint8 m_ktPhase = 0;                                 // 0 not started, 1 phase 1, 2 the 5:20 yell, 3 phase 2 (he fights)
     bool m_ktHomeBusy = false;                           // he still stands within 12 yd of anchor_kthome
     bool m_ktMtWalk = false;                             // phase 2: the MT has threat and walks him to the middle

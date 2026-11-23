@@ -500,6 +500,7 @@ public:
             SpellEntry const* pFlamestrike;
             SpellEntry const* pBlastWave;
             SpellEntry const* pCombustion;
+            SpellEntry const* pFrostWard;     // fix60b: Kel'Thuzad phase 2 (UpdateKtFrostWard)
         } mage;
         struct
         {

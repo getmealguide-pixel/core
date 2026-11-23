@@ -171,6 +171,8 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_SPELL_SHADOW_PROTECTION 17548     // ... its shield aura
 #define PB_SPELL_FIRE_PROTECTION 17543       // ... its shield aura
 #define PB_ITEM_FROST_PROTECTION 13456       // 34: Greater Frost Protection Potion (Sapphiron; absorb 1950-3250, 1 h, potion cooldown)
+#define PB_ITEM_MAGEBLOOD 20007              // fix63: Mageblood Potion (+12 mana per 5 s, 1 h) for KT mages ..
+#define PB_ITEM_NIGHTFIN_SOUP 13931          // .. and Nightfin Soup (+8 mana per 5 s, 10 min)
 #define PB_SPELL_FROST_PROTECTION 17544      // ... its shield aura
 #define PB_NPC_RAZORGORE 12435               // 25: Razorgore the Untamed
 #define PB_GO_ORB_OF_DOMINATION 177808       // 25: his control orb
@@ -296,6 +298,38 @@ static bool HasChainTargets(SpellEntry const* pSpellEntry)
 #define PB_OT_DELAY_TIMEOUT 30000    // 20b: ... or after this long anyway (ms)
 #define PB_HUNTER_SPOT_COMBAT_DIST 10.0f // 23: a hunter's moved hold point is this far (combat distance) from a big boss
 #define PB_THREAT_CAP_HIT 2000.0f    // 26: threat cap counts this much (a crit) on top of the current threat
+// fix36 Kel'Thuzad (user spec 2026-11-22 20:3x): Chains of Kel'Thuzad wipes all threat.
+#define PB_KT_WIPE_HOLD_MS 4000       // damage dealers hold this long after a Chains threat wipe ..
+#define PB_KT_WIPE_MAX_MS 6000        // .. and never wait for tank threat longer than this after it
+#define PB_KT_FRONT_FOLLOW_MS 2000    // he stays this long on the other of MT / OT1: that one is the front tank
+#define PB_KT_CAP_ROOM_SHARE 0.25f    // KT: the cap keeps room for one big hit of at most this share of the tank's threat
+                                      // (fix66: never less than the class's biggest hit on him so far)
+#define PB_KT_BURN_PCT 4.0f           // fix66: at or below this health of Kel'Thuzad damage dealers ignore the threat cap (burn)
+#define PB_KT_CLUSTER_YD 8.0f         // KT phase 2: a melee cluster stands this far from him (melee reach 8.83 yd centre to centre)
+// fix41 (test 22:11, 22:20:50: shamans reincarnated and died to the next Volley): Frostbolt Volley = SPELL_FROST_BOLT_NOVA 28479
+// (boss_kelthuzad.cpp, every 15-17 s in phase 2). A bot hit by it notes the time for its leader's raid.
+#define PB_KT_VOLLEY 28479
+#define PB_KT_SELFRES_FROM_MS 500     // self-res from this long after a Volley ..
+#define PB_KT_SELFRES_UNTIL_MS 6000   // .. up to this long after it
+#define PB_KT_SELFRES_FAILSAFE_MS 25000 // no Volley seen for this long: self-res at once
+#define PB_KT_SELFRES_ADD_YD 40.0f    // fix41c: no self-res while a phase 1 soldier / weaver fights this close to the body
+#define PB_KT_SELFRES_SOLDIER 16427   // Soldier of the Frozen Wastes (= PB_KT_SOLDIER, defined further down)
+#define PB_KT_SELFRES_WEAVER 16429    // Soul Weaver (= PB_KT_WEAVER)
+#define PB_KT_FROST_POT_FROM_MS 200000  // fix57: Greater Frost Protection Potion from 3:20 (was 5:25): cooldown ready again at 5:20
+#define PB_KT_FROST_POT_MANA_PCT 60.0f  // fix57: from 3:20 a mana user drinks the frost potion only at this mana or more
+#define PB_KT_HEALER_POTION_MISSING 2250 // fix63: after the yell a healer drinks the Major Mana Potion once this much mana is missing (its max)
+#define PB_KT_HEALER_RUNE_MISSING 1500   // fix63: .. and the Demonic Rune once this much is missing (its max)
+#define PB_KT_VOLLEY_PREP_MS 8000       // fix57: from this long after a Volley the healers top up whoever the next one would kill ..
+#define PB_KT_VOLLEY_STALE_MS 25000     // .. until the next Volley (seen every 17-18 s in test 09:53) or this long
+#define PB_KT_VOLLEY_SAFE_HP 3600       // .. "would kill" = health + heals on the way below this (test 09:53: hits 2563-3407)
+static std::mutex s_ktVolleyLock;
+static std::map<ObjectGuid, uint32> s_ktVolleyMs; // leader -> last Volley hit on one of its bots
+static uint32 GetKtVolleyAgeMs(ObjectGuid leader)
+{
+    std::lock_guard<std::mutex> lock(s_ktVolleyLock);
+    auto const itr = s_ktVolleyMs.find(leader);
+    return itr == s_ktVolleyMs.end() ? UINT32_MAX : WorldTimer::getMSTimeDiff(itr->second, WorldTimer::getMSTime());
+}
 #define PB_KILL_MELEE_RANGE 15.0f    // 26: melee take kill-order enemies this close first
 #define PB_FOCUS_HIT 700             // 26: damage one group member already on an add is counted to deal next
 #define PB_KILL_FINISH_PCT 35.0f     // 26: a kill-order enemy under this health is finished before switching kinds
@@ -467,7 +501,9 @@ bool PartyBotAI::DrinkAndEat()
             GetFoodSpellId(me, false), GetFoodSpellId(me, true));
 
     // Mage: Evocation first (when ready), drink afterwards for what is still missing.
-    if (me->GetClass() == CLASS_MAGE && !isSitting && manaPct < PB_EAT_DRINK_START_PCT &&
+    // fix37 (user 2026-11-22 20:5x "mages wasting CD to use evocation when we havent even pulled yet"): not while a boss plan is on
+    // (its 8 min cooldown belongs to the fight); they drink.
+    if (me->GetClass() == CLASS_MAGE && !isSitting && manaPct < PB_EAT_DRINK_START_PCT && !HasActiveBossProfile(m_leaderGuid) &&
         m_spells.mage.pEvocation && CanTryToCastSpell(me, m_spells.mage.pEvocation))
     {
         if (me->GetMotionMaster()->GetCurrentMovementGeneratorType())
@@ -649,8 +685,10 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
     if (m_ktPhase != 0 && !pSpellEntry->IsPositiveSpell() && !pSpellEntry->HasEffect(SPELL_EFFECT_SCHOOL_DAMAGE) &&
        (pSpellEntry->HasAura(SPELL_AURA_PERIODIC_DAMAGE) || pSpellEntry->HasAura(SPELL_AURA_PERIODIC_LEECH)))
     {
+        // fix56 (test 09:27: 0 soldier DoTs; the fix55 check line said "cannot cast" 391 times): this rule blocked every Corruption /
+        // Serpent Sting of UpdateKtSoldierDots (fix53-55) on soldiers. That job is the one exception (m_ktSoldierDotCast).
         Unit const* pAt = pTarget && pTarget != me ? pTarget : me->GetVictim();
-        if (pAt && (pAt->GetEntry() == 16427 || pAt->GetEntry() == 16429) && IsKtPlan())
+        if (pAt && (pAt->GetEntry() == 16429 || (pAt->GetEntry() == 16427 && !m_ktSoldierDotCast)) && IsKtPlan())
             return false;
     }
 
@@ -1774,12 +1812,45 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             // Every fight (user 18:5x: soulstone and battle res are basic behaviour).
             if (uint32 const selfRes = me->GetUInt32Value(PLAYER_SELF_RES_SPELL))
             {
+                // fix41 (test 22:11: shamans reincarnated at 22:20:50 and died to the next Volley seconds later): in Kel'Thuzad phase
+                // 2 the self-res (Soulstone, Reincarnation) waits until a Frostbolt Volley just landed (0.5-6 s ago; his next one
+                // comes 15-17 s later), then the healers have 9+ s to top the bot up. No Volley seen for 25 s: at once.
+                // fix41c (test 22:49: 5 got up at 22:55:20 inside the Wail of weaver #305332, 4 died again at once): also not while a
+                // phase 1 soldier or weaver still fights within PB_KT_SELFRES_ADD_YD of the body; and from the yell on, not only in
+                // phase 3 (with adds left the raid keeps phase 1 while he already casts).
+                uint32 const volleyAge = GetKtVolleyAgeMs(m_leaderGuid);
+                bool addNear = false;
+                if (IsKtPlan() && IsKtPostYell())
+                    for (uint32 entry : { uint32(PB_KT_SELFRES_SOLDIER), uint32(PB_KT_SELFRES_WEAVER) })
+                    {
+                        std::list<Creature*> found;
+                        me->GetCreatureListWithEntryInGrid(found, entry, PB_KT_SELFRES_ADD_YD);
+                        for (Creature const* pAdd : found)
+                            addNear = addNear || (pAdd->IsAlive() && pAdd->IsInCombat());
+                    }
+                bool const volleyWait = volleyAge < PB_KT_SELFRES_FAILSAFE_MS &&
+                    (volleyAge < PB_KT_SELFRES_FROM_MS || volleyAge > PB_KT_SELFRES_UNTIL_MS);
+                if (IsKtPlan() && IsKtPostYell() && (addNear || volleyWait))
+                {
+                    if (!m_ktSelfResLogMs)
+                    {
+                        m_ktSelfResLogMs = 1;
+                        if (addNear)
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfRes] %s: waits until no soldier / weaver fights within %.0f yd",
+                                me->GetName(), PB_KT_SELFRES_ADD_YD);
+                        else
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfRes] %s: waits until the next Frostbolt Volley landed (last %.1f s ago)",
+                                me->GetName(), volleyAge / 1000.0f);
+                    }
+                    return;
+                }
+                m_ktSelfResLogMs = 0;
                 me->SetUInt32Value(PLAYER_SELF_RES_SPELL, 0);
                 if (SpellEntry const* pSelfRes = sSpellMgr.GetSpellEntry(selfRes))
                 {
                     me->CastSpell(me, pSelfRes, false);
-                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Soulstone] %s: uses its soulstone (%s)", me->GetName(),
-                        pSelfRes->SpellName[0].c_str());
+                    // fix41 (user 22:3x "why did a shaman get soulstone"): one line per spell (Soulstone Resurrection / Reincarnation).
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[SelfRes] %s: gets up with %s", me->GetName(), pSelfRes->SpellName[0].c_str());
                 }
                 return;
             }
@@ -1976,6 +2047,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
             }
         }
     }
+
+    // fix68: the heal path below does not run while casting: a healer casting at a non-victim switches to a Frost Blast victim here
+    // (UpdateKtFrostBlastHeal stops the cast and heals; KT plan only).
+    if (m_role == ROLE_HEALER && me->IsNonMeleeSpellCasted(false) && UpdateKtFrostBlastHeal())
+        return;
 
     if (me->IsNonMeleeSpellCasted(false, false, true))
         return;
@@ -4378,7 +4454,10 @@ bool PartyBotAI::MayChase(Unit* pVictim) const
 bool PartyBotAI::HoldSpotInGroundFire()
 {
     std::vector<PartyBotGroundDanger> dangers;
-    if (me->IsInCombat() || m_groupFighting)
+    // fix69 (KT kill 15:08: hunters Vico 15:14:33 and Opoc 15:15:36 stepped out of a Shadow Fissure, then Feign Death dropped their
+    // combat; m_groupFighting is only set later in the tick (and false while in combat), so no danger was seen, "fire on its spot is
+    // gone, returns", both walked back in and died to Void Blast 1 s later): the group fight is checked live here too.
+    if (me->IsInCombat() || m_groupFighting || (!IsInDuel() && SelectPartyAttackTarget()))
         CollectGroundDangers(dangers);
     PartyBotGroundDanger const* pFire = dangers.empty() ? nullptr :
         GetGroundDangerAt(dangers, m_holdX, m_holdY, m_holdZ, 0.0f);
@@ -4744,6 +4823,16 @@ bool PartyBotAI::UpdateSurvival()
                 stop = "own CC mark needs crowd control";
             else if (m_holdPosition && !IsOnHoldSpot())
                 stop = "off the hold spot";
+            else
+            {
+                // fix41g (test 23:16, 23:22:36-40: 4 melee started a bandage, a Shadow Fissure landed under them 1 s later, all 4 died
+                // in it: the running bandage returns here before UpdateGroundFire): ground danger under the bot ends the bandage, the
+                // step-out runs the same tick. Every plan with ground dangers.
+                std::vector<PartyBotGroundDanger> dangers;
+                CollectGroundDangers(dangers);
+                if (GetGroundDangerAt(dangers, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), 0.0f))
+                    stop = "ground danger under it";
+            }
 
             if (!stop)
                 return true;
@@ -4806,14 +4895,43 @@ bool PartyBotAI::UpdateSurvival()
         char const* sapphWhy = "";
         return ShouldBandage(sapphWhy) && StartBandage(sapphWhy);
     }
+    // 2026-11-22 19:3x-19:5x KT (user: "are they also using greater frost protection pots?" - no, Sapphiron only; then "p1 needs
+    // shadow protection and p2 needs frost protection"): phase 1 (soldier Dark Blast, Void Blast, Wail = shadow) keeps a Greater
+    // Shadow Protection Potion shield up, from the 5:20 yell on a Greater Frost Protection Potion shield (Frostbolt, Volley).
+    // Absorb 1950-3250 each, the shared 2 min potion cooldown. Mana users below 40% mana: the mana potion rule below goes first.
+    if (IsKtPlan() && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF &&
+        !(me->GetPowerType() == POWER_MANA && me->GetMaxPower(POWER_MANA) && me->GetPowerPercent(POWER_MANA) < 40.0f)) // as Sapphiron
+    {
+        // fix36 (user spec 2026-11-22 20:3x "Greater Frost Protection Potion at 5:25"): frost from 5:25 after the start (the yell is
+        // 5:20); between the yell and 5:25 no shadow potion (it would block the frost one for 2 min, shared cooldown).
+        uint32 const ktAge = m_ktStartMs ? WorldTimer::getMSTimeDiff(m_ktStartMs, WorldTimer::getMSTime()) : 0;
+        // fix57 (user 2026-11-23 10:0x: "pre frost potting at x minutes so they can time a second one when first volley hits or
+        // blast hits ... or atleast a mana pot for the oom ones, whatever is best"; test 09:53: 25 frost potions at the yell, the
+        // second one only 2 min later): the frost shield from 3:20 (phase 1 has no frost damage, the shield waits), so the
+        // potion is ready again when the first Volley / Frost Blast takes the shield; re-drunk whenever it is gone.
+        bool const p2 = m_ktStartMs && ktAge >= PB_KT_FROST_POT_FROM_MS;
+        // fix41 (test 22:11: healers at 0-2% mana after frost potions): a mana user keeps its potion cooldown for the Major Mana
+        // Potion (below 40% mana, the rule below). fix57: by mana (below PB_KT_FROST_POT_MANA_PCT no frost potion) instead of 5:55.
+        bool const lateForMana = p2 && me->GetPowerType() == POWER_MANA && me->GetPowerPercent(POWER_MANA) < PB_KT_FROST_POT_MANA_PCT;
+        // fix63 (user 2026-11-23 "yes, build it"; test 11:55: 8 healers re-drank the frost potion at 5:47 at 81-93% mana, so the shared
+        // cooldown held their first Major Mana Potion until 7:47-7:55, at 1-27% mana): after the yell a healer drinks no frost potion;
+        // the potion cooldown is for the mana potion (UseManaPotion). The 3:20 pre-pot (before the yell) stays.
+        bool const healerKeepsPotion = m_role == ROLE_HEALER && IsKtPostYell();
+        if ((p2 || !IsKtPostYell()) && !lateForMana && !healerKeepsPotion && !me->HasAura(p2 ? PB_SPELL_FROST_PROTECTION : PB_SPELL_SHADOW_PROTECTION) &&
+            UseSupplyItem(p2 ? PB_ITEM_FROST_PROTECTION : PB_ITEM_SHADOW_PROTECTION,
+                p2 ? "Kel'Thuzad from 3:20, frost shield" : "Kel'Thuzad phase 1, shadow shield"))
+            return true;
+    }
     bool const twinsWarlock = IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me));
     if (twinsWarlock && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_SHADOW_PROTECTION) &&
         UseSupplyItem(PB_ITEM_SHADOW_PROTECTION, "Twins warlock tank, shadow shield"))
     {
         return true;
     }
+    // fix56 (test 09:27: 39 Greater Fire Protection Potions at 2:00 and 5 more in phase 2 on Kel'Thuzad, no fire damage in the fight;
+    // each one blocked the shared 2 min potion cooldown for the mana / frost potions): never on the KT plan (its own rule above).
     if (GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF && !me->HasAura(PB_SPELL_FIRE_PROTECTION) && !manaKeepsPotion &&
-        !twinsWarlock && HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
+        !twinsWarlock && !IsKtPlan() && HasActiveBossProfile(m_leaderGuid) && !(m_role == ROLE_TANK && HasBossBurst(m_leaderGuid)) &&
         UseSupplyItem(PB_ITEM_FIRE_PROTECTION, "boss fight, fire shield"))
     {
         return true;
@@ -5123,6 +5241,14 @@ void PartyBotAI::QueueConsumes(char const* why)
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
             if (!(IsTwinsPlan() && bossGo && IsFoodItem(pProto)))
                 m_consumeQueue.push_back(itemId);
+    // fix63 (user 2026-11-23 "are mages utilizing all the mana+ items?"; test 12:41: mages at 2-8% mana at the yell, wand 18-44% of
+    // phase 2): on the KT plan only (Sapphiron frozen) mages also Mageblood Potion (20007, +12 mana per 5 s, 1 h) and Nightfin Soup
+    // (13931, +8 per 5 s, 10 min, food: eaten out of combat, so at Get in position / boss go), as the healers.
+    if (me->GetClass() == CLASS_MAGE && m_role == ROLE_RANGE_DPS && IsKtPlan())
+    {
+        m_consumeQueue.push_back(PB_ITEM_MAGEBLOOD);
+        m_consumeQueue.push_back(PB_ITEM_NIGHTFIN_SOUP);
+    }
     // 34 Sapphiron (brief A1.1, D13.1): Greater Shadow Protection Potion before the pull (Get in position / consumables order, not
     // at boss go), then Greater Frost Protection Potion: last in the queue, it waits there for the shared 2 min potion cooldown.
     if (IsSapphPlan())
@@ -5140,7 +5266,7 @@ void PartyBotAI::RemoveConsumes()
 {
     m_consumeQueue.clear();
     std::vector<uint32> items = { PB_ITEM_FLASK_TITANS, PB_ITEM_FLASK_WISDOM, PB_ITEM_FLASK_SUPREME_POWER, PB_ITEM_FIRE_PROTECTION,
-        PB_ITEM_SHADOW_PROTECTION, PB_ITEM_FROST_PROTECTION };
+        PB_ITEM_SHADOW_PROTECTION, PB_ITEM_FROST_PROTECTION, PB_ITEM_MAGEBLOOD }; // fix63: Mageblood also for KT mages
     for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
         items.push_back(itemId);
     for (uint32 itemId : items)
@@ -5195,7 +5321,20 @@ bool PartyBotAI::IsWarlockInGroup() const
 bool PartyBotAI::UseManaPotion()
 {
     uint32 const itemId = GetBestSupplyRank(PB_MANA_POTIONS, me->GetLevel());
-    if (!itemId || me->GetPowerPercent(POWER_MANA) > PB_MANA_POTION_PCT)
+    if (!itemId)
+        return false;
+    // fix63 (test 11:55: healers' first mana potion only at 7:47-7:55, the 2nd never): KT healers after the yell drink as soon as
+    // a full potion fits, so the 2 min cooldown restarts early (about 5:50 / 7:50 / 9:50 instead of one at 7:50).
+    if (IsKtPlan() && m_role == ROLE_HEALER && IsKtPostYell())
+    {
+        uint32 const missing = me->GetMaxPower(POWER_MANA) - me->GetPower(POWER_MANA);
+        if (missing < PB_KT_HEALER_POTION_MISSING)
+            return false;
+        char why[64];
+        snprintf(why, sizeof(why), "mana, Kel'Thuzad healer, %u missing", missing);
+        return UseSupplyItem(itemId, why);
+    }
+    if (me->GetPowerPercent(POWER_MANA) > PB_MANA_POTION_PCT)
         return false;
 
     return UseSupplyItem(itemId, "mana");
@@ -5209,10 +5348,32 @@ bool PartyBotAI::UseManaPotion()
 #define PB_NEF_BREATH_MIN_GAP_MS 18000      // manarune: his breath (Shadow Flame) comes 18-25 s after the last (boss_nefarian.cpp)
 #define PB_NEF_RUNE_GUARD_MS 5000           // manarune: no Demonic Rune in the 5 s before his earliest breath or fear (user)
 #define PB_NEF_RUNE_HEALTH_PCT 70.0f        // manarune after he landed: only above this health (user)
+#define PB_KT_RUNE_MANA_PCT 40.0f           // fix59: KT mages (fix63: healers by PB_KT_HEALER_RUNE_MISSING) use a Demonic Rune at or below this mana ..
+#define PB_KT_RUNE_AFTER_VOLLEY_MS 5000     // .. only this long after a Volley
 bool PartyBotAI::UseManaRune()
 {
     if (!me->IsInCombat() || !HasActiveBossProfile(m_leaderGuid))
         return false;
+    // fix59 (user 2026-11-23 10:5x "if you recommend"; test 10:28: healers at 0-2% mana at 8:15, then 9 dead to 2 Volleys): KT plan,
+    // from the yell a healer at or below PB_KT_RUNE_MANA_PCT mana uses a Demonic Rune (own cooldown, not the potions') only in the
+    // first PB_KT_RUNE_AFTER_VOLLEY_MS after a Volley (next one 15+ s away, the healers top up before it) and above
+    // PB_NEF_RUNE_HEALTH_PCT health (it costs 600-1000).
+    if (IsKtPlan())
+    {
+        uint32 const volleyAge = GetKtVolleyAgeMs(m_leaderGuid);
+        // fix62 (user "whatever is best"; test 11:28: mages at 2-5% mana from 5:45, wanding): mages too.
+        // fix63 (test 11:55: healer runes at 6:02-7:27, a 2nd only for 2 healers): healers as soon as a full rune fits (the rune's
+        // own cooldown restarts early); mages keep the PB_KT_RUNE_MANA_PCT rule.
+        bool const lowEnough = m_role == ROLE_HEALER ?
+            me->GetMaxPower(POWER_MANA) - me->GetPower(POWER_MANA) >= PB_KT_HEALER_RUNE_MISSING :
+            me->GetPowerPercent(POWER_MANA) <= PB_KT_RUNE_MANA_PCT;
+        if ((m_role != ROLE_HEALER && me->GetClass() != CLASS_MAGE) || !IsKtPostYell() || !lowEnough ||
+            me->GetHealthPercent() <= PB_NEF_RUNE_HEALTH_PCT || volleyAge >= PB_KT_RUNE_AFTER_VOLLEY_MS)
+            return false;
+        char why[64];
+        snprintf(why, sizeof(why), "Kel'Thuzad mana rune, %.1f s after the Volley", volleyAge / 1000.0f);
+        return UseSupplyItem(PB_ITEM_DEMONIC_RUNE, why);
+    }
     RefreshPlanCache();
     uint8 const pct = m_planCache.manaRunePct;
     if (!pct || me->GetPowerPercent(POWER_MANA) > float(pct) || me->GetHealthPercent() < PB_MANA_RUNE_HEALTH_PCT)
@@ -5631,7 +5792,16 @@ void PartyBotAI::UpdateOutOfCombatAI()
 {
     if (!IsInDuel())
     {
-        if (m_resurrectionSpell)
+        // fix41 (user 22:3x "priest trying to ress after using SS"; test 22:24: Kudoz got up with its Soulstone at 22:33:24 and cast
+        // Resurrection, 5 shamans cast Ancestral Spirit after Reincarnation; the raised bots died to the next Volley 15 s later): a bot
+        // that is not in combat itself (just got up) casts no out-of-combat resurrection while a living group member still fights.
+        // It heals / fights instead. Soulstone, Reincarnation and Rebirth are separate (unchanged).
+        bool groupFights = false;
+        if (Group* pGroup = me->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !groupFights; itr = itr->next())
+                if (Player const* pMember = itr->getSource())
+                    groupFights = pMember != me && pMember->IsAlive() && pMember->IsInMap(me) && pMember->IsInCombat();
+        if (m_resurrectionSpell && !groupFights)
             if (Player* pTarget = SelectResurrectionTarget())
                 if (CanTryToCastSpell(pTarget, m_resurrectionSpell))
                     if (DoCastSpell(pTarget, m_resurrectionSpell) == SPELL_CAST_OK)
@@ -5678,6 +5848,43 @@ void PartyBotAI::UpdateOutOfCombatAI()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: summons the Imp (Blood Pact)", me->GetName());
             return;
         }
+        // fix40 (user 2026-11-22 22:0x "why arent locks imps giving stamina buff"): a summoned demon's non-passive spells start with
+        // autocast off (Pet::addSpell ACT_DISABLED); a player right-clicks Blood Pact on, so the bot does (HandlePetSpellAutocastOpcode).
+        // fix41d (user 23:0x "still no imp buff"; never a "[Pet] .. autocast on" line since fix40): a summoned Imp knows only Firebolt
+        // rank 1 (mangos.petcreateinfo_spell 416 -> 3110); Blood Pact is taught by the warlock (Grimoire, learn spells 20318..). No bot
+        // ever taught it, so HasSpell was false and the block below did nothing. The warlock teaches its Imp the highest rank for the
+        // Imp's level (spell_template spellLevel 4/14/26/38/50), as Spell::EffectLearnPetSpell does (no training points, no DB save:
+        // bots are not saved).
+        if (Pet* pImp = me->GetPet())
+            if (pImp->GetEntry() == PB_NPC_IMP && pImp->IsAlive() && pImp->GetCharmInfo())
+            {
+                uint32 want = 0;
+                for (auto const& rank : { std::make_pair(6307u, 4u), std::make_pair(7804u, 14u), std::make_pair(7805u, 26u),
+                    std::make_pair(11766u, 38u), std::make_pair(11767u, 50u) })
+                    if (pImp->GetLevel() >= rank.second)
+                        want = rank.first;
+                if (want && !pImp->HasSpell(want) && pImp->LearnSpell(want))
+                {
+                    me->PetSpellInitialize();
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: teaches its Imp Blood Pact (%u)", me->GetName(), want);
+                }
+            }
+        if (Pet* pImp = me->GetPet())
+            if (pImp->GetEntry() == PB_NPC_IMP && pImp->GetCharmInfo())
+                for (uint32 bloodPact : { 6307u, 7804u, 7805u, 11766u, 11767u })
+                {
+                    if (!pImp->HasSpell(bloodPact))
+                        continue;
+                    bool on = false;
+                    for (uint8 i = 0; i < pImp->GetPetAutoSpellSize(); ++i)
+                        on = on || pImp->GetPetAutoSpellOnPos(i) == bloodPact;
+                    if (!on)
+                    {
+                        pImp->ToggleAutocast(bloodPact, true);
+                        pImp->GetCharmInfo()->SetSpellAutocast(bloodPact, true);
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: Imp Blood Pact (%u) autocast on", me->GetName(), bloodPact);
+                    }
+                }
     }
 
     switch (me->GetClass())
@@ -6859,6 +7066,11 @@ bool PartyBotAI::CastHealOverTime(Unit* pTarget, int32 need)
 }
 
 // 27 (CLASS_RESEARCH 7a): Innervate on a healer under 20% mana (a priest first: most spirit), self included.
+// fix58 (test 10:28, 10:33:40: druids Bi, Wab and Hoqaqera all cast Innervate on shaman Apu in the same second; the aura was not on
+// it yet): on the KT plan a target another druid innervated in the last PB_INNERVATE_CLAIM_MS is taken.
+#define PB_INNERVATE_CLAIM_MS 3000
+static std::mutex s_innervateLock;
+static std::map<ObjectGuid, uint32> s_innervateMs; // target -> last Innervate cast on it
 bool PartyBotAI::CastInnervate()
 {
     SpellEntry const* pInnervate = m_spells.druid.pInnervate;
@@ -6879,6 +7091,13 @@ bool PartyBotAI::CastInnervate()
             pMember->GetPowerPercent(POWER_MANA) >= 20.0f || pMember->HasAura(pInnervate->Id) ||
             !pMember->IsInMap(me) || !me->IsWithinDist(pMember, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pMember))
             return;
+        if (IsKtPlan()) // KT only: killed bosses stay frozen
+        {
+            std::lock_guard<std::mutex> lock(s_innervateLock);
+            auto const claim = s_innervateMs.find(pMember->GetObjectGuid());
+            if (claim != s_innervateMs.end() && WorldTimer::getMSTimeDiff(claim->second, WorldTimer::getMSTime()) < PB_INNERVATE_CLAIM_MS)
+                return;
+        }
         if (!pBest || (pMember->GetClass() == CLASS_PRIEST && pBest->GetClass() != CLASS_PRIEST) ||
             (pMember->GetClass() == pBest->GetClass() && pMember->GetPowerPercent(POWER_MANA) < pBest->GetPowerPercent(POWER_MANA)))
             pBest = pMember;
@@ -6892,6 +7111,11 @@ bool PartyBotAI::CastInnervate()
         consider(me);
     if (!pBest || !CanTryToCastSpell(pBest, pInnervate) || DoCastSpell(pBest, pInnervate) != SPELL_CAST_OK)
         return false;
+    {
+        std::lock_guard<std::mutex> lock(s_innervateLock);
+        uint32 const now = WorldTimer::getMSTime();
+        s_innervateMs[pBest->GetObjectGuid()] = now ? now : 1;
+    }
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heal] %s: Innervate on %s (%.0f%% mana)", me->GetName(), pBest->GetName(),
         pBest->GetPowerPercent(POWER_MANA));
     return true;
@@ -6918,6 +7142,22 @@ static std::mutex s_rebirthMutex;
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_rebirthClaims; // dead tank -> druid, claim time
 bool PartyBotAI::UpdateCombatRebirth()
 {
+    // fix41: a druid that walked into Rebirth range goes back to its spot once its cast is over and no dead tank waits for a res
+    // (res'd, accepted, released, or the fight ended). Not right after the cast started: walking would break the 2 s cast.
+    if (m_rebirthWalk && !me->IsNonMeleeSpellCasted(false))
+    {
+        bool open = false;
+        if (me->IsInCombat())
+            for (auto const& slot : GetTankSlots())
+                if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
+                    open = open || (slot.second != PB_TANK_SLOT_NONE && pTank->IsInMap(me) && pTank->IsDead() && !pTank->IsRessurectRequested());
+        if (!open)
+        {
+            m_rebirthWalk = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: no dead tank waits for a res: back to its spot", me->GetName());
+            GoToRoleSpot();
+        }
+    }
     if (m_role != ROLE_HEALER || me->GetClass() != CLASS_DRUID || !me->IsInCombat() || !HasActiveBossProfile(m_leaderGuid))
         return false;
     SpellEntry const* pRebirth = m_spells.druid.pRebirth;
@@ -6962,8 +7202,48 @@ bool PartyBotAI::UpdateCombatRebirth()
                 pBest = pTank;
                 bestSlot = slot.second;
             }
+    // fix41 (test 22:11: dead MT Vu 38.9 yd from druid Livot, Rebirth reaches 30 yd, nobody walked): no dead tank in range: one druid
+    // (claim) walks to 25 yd of the first dead tank and casts there; back to its spot after the cast.
     if (!pBest)
+    {
+        Player* pFar = nullptr;
+        uint8 farSlot = PB_TANK_SLOT_MAX;
+        for (auto const& slot : GetTankSlots())
+            if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+                if (slot.second != PB_TANK_SLOT_NONE && slot.second < farSlot && pTank->IsInMap(me) && pTank->IsDead() &&
+                    !pTank->IsRessurectRequested())
+                {
+                    pFar = pTank;
+                    farSlot = slot.second;
+                }
+        if (!pFar)
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(s_rebirthMutex);
+            auto const claim = s_rebirthClaims.find(pFar->GetObjectGuid());
+            if (claim != s_rebirthClaims.end() && claim->second.first != me->GetObjectGuid() &&
+                WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_REBIRTH_CLAIM_MS)
+                return false;
+            s_rebirthClaims[pFar->GetObjectGuid()] = { me->GetObjectGuid(), now ? now : 1 };
+        }
+        float const d = me->GetDistance2d(pFar);
+        if (d < 1.0f)
+            return false;
+        float const x = pFar->GetPositionX() + (me->GetPositionX() - pFar->GetPositionX()) * 25.0f / d;
+        float const y = pFar->GetPositionY() + (me->GetPositionY() - pFar->GetPositionY()) * 25.0f / d;
+        if (std::hypot(m_holdX - x, m_holdY - y) > 2.0f)
+        {
+            float z = pFar->GetPositionZ();
+            me->UpdateGroundPositionZ(x, y, z);
+            std::string const own = m_roleSpotName;
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            m_roleSpotName = own;
+            m_rebirthWalk = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Rebirth] %s: walks into Rebirth range of dead %s (%.1f yd)", me->GetName(),
+                pFar->GetName(), d);
+        }
         return false;
+    }
     if (!CanTryToCastSpell(pBest, pRebirth))
         return false;
     SpellCastResult const result = DoCastSpell(pBest, pRebirth);
@@ -6996,6 +7276,10 @@ bool PartyBotAI::UpdateHealerHeals()
         if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
             tankDying = tankDying || (pTank->IsAlive() && pTank->IsInMap(me) && pTank->GetHealthPercent() < PB_REBIRTH_TANK_DYING_PCT);
     if (!tankDying && UpdateCombatRebirth())
+        return true;
+    if (UpdateKtFrostBlastHeal())
+        return true;
+    if (UpdateKtVolleyHeal())
         return true;
     if (UpdateNefMtHeal())
         return true;
@@ -7212,6 +7496,12 @@ void PartyBotAI::OnDamageTaken(Unit* pAttacker, uint32 damage, SpellEntry const*
     if (m_diagLastHits.size() > PB_DEATH_LOG_HITS)
         m_diagLastHits.pop_front();
     OnSapphDamage(pAttacker, damage, pSpell); // 34: Sapphiron breath / aura / icebolt lines
+    if (pSpell && pSpell->Id == PB_KT_VOLLEY && !m_leaderGuid.IsEmpty()) // fix41: Volley time for the self-res wait
+    {
+        std::lock_guard<std::mutex> lock(s_ktVolleyLock);
+        uint32 const now = WorldTimer::getMSTime();
+        s_ktVolleyMs[m_leaderGuid] = now ? now : 1;
+    }
     if (m_fight.fightId) // 26: fight report, damage taken by source
     {
         m_fight.taken[pSpell ? pSpell->SpellName[0] : "melee"] += std::min(damage, me->GetHealth());
@@ -7751,7 +8041,11 @@ bool PartyBotAI::UpdateTankDuty()
     // not a damage dealer. Loose adds are left to the damage dealers meanwhile.
     // 35 Kel'Thuzad test 18:00 (5:15, he engages: all 4 off-tanks left their abominations for backup threat on him, abomination
     // #305311 killed melee Mutub + Sob): off-tanks keep to the adds while one fights and the MT lives; the MT keeps the rule.
-    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || !IsKtAddFighting()))
+    // fix56 (test 09:27, Chains 09:33:22: OT3 + OT2 kept "backup threat" on him, OT3 took him, front tank OT1 then held back at
+    // 100% of OT3's threat, druid Behot + mage Aluqoho got him and died; user spec 2026-11-22 20:3x: the front tank is the only tank
+    // that hits him): Kel'Thuzad phase 2, only the front tank (UpdateKtFrontTank) builds threat on him.
+    bool const ktNotFront = IsKtHoldOffBoss();
+    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || !IsKtAddFighting()) && !ktNotFront)
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -9130,7 +9424,12 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
     if (IsTwinsPlan() && !(me->GetClass() == CLASS_HUNTER && pVictim->HasAura(802 /* Mutate Bug */) &&
         pVictim->GetTypeId() == TYPEID_UNIT && (pVictim->GetEntry() == 15316 || pVictim->GetEntry() == 15317)))
         return;
-    if (me->GetMap()->IsRaid() && !GetBossPetsOn(m_leaderGuid))
+    // fix56 (user 2026-11-23 09:3x: "p1 hunter pets are not doing anything. Should help on either skele or Weavers that are close
+    // enough or on abom"): Kel'Thuzad phase 1, the pet joins its hunter's add (soldier, weaver, abomination; the hunter's own pick
+    // rules apply) when that add stands safe from the sleeping alcove adds (IsKtAlcoveSafe, same line as the melee step-behind).
+    bool const ktP1Add = m_ktPhase == 1 && IsKtPlan() && pVictim->GetTypeId() == TYPEID_UNIT && (pVictim->GetEntry() == 16427 ||
+        pVictim->GetEntry() == 16428 || pVictim->GetEntry() == 16429) && IsKtAlcoveSafe(pVictim->GetPositionX(), pVictim->GetPositionY());
+    if (me->GetMap()->IsRaid() && !GetBossPetsOn(m_leaderGuid) && !ktP1Add)
     {
         Creature const* pBoss = pVictim->ToCreature();
         if (!pBoss || !pBoss->IsWorldBoss() || !pBoss->GetVictim() ||
@@ -14471,7 +14770,7 @@ bool PartyBotAI::IsLeashTargetNear() const
     // inside the 18 yd melee circle).
     // User 18:1x (weaver pickup after the yell): melee reach a soul weaver an off-tank holds out to 45 yd (= PB_KT_P2_ADD_RADIUS).
     else if (m_role == ROLE_MELEE_DPS && m_ktPhase == 1 && m_ktMidValid && IsKtPlan())
-        leash = IsKtPostYell() && pVictim && pVictim->GetEntry() == 16429 ? 45.0f : 24.0f; // 24 = PB_KT_P1_TANK_REACH (KT block below)
+        leash = IsKtPostYell() && pVictim && pVictim->GetEntry() == 16429 ? 45.0f : 24.0f; // 24 = PB_KT_P1_TANK_REACH (KT block below; fix46: back from fix43's 27)
     // 2026-11-18 15:3x (Nefarian try 3: drakes on the side's raid 20-35 yd from the side tank spot were only shot at, Taunt
     // needs melee reach): phase 1 of a sides plan, a side tank nothing hits fetches its side's add up to PB_NEF_SIDE_TANK_LEASH
     // from its spot (the add then follows it back to the spot). A tank with enemies on it stays (they would follow it).
@@ -14521,13 +14820,21 @@ bool PartyBotAI::UpdateSpotGrab()
         return false;
     }
     PartyBotTankSlotMap const& slots = GetTankSlots();
+    // fix36 (KT phase 2): only the front tank (spot mt) runs after him; the others keep their spots (IsKtForbidden). fix59: except
+    // right after a Chains wipe while he is not on the front tank (IsKtHoldOffBoss).
+    bool const ktNotFront = IsKtHoldOffBoss();
+    if (ktNotFront && !m_grabBossGuid.IsEmpty() && m_grabBossGuid.GetEntry() == 15990) // Kel'Thuzad (PB_KT_ENTRY, defined below)
+    {
+        EndSpotGrab("Kel'Thuzad phase 2: not the front tank", true);
+        return false;
+    }
 
     if (m_grabBossGuid.IsEmpty())
     {
         if (!m_holdPosition || m_roleSpotName.empty() || !me->IsInCombat())
             return false;
         uint8 const mySlot = GetSlotOf(slots, me);
-        if (mySlot == PB_TANK_SLOT_NONE)
+        if (mySlot == PB_TANK_SLOT_NONE || ktNotFront)
             return false;
         // 20b (user 2026-11-14 08:50, 09:45): a taunt-immune boss out of reach: every slotted tank runs
         // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
@@ -14966,7 +15273,9 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
     // OT1, and OT1 - never hit, no rage - only had ~36% of the MT's threat; MT 290k at 14 min): damage dealers measure against the
     // tank he hits (the MT), not OT1. Replay of that fight: the cap goes from 0.9 x OT1 to 0.9 x MT (2.5x more room, top damage
     // dealer at 31-45% of the MT). Cost: when the MT dies he goes to the top damage dealer, not OT1 (taunt immune).
-    if (capExtras.sapph && GetSlotOf(slots, me) == PB_TANK_SLOT_NONE && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    // fix36 Kel'Thuzad (user spec 2026-11-22 20:3x "under the existing threat cap against whoever now tanks"; test 19:57: rogue
+    // Kobamijusa held 111 s at "158% of Uzay (1590)", an off-tank that never hit him while he was on OT1): the same rule.
+    if ((capExtras.sapph || capExtras.kt) && GetSlotOf(slots, me) == PB_TANK_SLOT_NONE && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
     {
         refName = pHolder->GetName();
         return std::max(1.0f, pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)));
@@ -15107,7 +15416,30 @@ bool PartyBotAI::UpdateThreatCap()
     std::string refName;
     float const reference = GetBossThreatReference(pBoss, refName);
     bool const capOn = mode == PB_THREAT_CAP;
-    if (capOn && reference <= 0.0f)
+    // fix36 Kel'Thuzad: Chains threat wipe windows (see the room rule below).
+    bool const ktBoss = pBoss->GetEntry() == 15990 && IsKtPlan(); // Kel'Thuzad (PB_KT_ENTRY, defined below)
+    uint32 const ktWipeAge = ktBoss ? GetKtWipeAgeMs() : UINT32_MAX;
+    bool const ktLate = ktBoss && ktWipeAge >= PB_KT_WIPE_MAX_MS;
+    bool const ktWipeHold = ktBoss && ktWipeAge < PB_KT_WIPE_HOLD_MS;
+    // fix66 (user 2026-11-23 "2 melee not touch kt for the last seconds"; kill 13:42, 13:53:07-13:53:15: fury warriors Re and Oki in
+    // Execute range held back 4.5-5.4 s each at the 90% cap, KT at 2-5%, he died 13:53:27): at PB_KT_BURN_PCT or less everyone burns.
+    if (ktBoss && pBoss->GetHealthPercent() <= PB_KT_BURN_PCT)
+    {
+        EndThreatCap("Kel'Thuzad almost dead: burn");
+        return false;
+    }
+    // fix67 (test 14:06, fix66: mages Er +2 s, Nugi +1 s, Oqijuviju +0 s, Ira +4 s after a Chains had 2.6-3.4k threat on the wiped
+    // list and he killed them: a Fireball started before the Chains landed after the wipe while everyone held): in the hold window a
+    // damage dealer stops its own cast at him (spells already in flight and damage over time still land).
+    if (ktWipeHold)
+        if (Spell const* pCast = me->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+            if (pCast->m_targets.getUnitTarget() == pBoss)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: stops casting %s at %s: Chains threat wipe %.1f s ago", me->GetName(),
+                    pCast->m_spellInfo->SpellName[0].c_str(), GetLogName(pBoss).c_str(), ktWipeAge / 1000.0f);
+                me->InterruptNonMeleeSpells(false);
+            }
+    if (capOn && reference <= 0.0f && !ktWipeHold)
     {
         EndThreatCap("no tank threat on the boss");
         return false;
@@ -15142,7 +15474,17 @@ bool PartyBotAI::UpdateThreatCap()
     }
     m_threatLastBoss = pBoss->GetObjectGuid();
     m_threatLast = rawThreat;
-    float const pct = reference > 0.0f ? (myThreat + std::max(PB_THREAT_CAP_HIT, classStep)) * 100.0f / reference : 0.0f;
+    // fix36 Kel'Thuzad (user spec 2026-11-22 20:3x: "after a threat wipe DPS resume after 4 s, under the existing threat cap against
+    // whoever now tanks; never wait for tank threat longer than 6 s"): 0-4 s after a Chains wipe every damage dealer holds; 4-6 s the
+    // cap as everywhere; from 6 s nobody waits for the tank to build threat: no "boss loose" hold, and the room kept for the next
+    // big hit is at most PB_KT_CAP_ROOM_SHARE of the tank's threat (test 19:57: a 2000 room on a 1590 tank held a rogue 111 s).
+    float room = std::max(PB_THREAT_CAP_HIT, classStep);
+    // fix66 (kill 13:42: mages Giguq 13:48:25 and Ayetira 13:51:55 took him exactly 6 s after a Chains, threat 5882 / 7010 against
+    // tanks at 3554 / 3294: the 25% room (~800-900) was smaller than one Fireball crit; both died): the room never drops below the
+    // class's biggest single jump on him (classStep; small for melee, so the test 19:57 rogue case stays short).
+    if (ktLate)
+        room = std::min(room, std::max(reference * PB_KT_CAP_ROOM_SHARE, classStep));
+    float const pct = reference > 0.0f ? (myThreat + room) * 100.0f / reference : 0.0f;
     // 20b (user 2026-11-14 10:58): while the boss is not on a tank, or a tank is still bringing him back
     // (not in his melee reach), every damage dealer holds, whatever its threat (10:50 test: DPS kept
     // hitting while the boss killed the ranged and the tanks ran him back).
@@ -15189,11 +15531,19 @@ bool PartyBotAI::UpdateThreatCap()
         }
     }
 
+    // fix36 Kel'Thuzad: from 6 s after a Chains wipe nobody waits for a tank to have him; the first 4 s everyone holds.
+    if (ktLate)
+        bossLoose = false;
+    if (ktWipeHold)
+        bossLoose = true;
     if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose))
     {
         m_threatCapped = true;
         m_threatCapSince = WorldTimer::getMSTime();
-        if (bossLoose && (!capOn || pct < stopPct))
+        if (ktWipeHold)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: Chains threat wipe %.1f s ago (resumes at %u s)", me->GetName(),
+                GetLogName(pBoss).c_str(), ktWipeAge / 1000.0f, PB_KT_WIPE_HOLD_MS / IN_MILLISECONDS);
+        else if (bossLoose && (!capOn || pct < stopPct))
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back, %s is on %s (%s)", me->GetName(), GetLogName(pBoss).c_str(),
                 pHolder->GetName(), GetSlotOf(slots, pHolder) == PB_TANK_SLOT_NONE ? "not a tank" : "tank not in melee yet");
         else
@@ -15476,6 +15826,10 @@ bool PartyBotAI::UpdateOffTankThreatHold()
     float myThreat = 0.0f, holderThreat = 0.0f;
     if (!pHolder || pHolder == me || GetSlotOf(GetTankSlots(), pHolder) == PB_TANK_SLOT_NONE)
         release = "boss not held by another tank";
+    // fix56 (test 09:27, 09:33:25-27: front tank OT1 held back at 156% / 100% of OT3's threat right after Chains): the Kel'Thuzad
+    // front tank never holds back on him; it must out-threat whoever has him.
+    else if (pBoss->GetEntry() == 15990 && IsKtPlan() && GetKtFrontTank() == me) // Kel'Thuzad (PB_KT_ENTRY, defined below)
+        release = "front tank on Kel'Thuzad";
     else if (IsDoomedToDie(pHolder))
         release = "the holding tank is bombed";
     else
@@ -15588,6 +15942,8 @@ bool PartyBotAI::UpdateAssignedHeal()
 {
     if (HealHoldAtPull())
         return false;
+    if (UpdateKtClusterHeal())
+        return true;
     PartyBotPlanExtras const extras = GetBossExtras(m_leaderGuid);
     if (extras.healJobs.empty() || me->IsNonMeleeSpellCasted(false))
         return false;
@@ -19524,7 +19880,7 @@ void PartyBotAI::UpdateInCombatAI_Priest()
                 return;
         }
 
-        if (m_spells.priest.pShackleUndead)
+        if (m_spells.priest.pShackleUndead && !IsKtPlan()) // fix47: on Kel'Thuzad only UpdateKtShackle (max 3 guardians)
         {
             Unit* pAttacker = *me->GetAttackers().begin();
             if ((pAttacker->GetHealth() > me->GetHealth()) &&
@@ -20011,8 +20367,15 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
             }
         }
 
+        // fix52 (user 2026-11-23: KT tanks opened with Concussion Blow on an abomination walking in, it stood stunned off the hold
+        // point, the pause restarted): on a KT abomination only to stop one running at someone else, once it is settled on this tank
+        // (in position, 3 s of threat), or below 50% health. Everywhere else unchanged.
+        bool const ktAbomCb = IsKtAbomTarget(pVictim);
         if (m_spells.warrior.pConcussionBlow &&
-           (pVictim->IsNonMeleeSpellCasted() || pVictim->IsMoving() || (me->GetHealthPercent() < 50.0f)) &&
+           // fix53 (test 08:28: 5 of 10 pickups still stunned at the Taunt, e.g. #305016 08:29:49: right after a Taunt the
+           // abomination still shows its old victim, so the "runs at a non-tank" rescue fired): no rescue case on KT aboms.
+           (ktAbomCb ? (IsKtAbomSettledOnMe(pVictim) || me->GetHealthPercent() < 50.0f) :
+           (pVictim->IsNonMeleeSpellCasted() || pVictim->IsMoving() || (me->GetHealthPercent() < 50.0f))) &&
             CanTryToCastSpell(pVictim, m_spells.warrior.pConcussionBlow))
         {
             if (DoCastSpell(pVictim, m_spells.warrior.pConcussionBlow) == SPELL_CAST_OK)
@@ -20184,7 +20547,8 @@ void PartyBotAI::UpdateInCombatAI_Warrior()
         if (m_role != ROLE_TANK &&
            (me->GetHealthPercent() > 60.0f) && (pVictim->GetHealthPercent() > 40.0f) &&
            !me->HasUnitState(UNIT_STATE_ROOT) &&
-           !me->IsImmuneToMechanic(MECHANIC_FEAR))
+           !me->IsImmuneToMechanic(MECHANIC_FEAR) &&
+           !IsKtAbomTarget(pVictim)) // fix51: no Recklessness / Death Wish on a KT abomination
         {
             if (m_spells.warrior.pRecklessness && !HoldDpsCooldowns() &&
                 CanTryToCastSpell(me, m_spells.warrior.pRecklessness))
@@ -20368,8 +20732,77 @@ bool PartyBotAI::EnterStealthIfNeeded(SpellEntry const* pStealthSpell)
     return false;
 }
 
+// User 2026-11-22 19:5x ("rogues are using slow poison and healing reduction poison on their weapons. Why?" - the stock
+// CombatBotBaseAI picks a random known poison per hand: Crippling, Wound, Mind-numbing too): a party bot rogue puts Instant Poison
+// on both weapons (no debuff slot on the boss, no Deadly stack shared by several rogues); Deadly only without Instant. Another
+// poison already on a weapon is taken off (the core's "charges ran out" removal, Player.cpp) so the right one goes on; other
+// temporary enchants (sharpening stones) stay.
+static SpellEntry const* FindTempEnchantPoison(char const* name, uint32 level)
+{
+    SpellEntry const* pBest = nullptr;
+    for (uint32 i = 0; i < sSpellMgr.GetMaxSpellId(); ++i)
+        if (SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(i))
+            if (pSpell->Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY && pSpell->SpellName[0] == name && pSpell->spellLevel <= level &&
+                (!pBest || pBest->spellLevel < pSpell->spellLevel))
+                pBest = pSpell;
+    return pBest;
+}
+
+static bool IsPoisonEnchant(uint32 enchantId)
+{
+    static std::mutex s_mutex;
+    static std::map<uint32, bool> s_cache;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    auto const found = s_cache.find(enchantId);
+    if (found != s_cache.end())
+        return found->second;
+    bool poison = false;
+    for (uint32 i = 0; i < sSpellMgr.GetMaxSpellId() && !poison; ++i)
+        if (SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(i))
+            poison = pSpell->Effect[0] == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY && uint32(pSpell->EffectMiscValue[0]) == enchantId &&
+                pSpell->SpellName[0].find("Poison") != std::string::npos;
+    s_cache[enchantId] = poison;
+    return poison;
+}
+
 void PartyBotAI::UpdateOutOfCombatAI_Rogue()
 {
+    if (!m_raidPoisonChosen)
+    {
+        m_raidPoisonChosen = true;
+        // Known poisons: as the stock code (a learned spell of that name, CombatBotBaseAI::PopulateSpellData).
+        auto knows = [this](char const* name)
+        {
+            for (auto const& spell : me->GetSpellMap())
+                if (spell.second.state != PLAYERSPELL_REMOVED && !spell.second.disabled)
+                    if (SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(spell.first))
+                        if (pSpell->SpellName[0] == name)
+                            return true;
+            return false;
+        };
+        SpellEntry const* pPoison = knows("Instant Poison") ? FindTempEnchantPoison("Instant Poison", me->GetLevel()) : nullptr;
+        if (!pPoison && knows("Deadly Poison"))
+            pPoison = FindTempEnchantPoison("Deadly Poison", me->GetLevel());
+        if (pPoison)
+        {
+            m_spells.rogue.pMainHandPoison = pPoison;
+            m_spells.rogue.pOffHandPoison = pPoison;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Poison] %s: %s on both weapons", me->GetName(), pPoison->SpellName[0].c_str());
+        }
+    }
+    for (EquipmentSlots const slot : { EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND })
+    {
+        SpellEntry const* pWant = slot == EQUIPMENT_SLOT_MAINHAND ? m_spells.rogue.pMainHandPoison : m_spells.rogue.pOffHandPoison;
+        Item* pWeapon = me->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        uint32 const enchant = pWeapon ? pWeapon->GetEnchantmentId(TEMP_ENCHANTMENT_SLOT) : 0;
+        if (pWant && enchant && enchant != uint32(pWant->EffectMiscValue[0]) && IsPoisonEnchant(enchant))
+        {
+            me->ApplyEnchantment(pWeapon, TEMP_ENCHANTMENT_SLOT, false);
+            pWeapon->ClearEnchantment(TEMP_ENCHANTMENT_SLOT, true);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Poison] %s: takes the wrong poison off its %s hand", me->GetName(),
+                slot == EQUIPMENT_SLOT_MAINHAND ? "main" : "off");
+        }
+    }
     if (m_spells.rogue.pMainHandPoison &&
         CanTryToCastSpell(me, m_spells.rogue.pMainHandPoison))
     {
@@ -20510,7 +20943,7 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
         }
 
         // 25: raids: Adrenaline Rush on cooldown.
-        if (m_spells.rogue.pAdrenalineRush && !HoldDpsCooldowns() &&
+        if (m_spells.rogue.pAdrenalineRush && !HoldDpsCooldowns() && !IsKtAbomTarget(pVictim) && // fix51
            (me->GetMap()->IsRaid() || !me->GetPower(POWER_ENERGY)) &&
             CanTryToCastSpell(me, m_spells.rogue.pAdrenalineRush))
         {
@@ -20535,7 +20968,7 @@ void PartyBotAI::UpdateInCombatAI_Rogue()
                 DoCastSpell(me, m_spells.rogue.pColdBlood);
             }
 
-            if (m_spells.rogue.pBladeFlurry && !HoldDpsCooldowns() &&
+            if (m_spells.rogue.pBladeFlurry && !HoldDpsCooldowns() && !IsKtAbomTarget(pVictim) && // fix51
                 CanTryToCastSpell(me, m_spells.rogue.pBladeFlurry))
             {
                 if (DoCastSpell(me, m_spells.rogue.pBladeFlurry) == SPELL_CAST_OK)
@@ -22587,6 +23020,7 @@ bool PartyBotAI::IsNefTremorShaman() const
 #define PB_NEF_POLY_CLAIM_MS 3000
 #define PB_NEF_POLY_MAX 3
 #define PB_NEF_POLY_WINDOW_MS 20000
+#define PB_SPELL_POLYMORPH_RANK1 118 // KT: 20 s (duration index 18, same as Chains of Kel'Thuzad 28410)
 static std::mutex s_mcPolyMutex;
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_mcPolyClaims; // target -> mage, claim time
 static std::map<ObjectGuid, std::pair<uint32, uint32>> s_mcPolyCount;       // target -> Polymorphs cast, window start
@@ -22596,10 +23030,33 @@ bool PartyBotAI::UpdateMcPolymorph()
     PartyBotPlanExtras const& ex = m_planCache;
     Group* pGroup = me->GetGroup();
     bool const mage = me->GetClass() == CLASS_MAGE && m_spells.mage.pPolymorph;
-    bool const warlock = me->GetClass() == CLASS_WARLOCK && m_spells.warlock.pDeathCoil;
-    SpellEntry const* pPoly = mage ? m_spells.mage.pPolymorph : warlock ? m_spells.warlock.pDeathCoil : nullptr;
+    // fix36 KT (user spec 2026-11-22 20:3x "warlocks Fear", brief A12.3): on Kel'Thuzad warlocks Fear a chained member (20 s like the
+    // chains; Death Coil's 3 s horror is the Nefarian rule).
+    bool const ktFear = ex.kt && me->GetClass() == CLASS_WARLOCK && m_spells.warlock.pFear;
+    bool const warlock = me->GetClass() == CLASS_WARLOCK && (ktFear || m_spells.warlock.pDeathCoil);
+    SpellEntry const* pPoly = mage ? m_spells.mage.pPolymorph : warlock ? (ktFear ? m_spells.warlock.pFear : m_spells.warlock.pDeathCoil) : nullptr;
+    if (m_polyWalk && !me->IsInCombat()) // fix41: the fight ended while it walked for a Polymorph
+    {
+        m_polyWalk = false;
+        GoToRoleSpot();
+    }
     if (!ex.mcAura || !pPoly || !pGroup || !me->IsInCombat() || me->IsNonMeleeSpellCasted(false))
         return false;
+    // 2026-11-22 19:2x KT (test 19:01: Chains of Kel'Thuzad took the MT + 3 others at 19:08:12, the raid attacked them, 30 dead):
+    // Chains = 4 targets at once. Polymorph is one target per mage (the core frees the first sheep when the same mage casts a
+    // second, Unit.cpp single target auras): a mage whose sheep is still on a chained member keeps it. Rank 1 (118) lasts 20 s
+    // like the chain aura 28410 (both duration index 18, DB), so the freed bot is no sheep for 30 s more (rank 4: 50 s).
+    if (mage && ex.kt)
+    {
+        for (auto const& single : me->GetSingleCastSpellTargets())
+            if (Spells::IsSingleTargetSpells(single.first, m_spells.mage.pPolymorph))
+                if (Player const* pSheep = ObjectAccessor::FindPlayer(single.second))
+                    if (pSheep->IsAlive() && pSheep->HasAura(single.first->Id) && pSheep->HasAura(ex.mcAura))
+                        return UpdateKtPolyWalk(nullptr); // keeps its sheep; walked for it: back to its spot
+        if (me->HasSpell(PB_SPELL_POLYMORPH_RANK1))
+            if (SpellEntry const* pRank1 = sSpellMgr.GetSpellEntry(PB_SPELL_POLYMORPH_RANK1))
+                pPoly = pRank1;
+    }
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
     {
         Player* pTarget = itr->getSource();
@@ -22641,14 +23098,111 @@ bool PartyBotAI::UpdateMcPolymorph()
                 used = ++count.first;
             }
             if (mage)
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: Polymorph on mind-controlled %s (%u of %u in %u s)", me->GetName(),
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[%s] %s: Polymorph on mind-controlled %s (%u of %u in %u s)", ex.kt ? "KT" : "Nef", me->GetName(),
                     pTarget->GetName(), used, PB_NEF_POLY_MAX, PB_NEF_POLY_WINDOW_MS / IN_MILLISECONDS);
             else
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Nef] %s: Death Coil on mind-controlled %s", me->GetName(), pTarget->GetName());
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[%s] %s: %s on mind-controlled %s", ex.kt ? "KT" : "Nef", me->GetName(),
+                    ktFear ? "Fear" : "Death Coil", pTarget->GetName());
             return true;
         }
         std::lock_guard<std::mutex> lock(s_mcPolyMutex); // the cast failed: the claim is free again
         s_mcPolyClaims.erase(pTarget->GetObjectGuid());
+    }
+    return mage && ex.kt ? UpdateKtPolyWalk(pPoly) : false;
+}
+
+// fix41 (test 22:11, Chains 22:18:37 on MT Vu, Lazotexa, Oqiye, Ihe: 3 Polymorphs, rogue Ihe only got a warlock Fear that broke and
+// was recast twice; the mages on ring 2 (34.5 yd from the middle) were out of Polymorph's 30 yd): on Kel'Thuzad the mage nearest to
+// a chained member nobody has crowd-controlled (no sheep, stun, fear; Polymorphs on it not used up, no other mage's claim) walks to
+// PB_KT_POLY_WALK_YD of it, off its spot; UpdateMcPolymorph casts once it is in range. Back to its spot once its sheep is on, or
+// nothing is left to sheep (charm over, the fight ended). pPoly nullptr: only the way back. A mage that holds a sheep on a chained
+// member or is chained itself never walks.
+#define PB_KT_POLY_WALK_YD 26.0f
+#define PB_KT_POLY_IN_RANGE_YD 28.0f
+bool PartyBotAI::UpdateKtPolyWalk(SpellEntry const* pPoly)
+{
+    PartyBotPlanExtras const& ex = m_planCache;
+    Group* pGroup = me->GetGroup();
+    auto const chainedFree = [&](Player const* pTarget)
+    {
+        return pTarget && pTarget->IsAlive() && pTarget->IsInMap(me) && pTarget->HasAura(ex.mcAura) &&
+            !pTarget->HasAuraType(SPELL_AURA_MOD_CONFUSE) && !pTarget->HasAuraType(SPELL_AURA_MOD_STUN) &&
+            !pTarget->HasAuraType(SPELL_AURA_MOD_FEAR);
+    };
+    auto const holdsSheep = [&](Player const* pMage)
+    {
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player const* pMember = itr->getSource())
+                if (pMember->IsAlive() && pMember->HasAura(ex.mcAura) &&
+                    pMember->HasAuraTypeByCaster(SPELL_AURA_MOD_CONFUSE, pMage->GetObjectGuid()))
+                    return true;
+        return false;
+    };
+    Player* pWant = nullptr;
+    float wantDist = 0.0f;
+    if (pPoly && pGroup && ex.mcAura && IsKtPostYell() && me->IsInCombat() && !me->HasAura(ex.mcAura) && !holdsSheep(me))
+    {
+        uint32 const now = WorldTimer::getMSTime();
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* pTarget = itr->getSource();
+            if (pTarget == me || !chainedFree(pTarget))
+                continue;
+            float const d = me->GetDistance(pTarget, SizeFactor::None);
+            if (d <= PB_KT_POLY_IN_RANGE_YD && me->IsWithinLOSInMap(pTarget))
+                continue; // in reach: UpdateMcPolymorph casts (or another mage's claim / used-up Polymorphs stop it)
+            {
+                std::lock_guard<std::mutex> lock(s_mcPolyMutex);
+                auto const count = s_mcPolyCount.find(pTarget->GetObjectGuid());
+                if (count != s_mcPolyCount.end() && WorldTimer::getMSTimeDiff(count->second.second, now) < PB_NEF_POLY_WINDOW_MS &&
+                    count->second.first >= PB_NEF_POLY_MAX)
+                    continue;
+                auto const claim = s_mcPolyClaims.find(pTarget->GetObjectGuid());
+                if (claim != s_mcPolyClaims.end() && claim->second.first != me->GetObjectGuid() &&
+                    WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_NEF_POLY_CLAIM_MS)
+                    continue;
+            }
+            bool nearer = false;
+            for (GroupReference* other = pGroup->GetFirstMember(); other != nullptr && !nearer; other = other->next())
+                if (Player* pMage = other->getSource())
+                    if (pMage != me && pMage->GetClass() == CLASS_MAGE && pMage->IsAlive() && pMage->IsInMap(me) &&
+                        !pMage->HasAura(ex.mcAura))
+                        if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMage))
+                            nearer = pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_spells.mage.pPolymorph && !holdsSheep(pMage) &&
+                                pMage->GetDistance(pTarget, SizeFactor::None) < d;
+            if (!nearer && (!pWant || d < wantDist))
+            {
+                pWant = pTarget;
+                wantDist = d;
+            }
+        }
+    }
+    if (pWant)
+    {
+        float const d = me->GetDistance2d(pWant);
+        if (d < 1.0f)
+            return false;
+        float const x = pWant->GetPositionX() + (me->GetPositionX() - pWant->GetPositionX()) * PB_KT_POLY_WALK_YD / d;
+        float const y = pWant->GetPositionY() + (me->GetPositionY() - pWant->GetPositionY()) * PB_KT_POLY_WALK_YD / d;
+        if (!m_polyWalk || std::hypot(m_holdX - x, m_holdY - y) > 3.0f)
+        {
+            float z = pWant->GetPositionZ();
+            me->UpdateGroundPositionZ(x, y, z);
+            std::string const own = m_roleSpotName;
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            m_roleSpotName = own;
+            if (!m_polyWalk)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: walks into Polymorph range of chained %s (%.1f yd, nobody has it)",
+                    me->GetName(), pWant->GetName(), wantDist);
+            m_polyWalk = true;
+        }
+        return false;
+    }
+    if (m_polyWalk && !me->IsNonMeleeSpellCasted(false))
+    {
+        m_polyWalk = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: Polymorph walk over: back to its spot", me->GetName());
+        GoToRoleSpot();
     }
     return false;
 }
@@ -26395,33 +26949,41 @@ void PartyBotAI::OnSapphDamage(Unit* pAttacker, uint32 damage, SpellEntry const*
 #define PB_KT_SEARCH 200.0f
 #define PB_KT_P1_FIGHT_RADIUS 34.0f   // phase 1: nobody attacks a creature farther from the middle (its spell + 10 yd area stays
                                       // outside the nearest sleeping add: alcove centre 61.8 yd - 14 yd soldier wander = 47.8 yd)
-#define PB_KT_P1_MELEE_RADIUS 18.0f   // phase 1: melee and tanks fight only within this of the middle (wake = 30 yd flat: 17.8 yd)
+#define PB_KT_P1_MELEE_RADIUS 18.0f   // fix46: back from fix43's 21 (test 01:00: soldiers reached bots 26-28 yd out) // phase 1: melee and tanks fight only within this of the middle (wake = 30 yd flat: 17.8 yd)
 #define PB_KT_P2_ADD_RADIUS 45.0f     // phase 2: off-tanks pick up leftover adds this close to the middle
 #define PB_KT_HOME_BUSY 12.0f         // he is "at home" within this of anchor_kthome: slots this close to it wait (brief A6.2)
 #define PB_KT_ARRIVED 9.0f            // phase 2: he "arrived" within this (flat) of anchor_middle
 #define PB_KT_DPS_DELAY_MS 3000       // brief A6.3: damage dealers start 3 s after he arrived
-#define PB_KT_DPS_FAILSAFE_MS 25000   // .. at the latest 25 s after phase 2 began (a stuck pull never blocks them)
+#define PB_KT_ADDS_HOLD_MAX_MS 10000  // fix42: adds keep the raid on phase 1 at most 10 s after he starts fighting ..
+#define PB_KT_ADDS_SOLDIER_YD 25.0f   // .. then only a soldier within 25 yd of the middle still does
+#define PB_KT_WEAVER_LOOSE_MS 1500   // fix60b: a weaver off its tank this long in a row restarts the released adds hold
+#define PB_KT_ADDS_RELEASE_MS 5000    // fix53: the adds hold ends only after this long with no holding add (no phase 1 <-> 2 flip-flop)
+#define PB_KT_DPS_FAILSAFE_MS 25000  // .. at the latest 25 s after phase 2 began (a stuck pull never blocks them)
 #define PB_KT_ADDS_PER_TANK 2         // brief A4.1: max 2 adds per off-tank
 #define PB_KT_MW_LIMIT 3              // brief A4.3: an off-tank with 3+ Mortal Wound stacks takes no new add
 #define PB_KT_MW_SWAP 5               // test 15:54 (user: "5-6 aboms alive and tanks with 10 stacks"; OT4, OT2, OT3 died holding theirs):
                                       // an abomination whose off-tank has this many stacks is taken over by a fresher off-tank
 #define PB_KT_GRAB_MAX_MS 8000        // an add grab gives up after 8 s (back to the spot)
 #define PB_KT_NOVA_RANGE 9.0f         // Frost Nova radius 10 yd (spell 10230, radius index 13), 1 yd margin
+#define PB_KT_ABOM_FINISH_PCT 90.0f  // fix44: an abomination at or below this health is finished: no tank wait, melee focus lowest health
 #define PB_KT_ABOM_PAUSE_MS 2500      // damage dealers start on an abomination 2.5 s after a tank has it (user test 2)
+#define PB_KT_ABOM_HIT_ROOM 3000.0f   // fix51: ranged threat line on a held abomination keeps room for one big hit (Fireball crit ~3k)
 #define PB_KT_ABOM_EDGE 14.0f         // phase 1: an off-tank holds its abomination on this circle round the middle (user 14:4x: 8 yd
                                       // was too close to the raid; test 15:33: at 11 yd the abomination ended 8 yd from the middle,
                                       // in the stack, and killed mage Zalipel when it left the tank)
-#define PB_KT_ABOM_PAUSE_RANGED_MS 6000 // ranged wait longer than melee (test 15:33:01: a mage's Fire Blast + 3 Fireballs 2.5 s after
-                                        // the tank took it pulled it off the tank)
+#define PB_KT_ABOM_PAUSE_RANGED_MS 6000 // fix52: only the "moving restarts the pause" window now (the ranged 6 s wait, test 15:33:01,
+                                        // is replaced by the fix51 threat line)
 #define PB_KT_ABOM_SIDESTEP 6.0f      // .. this far along the circle from the abomination (it faces along the circle, not the raid)
 #define PB_KT_P1_ABOM_RADIUS 28.0f    // phase 1: off-tanks start toward an abomination this close to the middle ..
-#define PB_KT_P1_MEET 17.0f           // .. and meet it at most this far from the middle (wake circle 17.8 yd, worst case)
+#define PB_KT_P1_MEET 17.0f           // fix46: back from 20 // .. and meet it at most this far from the middle (wake circle 17.8 yd, worst case)
 #define PB_KT_WEAVER_ENGAGE 48.0f     // phase 1: ranged shoot a soul weaver this close to the middle (>= 13.8 yd from its alcove centre)
-#define PB_KT_ALCOVE_SAFE 44.5f       // phase 1: a step-behind point keeps this from every alcove centre (30 yd wake + 14 yd wander)
-#define PB_KT_P1_TANK_REACH 24.0f     // .. so a tank may hit an abomination up to here (17 yd + its reach)
+#define PB_KT_ALCOVE_SAFE 44.5f       // fix46: back from 41 // phase 1: a step-behind point keeps this from every alcove centre (30 yd wake + 14 yd wander)
+#define PB_KT_P1_TANK_REACH 24.0f     // fix46: back from 27 // .. so a tank may hit an abomination up to here (17 yd + its reach)
 #define PB_KT_GRAB_REST_MS 3000       // an add just released is not grabbed again for 3 s (test 1 flip-flop)
 #define PB_KT_WEAVER_PICKUP 34.0f    // after the yell (alcove adds gone): a free off-tank holds a soul weaver this close to the middle
                                       // from its side (side point ~35-37 yd out stays in heal range of the stack, 40 yd)
+#define PB_KT_WEAVER_REACH 60.0f      // fix37 (test 20:46: 3 weavers 37-58 yd out at the yell, picked at 30 yd, Wail killed 35 in the stack):
+                                      // a free off-tank goes out to a weaver this far from the middle and walks it in to the 34 yd circle
 #define PB_KT_WEAVER_APPROACH 8.0f    // .. it walks to a point this far beside / behind the weaver first (outside its melee reach),
                                       // then steps in, so nobody stands on its inner side (its Wail cone would point at the stack)
 #define PB_KT_ADDLOG_MS 5000          // [KT] add position line every 5 s (one bot per raid)
@@ -26435,12 +26997,29 @@ void PartyBotAI::OnSapphDamage(Unit* pAttacker, uint32 damage, SpellEntry const*
 #define PB_KT_HEAL_THREAT_STEP 1000.0f // .. it heals only while his target has 110% of (own threat + one heal's threat)
 
 static std::mutex s_ktNovaLock;
+// fix47 (Guardians of Icecrown, boss_kelthuzad.cpp mob_guardian_icecrownAI: 5 spawn below 40%, one every 7 s; a 4th Shackle Undead
+// (9484 / 9485 / 10955) releases every shackled guardian): priests shackle at most PB_KT_SHACKLE_MAX, one priest per guardian.
+#define PB_KT_GUARDIAN 16441
+#define PB_KT_SHACKLE_MAX 3
+#define PB_KT_SHACKLE_CLAIM_MS 3000
+static std::mutex s_ktShackleLock;
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_ktShackleClaims; // guardian -> (priest, claim time)
+static bool IsKtShackled(Unit const* pUnit)
+{
+    return pUnit->HasAura(9484) || pUnit->HasAura(9485) || pUnit->HasAura(10955);
+}
 static std::mutex s_ktAbomLock;
 static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_ktAbomHeld; // abomination -> (tank holding it, since)
 static std::map<ObjectGuid, uint32> s_ktNovaClaims; // soldier -> claim time
 // User 2026-11-22 (no overkill): max PB_KT_SOLDIER_CLAIMS ranged bots per soldier (2000 HP); extra bots take the next soldier.
-#define PB_KT_SOLDIER_CLAIMS 2
+// fix41f (tests 22:36, 23:16: soldiers first targeted 0-3 s before they reached the raid, several at 100%; 2 claims, mages only
+// within "near" 20 yd): 3 ranged per soldier, and every soldier within PB_KT_SOLDIER_ALERT_YD of a raid member is "near" (tier 1,
+// before every weaver that is not about to reach someone) and gets a hunter's Concussive Shot. 35 yd = ~12 s of soldier walk
+// (speed 0.41); a weaver crawls at 0.10 (12 yd = ~17 s), so a weaver within 12 yd of someone still comes first (tier 0).
+#define PB_KT_SOLDIER_CLAIMS 3
+#define PB_KT_SOLDIER_ALERT_YD 35.0f
 #define PB_KT_WEAVER_CLOSE 12.0f      // a soul weaver this close (edge) to any raid member is every ranged bot's / healer's first target
+#define PB_KT_WEAVER_HELD_YD 8.0f     // fix41c: an off-tank's side hold counts once the weaver is this close to it (centre to centre)
 #define PB_KT_CLAIM_MS 1500           // a claim not renewed this long is gone (the bot picks every 250 ms)
 #define PB_KT_PICK_MS 250             // phase 1 target pick cache
 #define PB_KT_SLOW_CLAIM_MS 3000      // one hunter per soldier for Concussive Shot (4 s snare)
@@ -26465,6 +27044,7 @@ bool PartyBotAI::IsKtPlan() const
 
 // KT plan: a phase 1 add (abomination, soul weaver, soldier) is alive and fighting in the room: off-tanks keep to the adds (no
 // backup threat on him meanwhile; an off-tank holding a weaver would drop it).
+#define PB_KT_CHAINS_AURA 28410 // Chains of Kel'Thuzad on a raid member (charm, 20 s)
 bool PartyBotAI::IsKtAddFighting() const
 {
     if (!IsKtPlan())
@@ -26475,7 +27055,7 @@ bool PartyBotAI::IsKtAddFighting() const
     for (auto const& tank : GetTankSlots())
         if (tank.second == PB_TANK_SLOT_MT)
             if (Player const* pMt = ObjectAccessor::FindPlayer(tank.first))
-                mtAlive = pMt->IsAlive() && pMt->IsInMap(me);
+                mtAlive = pMt->IsAlive() && pMt->IsInMap(me) && !pMt->HasAura(PB_KT_CHAINS_AURA); // chained MT = gone (test 19:01)
     if (!mtAlive)
         return false;
     for (uint32 entry : { uint32(PB_KT_ABOM), uint32(PB_KT_WEAVER), uint32(PB_KT_SOLDIER) })
@@ -26489,6 +27069,196 @@ bool PartyBotAI::IsKtAddFighting() const
     return false;
 }
 
+// fix36: "healer<n>" and "<class><n>" of a bot like GetNumberName / GetClassNumberName, but through its own PartyBotAI: a chained
+// bot (core charm AI) keeps its number, so nobody's KT slot moves during Chains (test 19:31).
+static void GetKtBotNames(Player* pBot, ObjectGuid leaderGuid, std::string& number, std::string& classNumber)
+{
+    static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage", "warlock", "", "druid" };
+    number.clear();
+    classNumber.clear();
+    PartyBotAI const* pMine = GetOwnPartyBotAI(pBot);
+    if (!pMine)
+        return;
+    uint32 roleRank = 1, classRank = 1;
+    if (Group* pGroup = pBot->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != pBot && pMember->GetGUIDLow() < pBot->GetGUIDLow())
+                    if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                        if (pAI->GetLeaderGuid() == leaderGuid)
+                        {
+                            roleRank += pAI->GetRole() == pMine->GetRole();
+                            classRank += pMember->GetClass() == pBot->GetClass();
+                        }
+    if (pMine->GetRole() == ROLE_HEALER)
+        number = "healer" + std::to_string(roleRank);
+    if (pBot->GetClass() < sizeof(classNames) / sizeof(classNames[0]) && *classNames[pBot->GetClass()])
+        classNumber = classNames[pBot->GetClass()] + std::to_string(classRank);
+}
+
+// fix36 (user spec 2026-11-22 20:3x "2 healers per melee cluster"): the first 4 shamans (Chain Heal: 3 melee on one point) among
+// the healers that no healjob line names heal the melee clusters, 2 per cluster (GUID order: a, a, b, b). Fewer such shamans:
+// the other healers without a healjob fill up (GUID order). -1: a ring healer.
+int PartyBotAI::GetKtMeleeHealCluster() const
+{
+    if (m_role != ROLE_HEALER || !IsKtPlan())
+        return -1;
+    uint32 const now = WorldTimer::getMSTime();
+    if (m_ktHealClusterMs && WorldTimer::getMSTimeDiff(m_ktHealClusterMs, now) < IN_MILLISECONDS)
+        return m_ktHealCluster;
+    m_ktHealClusterMs = now ? now : 1;
+    m_ktHealCluster = -1;
+    std::vector<std::pair<uint32, Player*>> free; // (shaman first, GUID), healers without a healjob
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                    if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->GetRole() == ROLE_HEALER)
+                    {
+                        std::string number, classNumber;
+                        GetKtBotNames(pMember, m_leaderGuid, number, classNumber);
+                        bool job = false;
+                        for (auto const& healJob : m_planCache.healJobs)
+                            job = job || std::find(healJob.second.begin(), healJob.second.end(), number) != healJob.second.end() ||
+                                std::find(healJob.second.begin(), healJob.second.end(), classNumber) != healJob.second.end();
+                        if (!job)
+                            free.push_back({ (pMember->GetClass() == CLASS_SHAMAN ? 0u : 0x80000000u) | pMember->GetGUIDLow(), pMember });
+                    }
+    std::sort(free.begin(), free.end(), [](std::pair<uint32, Player*> const& a, std::pair<uint32, Player*> const& b) { return a.first < b.first; });
+    for (uint32 i = 0; i < free.size() && i < 4; ++i)
+        if (free[i].second == me)
+            m_ktHealCluster = int(i / 2);
+    return m_ktHealCluster;
+}
+
+// fix36 (user spec 2026-11-22 20:3x "dedicate 2 healers per melee cluster"): in phase 2 a cluster healer heals the most hurt of its
+// cluster's melee (below 95%, in reach and sight, not chained) before anyone else; nobody hurt there: the normal raid healing.
+bool PartyBotAI::UpdateKtClusterHeal()
+{
+    if (m_ktPhase != 3 || me->IsNonMeleeSpellCasted(false))
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    int const cluster = GetKtMeleeHealCluster();
+    if (cluster < 0)
+        return false;
+    std::string const spot = cluster ? "kt_meleeb" : "kt_meleea";
+    Player* pLow = nullptr;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->GetRole() == ROLE_MELEE_DPS && pMember->IsAlive() &&
+                    pMember->IsInMap(me) && pMember->GetHealthPercent() < 95.0f && !pMember->HasAura(PB_KT_CHAINS_AURA) &&
+                    (!pLow || pMember->GetHealthPercent() < pLow->GetHealthPercent()) && pAI->GetKtSpotNameFor(3, false) == spot &&
+                    me->IsWithinDist(pMember, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pMember))
+                    pLow = pMember;
+    return pLow && CastMainHeal(pLow, GetHealNeed(pLow));
+}
+
+// fix41 (test 22:11, 22:20:07: one Frost Blast 27808 killed melee1-3 + priest Naqonila; 26% max health per s for ~5 s): in phase 2
+// every healer (cluster and ring, every class) heals the most hurt Frost Blast victim in its reach and sight first. Called from
+// UpdateHealerHeals (every healer's heal path), after Rebirth.
+#define PB_KT_FROST_BLAST 27808
+#define PB_KT_BLAST_SWITCH_PCT 70.0f   // fix68: a healer stops a heal on a non-victim while a victim (+ heals on the way) is under this
+#define PB_KT_BLAST_TICK_SHARE 0.26f   // fix68: one Frost Blast tick (26% max health) added to the heal size
+bool PartyBotAI::UpdateKtFrostBlastHeal()
+{
+    // fix41c (test 22:49: 0 heals, 4 dead to Frost Blast at 22:55:49): not tied to phase 3; with phase 1 adds left after the yell the
+    // healers keep phase 1 (m_ktPhase 1) while he already casts. The aura comes only from him.
+    // fix68 (test 14:52, fix67: two Frost Blasts killed 4 melee each, 14:59:45 and 15:00:20; 26% max health per tick, dead on the
+    // 4th tick; the healers answered with 3 s Healing Wave / Greater Heal that landed too late, all on the same victim, and a healer
+    // already casting never switched): the victim with the lowest health + heals on the way gets a priest's Power Word: Shield
+    // (instant) or the fast heal (Flash Heal / Lesser Healing Wave / Regrowth), sized for the missing health + one more tick; a
+    // healer casting at someone who is not a victim stops that cast while a victim is under PB_KT_BLAST_SWITCH_PCT.
+    if (m_role != ROLE_HEALER || !IsKtPlan() || !IsKtPostYell())
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    Player* pBlast = nullptr;
+    float blastPct = 0.0f;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+        {
+            if (!pMember->IsAlive() || !pMember->IsInMap(me) || !pMember->HasAura(PB_KT_FROST_BLAST) || !pMember->GetMaxHealth() ||
+                !me->IsWithinDist(pMember, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pMember))
+                continue;
+            float const pct = (float(pMember->GetHealth()) + float(GetIncomingHeals(pMember))) * 100.0f / float(pMember->GetMaxHealth());
+            if (pct < 100.0f && (!pBlast || pct < blastPct))
+            {
+                pBlast = pMember;
+                blastPct = pct;
+            }
+        }
+    if (!pBlast)
+        return false;
+    if (me->IsNonMeleeSpellCasted(false))
+    {
+        Spell const* pCast = me->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        Unit const* pOn = pCast ? pCast->m_targets.getUnitTarget() : nullptr;
+        if (!pCast || (pOn && pOn->HasAura(PB_KT_FROST_BLAST)) || blastPct >= PB_KT_BLAST_SWITCH_PCT)
+            return false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: stops %s on %s for Frost Blast victim %s (%.0f%% with heals on the way)",
+            me->GetName(), pCast->m_spellInfo->SpellName[0].c_str(), pOn ? pOn->GetName() : "nobody", pBlast->GetName(), blastPct);
+        me->InterruptNonMeleeSpells(false);
+    }
+    SpellEntry const* pShield = me->GetClass() == CLASS_PRIEST ? m_spells.priest.pPowerWordShield : nullptr;
+    if (pShield && !pBlast->HasAura(6788) && !pBlast->HasAura(pShield->Id) && CanTryToCastSpell(pBlast, pShield) && // 6788 Weakened Soul
+        DoCastSpell(pBlast, pShield) == SPELL_CAST_OK)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: Power Word: Shield on Frost Blast victim %s (%.0f%%)", me->GetName(),
+            pBlast->GetName(), pBlast->GetHealthPercent());
+        return true;
+    }
+    int32 const need = GetHealNeed(pBlast) + int32(float(pBlast->GetMaxHealth()) * PB_KT_BLAST_TICK_SHARE);
+    SpellEntry const* pFast = HasHealKinds(me->GetClass()) ? SelectHealRank(pBlast, PB_HEAL_FAST, need) : nullptr;
+    if (!(pFast && DoCastSpell(pBlast, pFast) == SPELL_CAST_OK) && !CastMainHeal(pBlast, need))
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: heals Frost Blast victim %s first (%.0f%%, %s)", me->GetName(), pBlast->GetName(),
+        pBlast->GetHealthPercent(), pFast ? "fast heal" : "main heal");
+    return true;
+}
+
+// fix57 (user 2026-11-23 10:0x "still lots of death on p2 when frost blast and bolt volley hits"; test 09:53: Volley every 17-18 s,
+// 2563-3407 per hit, 3-12 bots below 50% right before each, 8 dead at 9:05): from PB_KT_VOLLEY_PREP_MS after a Volley until the
+// next one, every healer first heals the raid member in its reach and sight with the lowest health + heals already on the way,
+// while that is below PB_KT_VOLLEY_SAFE_HP (absolute: one Volley kills it). Incoming heals spread the healers over the low ones.
+bool PartyBotAI::UpdateKtVolleyHeal()
+{
+    if (m_role != ROLE_HEALER || !IsKtPlan() || !IsKtPostYell() || me->IsNonMeleeSpellCasted(false))
+        return false;
+    uint32 const volleyAge = GetKtVolleyAgeMs(m_leaderGuid);
+    if (volleyAge < PB_KT_VOLLEY_PREP_MS || volleyAge >= PB_KT_VOLLEY_STALE_MS)
+        return false;
+    // The front tank below 50% (his Frostbolts, 2.6-3.4k): the normal heal path first (no healer jobs on the front tank, plan file).
+    if (Player const* pFront = GetKtFrontTank())
+        if (pFront->IsAlive() && pFront->GetHealthPercent() < 50.0f)
+            return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    Player* pLow = nullptr;
+    int32 lowHp = PB_KT_VOLLEY_SAFE_HP;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+        {
+            if (!pMember->IsAlive() || !pMember->IsInMap(me) || pMember->HasAura(PB_KT_CHAINS_AURA))
+                continue;
+            int32 const hp = int32(pMember->GetHealth()) + GetIncomingHeals(pMember);
+            if (hp < lowHp && me->IsWithinDist(pMember, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pMember))
+            {
+                pLow = pMember;
+                lowHp = hp;
+            }
+        }
+    if (!pLow || !CastMainHeal(pLow, GetHealNeed(pLow)))
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: tops up %s before the next Volley (health %u, %.1f s after the last)", me->GetName(),
+        pLow->GetName(), pLow->GetHealth(), volleyAge / 1000.0f);
+    return true;
+}
+
 // The bot's spot in a phase (0 before the start, 1 phase 1, 2 the yell 5:20-5:35, 3 phase 2); homeBusy: he still stands at home.
 std::string PartyBotAI::GetKtSpotNameFor(uint8 phase, bool homeBusy) const
 {
@@ -26497,34 +27267,168 @@ std::string PartyBotAI::GetKtSpotNameFor(uint8 phase, bool homeBusy) const
     bool const mt = m_role == ROLE_TANK && slot == PB_TANK_SLOT_MT;
     if (phase == 0)
         return "pre_kt";
+    // fix36 (user spec 2026-11-22 20:3x "OT1 takes the boss"): in phase 2 the front tank (UpdateKtFrontTank: the MT, OT1 while the
+    // MT is chained and after, back and forth) stands on spot mt; the other of the two waits on spot ot1 out of his reach.
+    if (m_role == ROLE_TANK && phase == 3 && (mt || slot == PB_TANK_SLOT_OT1))
+    {
+        Player const* pFront = GetKtFrontTank();
+        bool const front = pFront ? pFront == me : mt;
+        if (front)
+            return mt && !m_ktMtWalk ? "anchor_kthome" : "mt";
+        // fix41 (test 22:00, 22:06:44: Chains took MT Agiqefa and OT1 Uruq, OT3 Um stood in and kept him after the charm (taunt
+        // immune, no threat race); MT and OT1 both waited on spot ot1, one Frost Blast (10 yd) apart from nothing): while an off-tank
+        // stands in, the MT waits on ot1 and OT1 on the stand-in's own spot. The next Chains on the stand-in: the MT takes over.
+        if (!mt && pFront)
+        {
+            uint8 const standIn = GetSlotOf(slots, pFront);
+            if (standIn != PB_TANK_SLOT_NONE && standIn > PB_TANK_SLOT_OT1 && uint32(standIn - PB_TANK_SLOT_OT1) + 1 <= 4)
+                return "ot" + std::to_string(uint32(standIn - PB_TANK_SLOT_OT1) + 1);
+        }
+        return "ot1";
+    }
     if (m_role == ROLE_TANK && !mt)
     {
         uint32 const n = slot == PB_TANK_SLOT_NONE ? 0 : uint32(slot - PB_TANK_SLOT_OT1) + 1;
         if (!n || n > 4)
             return phase == 1 ? "kt_p1" : "";
+        if (phase == 3)
+            if (Player const* pFront = GetKtFrontTank())
+                if (pFront == me)
+                    return "mt"; // an off-tank stands in for a chained / dead MT and OT1
         return (phase == 1 ? "kt_p1ot" : "ot") + std::to_string(n);
     }
     if (phase == 1)
         return "kt_p1";
     if (mt)
         return phase == 2 || (phase == 3 && !m_ktMtWalk) ? "anchor_kthome" : "mt";
-    // Phase 2 slots: melee 1-3 cluster a, 4-6 cluster b; ranged ring 1, healers ring 2 (by GUID among this leader's bots).
-    std::vector<uint32> order;
-    if (Group* pGroup = me->GetGroup())
-        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
-            if (Player* pMember = itr->getSource())
-                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
-                    if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_role == m_role)
-                        order.push_back(pMember->GetGUIDLow());
-    std::sort(order.begin(), order.end());
-    uint32 const index = uint32(std::find(order.begin(), order.end(), me->GetGUIDLow()) - order.begin());
-    std::string name;
-    if (m_role == ROLE_MELEE_DPS)
-        name = index < 3 ? "kt_meleea" : index < 6 ? "kt_meleeb" : "";
-    else if (m_role == ROLE_RANGE_DPS && index < 14)
-        name = "kt_r1_" + std::to_string(index + 1);
-    else if (m_role == ROLE_HEALER && index < 14)
-        name = "kt_r2_" + std::to_string(index + 1);
+    // Phase 2 slots (by GUID among this leader's bots). Test 19:31 (Chains 19:38:42: a chained bot runs the core's charm AI, dropped
+    // out of this list, every bot after it moved one ring spot, "stops casting Polymorph for the order" 9 times in 3 s): its own
+    // PartyBotAI through the session (as tank slots).
+    // fix36 (user spec 2026-11-22 20:3x; tests 18:43-19:57: healers on their own ring 33.5 yd were 40-77 yd from half the ranged, 36 of
+    // 54 deaths got no heal in their last 12 s; one Frost Blast killed both melee groups 8 yd apart): melee 1-3 cluster a, 4-6
+    // cluster b (10.5+ yd apart); the first 4 shamans with no healjob line heal the clusters (2 each, spots kt_mh_*); healers and
+    // ranged share the two rings, alternating (kt_r1 24 yd: 4 healer + 4 ranged slots, warlocks there for Shadow Bolt range; kt_r2
+    // 34.5 yd: 4 healer + 12 ranged slots). A healer with a healjob tank takes the free healer slot nearest that tank's spot.
+    // Every slot checked offline (claude/kt_layout.py): >= 10.5 yd between bots, >= 11 yd from the MT, 2 healers within 38 yd.
+    static char const* const healSlots[] = { "kt_r1_1", "kt_r1_3", "kt_r1_5", "kt_r1_7", "kt_r2_3", "kt_r2_7", "kt_r2_11", "kt_r2_15" };
+    static char const* const rangedSlots[] = { "kt_r1_2", "kt_r1_4", "kt_r1_6", "kt_r1_8", "kt_r2_1", "kt_r2_2", "kt_r2_4", "kt_r2_5",
+        "kt_r2_6", "kt_r2_8", "kt_r2_9", "kt_r2_10", "kt_r2_12", "kt_r2_13", "kt_r2_14", "kt_r2_16" };
+    static char const* const clusterHealSlots[] = { "kt_mh_a1", "kt_mh_a2", "kt_mh_b1", "kt_mh_b2" };
+    // The roster walk below is 40 x 40 per bot: worked out once a second (m_ktSlotName).
+    uint32 const nowMs = WorldTimer::getMSTime();
+    if (!m_ktSlotMs || WorldTimer::getMSTimeDiff(m_ktSlotMs, nowMs) >= IN_MILLISECONDS)
+    {
+        m_ktSlotMs = nowMs ? nowMs : 1;
+        m_ktSlotName = [&]() -> std::string {
+            std::vector<std::pair<uint32, Player*>> order; // (sort key, member)
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                            if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_role == m_role)
+                                // ranged: warlocks first (inner ring, 30 yd Shadow Bolt), then by GUID
+                                order.push_back({ (m_role == ROLE_RANGE_DPS && pMember->GetClass() != CLASS_WARLOCK ? 0x80000000u : 0u) |
+                                    pMember->GetGUIDLow(), pMember });
+            std::sort(order.begin(), order.end(), [](std::pair<uint32, Player*> const& a, std::pair<uint32, Player*> const& b) { return a.first < b.first; });
+            uint32 index = 0;
+            while (index < order.size() && order[index].second != me)
+                ++index;
+            std::string name;
+            if (m_role == ROLE_MELEE_DPS)
+                name = index < 3 ? "kt_meleea" : index < 6 ? "kt_meleeb" : "";
+            else if (m_role == ROLE_RANGE_DPS)
+            {
+                // more ranged than ranged slots: the healer slots no healer uses (from the last one back)
+                uint32 healers = 0;
+                if (Group* pGroup = me->GetGroup())
+                    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                        if (Player* pMember = itr->getSource())
+                            if (PartyBotAI const* pAI = GetOwnPartyBotAI(pMember))
+                                if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_role == ROLE_HEALER && pAI->GetKtMeleeHealCluster() < 0)
+                                    ++healers;
+                uint32 const rangedCount = sizeof(rangedSlots) / sizeof(rangedSlots[0]);
+                uint32 const healCount = sizeof(healSlots) / sizeof(healSlots[0]);
+                if (index < rangedCount)
+                    name = rangedSlots[index];
+                else if (index - rangedCount < healCount && healCount - 1 - (index - rangedCount) >= healers)
+                    name = healSlots[healCount - 1 - (index - rangedCount)];
+            }
+            else if (m_role == ROLE_HEALER)
+            {
+                int const cluster = GetKtMeleeHealCluster();
+                if (cluster >= 0)
+                {
+                    // its place among the healers of its cluster (GUID order)
+                    uint32 rank = 0;
+                    for (auto const& entry : order)
+                        if (entry.second == me)
+                            break;
+                        else if (PartyBotAI const* pAI = GetOwnPartyBotAI(entry.second))
+                            rank += pAI->GetKtMeleeHealCluster() == cluster;
+                    if (rank < 2)
+                        name = clusterHealSlots[cluster * 2 + rank];
+                }
+                else
+                {
+                    // Ring healers: those with a healjob tank first (in plan order), each takes the free healer slot nearest its tank's
+                    // phase 2 spot; then the others in GUID order.
+                    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+                    PartyBotPlanExtras const& ex = m_planCache;
+                    std::vector<Player*> ring, done;
+                    for (auto const& entry : order)
+                        if (PartyBotAI const* pAI = GetOwnPartyBotAI(entry.second))
+                            if (pAI->GetKtMeleeHealCluster() < 0)
+                                ring.push_back(entry.second);
+                    std::vector<bool> taken(sizeof(healSlots) / sizeof(healSlots[0]), false);
+                    auto takeNearest = [&](Player* pHealer, PartyBotSpot const* pNear) -> std::string
+                    {
+                        int best = -1;
+                        float bestD = 0.0f;
+                        for (uint32 i = 0; i < taken.size(); ++i)
+                        {
+                            if (taken[i])
+                                continue;
+                            PartyBotSpot const* pSlot = FindSpot(spots, healSlots[i]);
+                            float const d = pSlot && pNear ? std::hypot(pSlot->x - pNear->x, pSlot->y - pNear->y) : float(i);
+                            if (best < 0 || d < bestD)
+                            {
+                                best = int(i);
+                                bestD = d;
+                            }
+                        }
+                        if (best < 0)
+                            return "";
+                        taken[best] = true;
+                        done.push_back(pHealer);
+                        return healSlots[best];
+                    };
+                    for (auto const& job : ex.healJobs)
+                        for (Player* pHealer : ring)
+                        {
+                            if (std::find(done.begin(), done.end(), pHealer) != done.end())
+                                continue;
+                            std::string number, classNumber;
+                            GetKtBotNames(pHealer, m_leaderGuid, number, classNumber);
+                            if (std::find(job.second.begin(), job.second.end(), number) == job.second.end() &&
+                                std::find(job.second.begin(), job.second.end(), classNumber) == job.second.end())
+                                continue;
+                            std::string const got = takeNearest(pHealer, FindSpot(spots, job.first.c_str()));
+                            if (pHealer == me)
+                                name = got;
+                        }
+                    for (Player* pHealer : ring)
+                        if (std::find(done.begin(), done.end(), pHealer) == done.end())
+                        {
+                            std::string const got = takeNearest(pHealer, nullptr);
+                            if (pHealer == me)
+                                name = got;
+                        }
+                }
+            }
+            return name;
+        }();
+    }
+    std::string const name = m_ktSlotName;
     if (name.empty() || !homeBusy)
         return name;
     // Brief A6.2: nobody nearer to him than the MT at 5:35 (he attacks the nearest): a slot near his home waits beside it.
@@ -26542,6 +27446,136 @@ std::string PartyBotAI::GetKtSpotNameFor(uint8 phase, bool homeBusy) const
 std::string PartyBotAI::GetKtSpotName() const
 {
     return GetKtSpotNameFor(m_ktPhase, m_ktHomeBusy);
+}
+
+// fix36 (user spec 2026-11-22 20:3x): shared per raid (leader).
+static std::mutex s_ktFrontLock;
+static std::map<ObjectGuid, ObjectGuid> s_ktFront;                          // leader -> front tank (spot mt)
+static std::map<ObjectGuid, std::pair<ObjectGuid, uint32>> s_ktVictimSince; // leader -> (his victim, since)
+static std::map<ObjectGuid, uint32> s_ktWipeMs;                             // leader -> last Chains threat wipe
+
+// fix59 (user 2026-11-23 10:5x: "tanks idle after MC ... must not break sheep so no mega attacks or dots"; test 10:28: after each
+// Chains he hit raid members 1-4 s, once 10 s, while OT2-OT4 stood on their spots): Kel'Thuzad phase 2, a tank that is not the front
+// tank keeps off him (fix56), except for PB_KT_RUSH_MS after a Chains wipe while he attacks anyone but the front tank: then every
+// free tank runs in and hits him (taunt immune: threat only) until he is on the front tank. Sheep / fear on the charmed: no area
+// or chain spell next to a crowd-controlled enemy (CanTryToCastSpell area rule, IsChainSpellSafe), only single-target hits on him.
+#define PB_KT_RUSH_MS 15000
+bool PartyBotAI::IsKtHoldOffBoss() const
+{
+    if (!IsKtPlan() || m_ktPhase != 3)
+        return false;
+    Player const* pFront = GetKtFrontTank();
+    if (!pFront || pFront == me)
+        return false;
+    if (GetKtWipeAgeMs() < PB_KT_RUSH_MS)
+        if (Creature const* pKt = me->FindNearestCreature(PB_KT_ENTRY, PB_KT_SEARCH, true))
+            if (pKt->GetVictim() && pKt->GetVictim() != pFront)
+                return false; // rush: he is loose on someone else
+    return true;
+}
+
+uint32 PartyBotAI::GetKtWipeAgeMs() const
+{
+    std::lock_guard<std::mutex> lock(s_ktFrontLock);
+    auto const itr = s_ktWipeMs.find(m_leaderGuid);
+    if (itr == s_ktWipeMs.end())
+        return UINT32_MAX;
+    uint32 const age = WorldTimer::getMSTimeDiff(itr->second, WorldTimer::getMSTime());
+    return age < 60000 ? age : UINT32_MAX;
+}
+
+// Chains of Kel'Thuzad: DoChains casts it and calls DoResetThreat in the same tick (boss_kelthuzad.cpp). Every bot looks for a
+// fresh chain aura (under 3 s old) on a raid member; the first to see it notes the wipe (a chained bot runs no PartyBotAI update).
+void PartyBotAI::UpdateKtWipe(uint32 now)
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (SpellAuraHolder const* pChain = pMember->GetSpellAuraHolder(PB_KT_CHAINS_AURA))
+            {
+                int32 const elapsed = pChain->GetAuraMaxDuration() - pChain->GetAuraDuration();
+                if (elapsed < 0 || elapsed >= 3000)
+                    continue;
+                uint32 const at = now - uint32(elapsed);
+                std::lock_guard<std::mutex> lock(s_ktFrontLock);
+                auto const known = s_ktWipeMs.find(m_leaderGuid);
+                if (known != s_ktWipeMs.end() && WorldTimer::getMSTimeDiff(known->second, at) < 10000)
+                    return;
+                s_ktWipeMs[m_leaderGuid] = at ? at : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] Chains on %s (seen by %s, %d ms ago): threat wiped; damage dealers hold %u s, "
+                    "nobody waits for tank threat after %u s", pMember->GetName(), me->GetName(), elapsed, PB_KT_WIPE_HOLD_MS / IN_MILLISECONDS,
+                    PB_KT_WIPE_MAX_MS / IN_MILLISECONDS);
+                return;
+            }
+}
+
+Player* PartyBotAI::GetKtFrontTank() const
+{
+    std::lock_guard<std::mutex> lock(s_ktFrontLock);
+    auto const itr = s_ktFront.find(m_leaderGuid);
+    return itr == s_ktFront.end() ? nullptr : ObjectAccessor::FindPlayer(itr->second);
+}
+
+// User spec 2026-11-22 20:3x ("Chains: OT1 takes the boss"; brief A13.2 / A13.4): the front tank stands on spot mt and is the only
+// tank that hits him (taunt immune: the backup's threat would only pull him around). Chains takes the MT (his target) and wipes
+// the threat: OT1 walks to spot mt and takes him; when the charm ends the old MT waits on spot ot1 and is the backup for the next
+// Chains (back and forth). A dead / chained front tank: the next living, free one of MT, OT1, OT2, OT3, OT4. He stays 2 s on the
+// other of MT / OT1 (threat): that one is the front tank.
+Player* PartyBotAI::UpdateKtFrontTank(uint32 now)
+{
+    Creature* pKt = me->FindNearestCreature(PB_KT_ENTRY, PB_KT_SEARCH, true);
+    std::vector<Player*> bySlot(PB_TANK_SLOT_OT1 + 4, nullptr);
+    for (auto const& tank : GetTankSlots())
+        if (tank.second < bySlot.size())
+            bySlot[tank.second] = ObjectAccessor::FindPlayer(tank.first);
+    Unit* pVictim = pKt ? pKt->GetVictim() : nullptr;
+    // fix57 (user 2026-11-23 10:0x "offtanks are idling after MC until kelthuzad is loose on dps or healer"; test 09:53, Chains
+    // 10:01:06: the new front tank Zipecaj was frozen by Frost Blast 10:01:09 (4.9 s), he hit Dimedururuw, Asozi, Evapaji for 10 s
+    // while OT3 / OT4 stood on their spots): a tank frozen by Frost Blast is no front tank while he attacks someone else.
+    auto const usable = [this, pVictim](Player const* pTank)
+    {
+        return pTank && pTank->IsAlive() && pTank->IsInMap(me) && !pTank->HasAura(PB_KT_CHAINS_AURA) &&
+            !(pTank->HasAura(PB_KT_FROST_BLAST) && pVictim != pTank);
+    };
+    Player* pMt = bySlot[PB_TANK_SLOT_MT];
+    Player* pOt1 = bySlot[PB_TANK_SLOT_OT1];
+    std::lock_guard<std::mutex> lock(s_ktFrontLock);
+    Player* pFront = nullptr;
+    auto const known = s_ktFront.find(m_leaderGuid);
+    if (known != s_ktFront.end())
+        pFront = ObjectAccessor::FindPlayer(known->second);
+    Player* const pBefore = pFront;
+    char const* why = nullptr;
+    auto& since = s_ktVictimSince[m_leaderGuid];
+    if (!pVictim || since.first != pVictim->GetObjectGuid())
+        since = { pVictim ? pVictim->GetObjectGuid() : ObjectGuid(), now ? now : 1 };
+    if (pVictim && pVictim != pFront && (pVictim == pMt || pVictim == pOt1) && usable(static_cast<Player*>(pVictim)) &&
+        WorldTimer::getMSTimeDiff(since.second, now) >= PB_KT_FRONT_FOLLOW_MS)
+    {
+        pFront = static_cast<Player*>(pVictim);
+        why = "he stays on it";
+    }
+    if (!usable(pFront))
+    {
+        why = !pFront ? "phase 2 began" : !pFront->IsAlive() ? "the front tank died" : pFront->HasAura(PB_KT_CHAINS_AURA) ?
+            "the front tank is chained" : "the front tank is frozen (Frost Blast) and he hits someone else";
+        pFront = nullptr;
+        for (uint8 slot = PB_TANK_SLOT_MT; slot < bySlot.size() && !pFront; ++slot)
+            if (usable(bySlot[slot]))
+                pFront = bySlot[slot];
+    }
+    if (pFront != pBefore)
+    {
+        if (pFront)
+            s_ktFront[m_leaderGuid] = pFront->GetObjectGuid();
+        else
+            s_ktFront.erase(m_leaderGuid);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] front tank (spot mt): %s -> %s (%s; he hits %s)", pBefore ? pBefore->GetName() : "none",
+            pFront ? pFront->GetName() : "none", why ? why : "", pVictim ? pVictim->GetName() : "nobody");
+    }
+    return pFront;
 }
 
 bool PartyBotAI::UpdateKelThuzad()
@@ -26587,25 +27621,69 @@ bool PartyBotAI::UpdateKelThuzad()
         // Test 15:46:06-16 (phase 1 cleared with 39 alive, held through the yell; at 5:35 everyone walked to its phase 2 slot with
         // soldiers / weavers still coming: 21 dead in 10 s): the hold lasts into phase 2 (3) too. The MT then tanks him at his home
         // (27 yd from the stack, in heal range) and walks him in only once the adds are dead; damage dealers leave him alone meanwhile.
+        // fix42 (test 00:00: 4 weavers held by off-tanks + 6 soldiers kept the raid on phase 1 from the yell 5:04 till 6:02; he fought
+        // from 5:15 untouched, damage only from 6:11, 99% at the wipe): a weaver an off-tank holds no longer counts, and from
+        // PB_KT_ADDS_HOLD_MAX_MS after he starts fighting only a soldier within PB_KT_ADDS_SOLDIER_YD of the middle still holds.
+        if (phase == 3 && !m_ktFightsMs)
+            m_ktFightsMs = now ? now : 1;
+        else if (phase != 3)
+            m_ktFightsMs = 0;
         if (phase == 2 || phase == 3)
         {
             if (!m_ktAddsLeftMs || WorldTimer::getMSTimeDiff(m_ktAddsLeftMs, now) >= 500)
             {
                 m_ktAddsLeftMs = now ? now : 1;
-                m_ktAddsLeft = false;
+                // fix53 (test 08:28: 08:33:37-51 ~290 "phase 1 <-> 3" switches in 15 s, the raid walked back and forth between its
+                // phase 1 and phase 2 spots through the weavers): every bot counts the same adds (within 60 yd of the middle, not of
+                // itself) and the hold ends only after PB_KT_ADDS_RELEASE_MS with none (a weaver's target flicking to a tank or a
+                // bot's own move no longer ends it); a new loose add starts it again at once.
+                bool seen = false, weaverLoose = false;
+                bool const late = m_ktFightsMs && WorldTimer::getMSTimeDiff(m_ktFightsMs, now) >= PB_KT_ADDS_HOLD_MAX_MS;
                 for (uint32 entry : { uint32(PB_KT_SOLDIER), uint32(PB_KT_WEAVER) })
                 {
                     std::list<Creature*> found;
-                    me->GetCreatureListWithEntryInGrid(found, entry, 60.0f);
+                    me->GetCreatureListWithEntryInGrid(found, entry, 120.0f);
                     for (Creature const* pAdd : found)
-                        m_ktAddsLeft = m_ktAddsLeft || (pAdd->IsAlive() && pAdd->IsInCombat());
+                    {
+                        if (!pAdd->IsAlive() || !pAdd->IsInCombat() || pAdd->GetDistance2d(pMid->x, pMid->y) > 60.0f)
+                            continue;
+                        // fix48 (test 01:19: at 01:26:29 the raid left the stack for its ring spots while 3 loose weavers 25-36 yd
+                        // out hit a mage / druid / hunter; Wail of Souls killed 11 in 50 s): only a weaver a tank holds stops
+                        // counting; a loose weaver always keeps the raid on phase 1 (no 10 s limit).
+                        if (entry == PB_KT_WEAVER && pAdd->GetVictim() &&
+                            GetSlotOf(GetTankSlots(), pAdd->GetVictim()) != PB_TANK_SLOT_NONE)
+                            continue;
+                        if (entry == PB_KT_SOLDIER && late && pAdd->GetDistance2d(pMid->x, pMid->y) > PB_KT_ADDS_SOLDIER_YD)
+                            continue;
+                        if (entry == PB_KT_WEAVER)
+                            weaverLoose = true;
+                        else
+                            seen = true;
+                    }
                 }
+                // fix60b (user 2026-11-23 11:3x "in p2 intro they looped between center (p1 position) and spread (p2 position) so many
+                // times due to weaver"; test 11:28, 11:34:13-34: every bot flipped phase 1 <-> 3 every 5 s, both weavers held by
+                // OT2 / OT1, their target flicking off the tank for a moment): once released, a weaver starts the hold again only
+                // after it is off its tank for PB_KT_WEAVER_LOOSE_MS in a row; while holding, a loose weaver keeps it at once.
+                if (!weaverLoose)
+                    m_ktWeaverLooseMs = 0;
+                else if (!m_ktWeaverLooseMs)
+                    m_ktWeaverLooseMs = now ? now : 1;
+                if (weaverLoose && (m_ktAddsLeft || WorldTimer::getMSTimeDiff(m_ktWeaverLooseMs, now) >= PB_KT_WEAVER_LOOSE_MS))
+                    seen = true;
+                if (seen)
+                    m_ktAddsSeenMs = now ? now : 1;
+                m_ktAddsLeft = seen || (m_ktAddsSeenMs && WorldTimer::getMSTimeDiff(m_ktAddsSeenMs, now) < PB_KT_ADDS_RELEASE_MS);
             }
             if (m_ktAddsLeft && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
                 phase = 1;
         }
         else
+        {
             m_ktAddsLeft = false;
+            m_ktAddsSeenMs = 0;
+            m_ktWeaverLooseMs = 0;
+        }
     }
     else
         m_ktStartMs = 0;
@@ -26651,10 +27729,22 @@ bool PartyBotAI::UpdateKelThuzad()
             m_ktP2Ms = 0;
             m_ktArriveMs = 0;
             m_ktWeaverGuid.Clear();
+            std::lock_guard<std::mutex> lock(s_ktFrontLock); // fix36: a new fight starts with the MT in front, no wipe
+            s_ktFront.erase(m_leaderGuid);
+            s_ktVictimSince.erase(m_leaderGuid);
+            s_ktWipeMs.erase(m_leaderGuid);
         }
         m_ktPhase = phase;
+        m_ktSlotMs = 0; // the phase 2 slot is worked out again
     }
-    m_ktHomeBusy = pKt && pKt->GetDistance2d(pHome->x, pHome->y) <= PB_KT_HOME_BUSY;
+    UpdateKtWeaverWalk(pMid->x, pMid->y);
+    m_ktHomeBusy =pKt && pKt->GetDistance2d(pHome->x, pHome->y) <= PB_KT_HOME_BUSY;
+    if (phase == 3)
+    {
+        UpdateKtWipe(now);
+        if (m_role == ROLE_TANK)
+            UpdateKtFrontTank(now);
+    }
     if (phase == 3 && !m_ktArriveMs && pKt->GetDistance2d(pMid->x, pMid->y) <= PB_KT_ARRIVED)
     {
         m_ktArriveMs = now ? now : 1;
@@ -26717,7 +27807,13 @@ bool PartyBotAI::UpdateKelThuzad()
     // Detonate Mana (27819, test 17:25:19: Paw's detonation hit ~15 stacked bots for 1.5-3k each): on a random mana user, after 5 s it
     // burns half its mana and deals that much nature damage to friendly players within 10 yd (claude/KT_CHECKLIST.md). The bot walks
     // 14 yd straight out from the stack centre (no cast meanwhile) and goes back to its spot when the aura is gone.
-    if (me->HasAura(27819))
+    // fix36: in phase 2 the slots keep 10.5 yd between bots (claude/kt_layout.py); walking 14 yd out would take an inner ring bot
+    // into the outer ring and out of its healers' reach: it walks only when a raid member stands within 10.5 yd.
+    bool detonateNear = m_ktPhase != 3;
+    if (!detonateNear && me->HasAura(27819))
+        for (Player const* pOther : GetKtRaid())
+            detonateNear = detonateNear || (pOther != me && me->GetDistance(pOther, SizeFactor::None) < 10.5f);
+    if (me->HasAura(27819) && (detonateNear || m_ktDetonateOut))
     {
         if (!m_ktDetonateOut)
         {
@@ -26756,8 +27852,11 @@ bool PartyBotAI::UpdateKelThuzad()
             m_roleSpotName.empty() ? "none" : m_roleSpotName.c_str(), want.c_str());
         GoToRoleSpot();
     }
+    UpdateKtRangeStepIn(pKt, spots, phase, now);
     // The first seconds of phase 2: a healer heals only while his target keeps him (heal threat goes to him too).
-    if (phase == 3 && m_role == ROLE_HEALER && WorldTimer::getMSTimeDiff(m_ktP2Ms, now) < PB_KT_HEAL_HOLD_MAX_MS)
+    // fix36: also the 6 s after each Chains threat wipe (spec "OT1 takes the boss": a heal would take him first).
+    if (phase == 3 && m_role == ROLE_HEALER && (WorldTimer::getMSTimeDiff(m_ktP2Ms, now) < PB_KT_HEAL_HOLD_MAX_MS ||
+        GetKtWipeAgeMs() < PB_KT_WIPE_MAX_MS))
         if (Unit* pVictim = pKt->GetVictim())
             if (pVictim != me && pVictim->GetHealthPercent() >= PB_KT_HEAL_HOLD_HP)
             {
@@ -26777,6 +27876,32 @@ bool PartyBotAI::UpdateKelThuzad()
                 }
             }
 
+    // fix40 (user 2026-11-22 22:0x "frost blast fucking nuking the melees"; test 22:00 at 22:07:37: he was on OT3, the melee followed
+    // him into reach and both clusters stood 0-9 yd apart, one Frost Blast (10 yd) killed 5): in phase 2 a melee cluster stands
+    // PB_KT_CLUSTER_YD from him, 50 deg left / right of his back (seen from the one he hits), wherever he is: the clusters 12.3 yd
+    // apart, 11+ yd from his target. The hold point moves with him (melee reach exception); the spot name stays.
+    if (phase == 3 && m_role == ROLE_MELEE_DPS && !m_aggroRunToMt)
+    {
+        std::string const cluster = GetKtSpotName();
+        Unit const* pVictim = pKt->GetVictim();
+        if ((cluster == "kt_meleea" || cluster == "kt_meleeb") && pVictim && pVictim != me &&
+            (!m_ktClusterMs || WorldTimer::getMSTimeDiff(m_ktClusterMs, now) >= 500))
+        {
+            m_ktClusterMs = now ? now : 1;
+            float const back = std::atan2(pKt->GetPositionY() - pVictim->GetPositionY(), pKt->GetPositionX() - pVictim->GetPositionX());
+            float const angle = back + (cluster == "kt_meleea" ? 1.0f : -1.0f) * 50.0f * float(M_PI) / 180.0f;
+            float const x = pKt->GetPositionX() + PB_KT_CLUSTER_YD * std::cos(angle);
+            float const y = pKt->GetPositionY() + PB_KT_CLUSTER_YD * std::sin(angle);
+            if (std::hypot(m_holdX - x, m_holdY - y) > 1.5f)
+            {
+                float z = pKt->GetPositionZ();
+                me->UpdateGroundPositionZ(x, y, z);
+                std::string const own = m_roleSpotName;
+                OrderHoldSpot(me->GetMapId(), x, y, z);
+                m_roleSpotName = own;
+            }
+        }
+    }
     LogKtAdds(pKt, now);
     UpdateKtAddWatch(now);
     CheckKtWastedCast(now);
@@ -26784,14 +27909,217 @@ bool PartyBotAI::UpdateKelThuzad()
         return true;
     if (UpdateKtAddTank())
         return true;
+    if (UpdateKtShackle())
+        return true;
+    if (UpdateKtFrostWard())
+        return true;
     if (UpdateKtFrostNova())
         return true;
     if (UpdateKtConcussive())
+        return true;
+    if (UpdateKtMageSoldierBlast())
+        return true;
+    if (UpdateKtSoldierDots())
+        return true;
+    if (UpdateKtLifeTap())
+        return true;
+    if (UpdateKtWarlockDots())
         return true;
     if (UpdateKtHealerDamage())
         return true;
     return false;
 }
+
+// fix43 (user 2026-11-23, raid video: "range go to the green circle edge and nuke weavers before they even get close"; test 00:00: 4
+// weavers still alive 26 yd out at the yell, the stack reaches only ~30 yd): in phase 1 a mage / warlock with no weaver in reach of the
+// stack walks out toward the unheld weaver nearest the middle until it is in reach, at most PB_KT_WEAVER_WALK_MAX from the middle
+// (an alcove add wakes within ~21 yd of a bot, BasicAI GetAttackDistance; the nearest sleeping add stands ~48 yd from the middle),
+// spread sideways by GUID. Mobile: the point follows the weaver; back to its spot when no such weaver is left, a soldier comes within
+// PB_KT_WEAVER_WALK_SOLDIER of it, it drops below half health, its target is a soldier, or the phase / fight ends. Hunters and
+// healers stay on soldier duty.
+#define PB_KT_WEAVER_WALK_MAX 17.5f // fix46: inside the old 18 yd circle (was 19.5)
+#define PB_KT_WEAVER_WALK_SOLDIER 12.0f
+#define PB_KT_WEAVER_WALK_PAUSE_MS 8000 // fix49: no new walk this long after one ended
+#define PB_KT_WEAVER_WALK_MIN 6.0f      // fix45: a new walk only for a point at least this far out
+void PartyBotAI::UpdateKtWeaverWalk(float midX, float midY)
+{
+    bool const caster = m_role == ROLE_RANGE_DPS && (me->GetClass() == CLASS_MAGE || me->GetClass() == CLASS_WARLOCK);
+    Creature* pWant = nullptr;
+    Creature* pKeep = nullptr;
+    // fix49 (test 01:30: Arodedah started + ended 8 walks in 3 s at 01:33:25-28: its target flipped to a soldier every second and
+    // ended the walk): a soldier target only stops a walk from starting; after a walk ends no new one for PB_KT_WEAVER_WALK_PAUSE_MS.
+    uint32 const nowMs = WorldTimer::getMSTime();
+    bool const paused = m_ktWalkEndMs && WorldTimer::getMSTimeDiff(m_ktWalkEndMs, nowMs) < PB_KT_WEAVER_WALK_PAUSE_MS;
+    if (caster && m_ktPhase == 1 && me->IsAlive() && me->IsInCombat() && !m_polyWalk && me->GetHealthPercent() >= 50.0f &&
+        !me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) &&
+        (m_ktWeaverWalk || (!paused && !(me->GetVictim() && me->GetVictim()->GetEntry() == PB_KT_SOLDIER))))
+    {
+        float const reach = GetKtReach();
+        bool soldierNear = false;
+        {
+            std::list<Creature*> soldiers;
+            me->GetCreatureListWithEntryInGrid(soldiers, PB_KT_SOLDIER, PB_KT_WEAVER_WALK_SOLDIER);
+            for (Creature const* pS : soldiers)
+                soldierNear = soldierNear || (pS->IsAlive() && pS->IsInCombat());
+        }
+        std::list<Creature*> weavers;
+        me->GetCreatureListWithEntryInGrid(weavers, PB_KT_WEAVER, 80.0f);
+        float const maxMid = IsKtPostYell() ? 60.0f : PB_KT_WEAVER_ENGAGE;
+        float best = 0.0f;
+        bool inReachFromStack = false;
+        for (Creature* pW : weavers)
+        {
+            if (!pW->IsAlive() || !pW->IsInCombat() || !IsValidHostileTarget(pW))
+                continue;
+            Unit* pHolder = pW->GetVictim();
+            if (pHolder && pHolder->GetTypeId() == TYPEID_PLAYER && GetSlotOf(GetTankSlots(), pHolder) != PB_TANK_SLOT_NONE &&
+                pW->GetDistance(pHolder, SizeFactor::None) <= PB_KT_WEAVER_HELD_YD)
+                if (PartyBotAI const* pHolderAI = GetOwnPartyBotAI(static_cast<Player*>(pHolder)))
+                    if (pHolderAI->m_ktWeaverGuid == pW->GetObjectGuid())
+                        continue; // held by its off-tank: shot from the stack, nobody walks
+            float const fromMid = pW->GetDistance2d(midX, midY);
+            if (fromMid > maxMid)
+                continue;
+            if (std::hypot(pW->GetPositionX() - m_ktStackX, pW->GetPositionY() - m_ktStackY) <= reach - 2.0f)
+                inReachFromStack = true;
+            if (m_ktWeaverWalk && pW->GetObjectGuid() == m_ktWalkGuid)
+                pKeep = pW;
+            if (!pWant || fromMid < best)
+            {
+                pWant = pW;
+                best = fromMid;
+            }
+        }
+        // fix45 (test 01:00: 760 walk starts + 760 ends in 4 min, the edge of "in reach from the stack" flipped every tick; bots ran
+        // 16 yd out and back instead of casting): a walk keeps its weaver and its point until that weaver is dead / held / gone (or
+        // a soldier near, low health, soldier target, phase end); a new walk needs PB_KT_WEAVER_WALK_MIN yd.
+        if (soldierNear)
+            pWant = nullptr;
+        else if (pKeep)
+            pWant = pKeep;
+        else if (inReachFromStack)
+            pWant = nullptr;
+    }
+    if (pWant && pKeep && pWant == pKeep)
+        return; // same weaver: stays on its point (no move back and forth)
+    if (pWant)
+    {
+        float const fromMid = pWant->GetDistance2d(midX, midY);
+        float const r = std::min(PB_KT_WEAVER_WALK_MAX, std::max(0.0f, fromMid - (GetKtReach() - 3.0f)));
+        if (r >= PB_KT_WEAVER_WALK_MIN && fromMid > 1.0f)
+        {
+            m_ktWalkGuid = pWant->GetObjectGuid();
+            float const dx = (pWant->GetPositionX() - midX) / fromMid;
+            float const dy = (pWant->GetPositionY() - midY) / fromMid;
+            float const side = (float(int32(me->GetGUIDLow() % 5)) - 2.0f) * 2.5f;
+            float x = midX + dx * r - dy * side;
+            float y = midY + dy * r + dx * side;
+            float const out = std::hypot(x - midX, y - midY);
+            if (out > PB_KT_WEAVER_WALK_MAX)
+            {
+                x = midX + (x - midX) * PB_KT_WEAVER_WALK_MAX / out;
+                y = midY + (y - midY) * PB_KT_WEAVER_WALK_MAX / out;
+            }
+            if (!m_ktWeaverWalk || std::hypot(m_holdX - x, m_holdY - y) > 3.0f)
+            {
+                float z = me->GetPositionZ();
+                me->UpdateGroundPositionZ(x, y, z);
+                std::string const own = m_roleSpotName;
+                OrderHoldSpot(me->GetMapId(), x, y, z);
+                m_roleSpotName = own;
+                if (!m_ktWeaverWalk)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: walks out toward %s (%.1f yd from the middle), stands %.1f yd out",
+                        me->GetName(), GetLogName(pWant).c_str(), fromMid, std::hypot(x - midX, y - midY));
+                m_ktWeaverWalk = true;
+            }
+            return;
+        }
+    }
+    if (m_ktWeaverWalk && !me->IsNonMeleeSpellCasted(false))
+    {
+        m_ktWeaverWalk = false;
+        m_ktWalkEndMs = nowMs ? nowMs : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: weaver walk over: back to its spot", me->GetName());
+        GoToRoleSpot();
+    }
+}
+
+// fix47: below 40% (phase 3 of the script) every priest keeps its own guardian shackled: a priest with a claimed guardian re-casts
+// when the shackle is gone; otherwise it claims the unshackled, unclaimed guardian nearest to it in Shackle range while fewer than
+// PB_KT_SHACKLE_MAX guardians are shackled or claimed (a 4th releases all). Healing comes first: only while nobody is under 50%.
+bool PartyBotAI::UpdateKtShackle()
+{
+    SpellEntry const* pShackle = m_spells.priest.pShackleUndead;
+    if (!pShackle || me->GetClass() != CLASS_PRIEST || m_ktPhase != 3 || !me->IsAlive() || !me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    for (Player const* pMember : GetKtRaid())
+        if (pMember->GetHealthPercent() < 50.0f)
+            return false;
+    std::list<Creature*> guardians;
+    me->GetCreatureListWithEntryInGrid(guardians, PB_KT_GUARDIAN, 100.0f);
+    uint32 const now = WorldTimer::getMSTime();
+    ObjectGuid const myGuid = me->GetObjectGuid();
+    Creature* pCast = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(s_ktShackleLock);
+        for (auto itr = s_ktShackleClaims.begin(); itr != s_ktShackleClaims.end();)
+        {
+            Creature const* pG = me->GetMap()->GetCreature(itr->first);
+            itr = !pG || !pG->IsAlive() ? s_ktShackleClaims.erase(itr) : std::next(itr);
+        }
+        uint32 used = 0;
+        for (Creature* pG : guardians)
+        {
+            if (!pG->IsAlive())
+                continue;
+            auto const claim = s_ktShackleClaims.find(pG->GetObjectGuid());
+            bool const claimedLive = claim != s_ktShackleClaims.end() &&
+                (claim->second.first == myGuid || WorldTimer::getMSTimeDiff(claim->second.second, now) < PB_KT_SHACKLE_CLAIM_MS ||
+                IsKtShackled(pG));
+            if (IsKtShackled(pG) || claimedLive)
+                ++used;
+            if (claim != s_ktShackleClaims.end() && claim->second.first == myGuid)
+            {
+                if (!IsKtShackled(pG))
+                    pCast = pG; // its own guardian broke free: shackle again
+                claim->second.second = now ? now : 1;
+                break;
+            }
+        }
+        if (!pCast)
+        {
+            bool mine = false;
+            for (auto const& claim : s_ktShackleClaims)
+                mine = mine || claim.second.first == myGuid;
+            float best = 0.0f;
+            if (!mine && used < PB_KT_SHACKLE_MAX)
+                for (Creature* pG : guardians)
+                {
+                    auto const other = s_ktShackleClaims.find(pG->GetObjectGuid());
+                    if (!pG->IsAlive() || !pG->IsInCombat() || IsKtShackled(pG) || !CanTryToCastSpell(pG, pShackle) ||
+                        (other != s_ktShackleClaims.end() && WorldTimer::getMSTimeDiff(other->second.second, now) < PB_KT_SHACKLE_CLAIM_MS))
+                        continue; // a stale claim (its priest stopped refreshing it) may be taken over
+                    float const d = me->GetDistance(pG);
+                    if (!pCast || d < best)
+                    {
+                        pCast = pG;
+                        best = d;
+                    }
+                }
+            if (pCast)
+                s_ktShackleClaims[pCast->GetObjectGuid()] = { myGuid, now ? now : 1 };
+        }
+    }
+    if (!pCast || !CanTryToCastSpell(pCast, pShackle))
+        return false;
+    if (DoCastSpell(pCast, pShackle) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: Shackle Undead on %s", me->GetName(), GetLogName(pCast).c_str());
+    return true;
+}
+
+static float GetKtRaidDist(Unit const* pAdd, std::vector<Player*> const& raid, PartyBotTankSlotMap const* pSkipOts); // defined below
 
 // Brief A3.4 / A2 / A6.3: targets this bot leaves alone on the Kel'Thuzad plan.
 bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
@@ -26799,6 +28127,10 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
     if (!m_ktMidValid || !m_ktPhase || pTarget->GetTypeId() != TYPEID_UNIT || !IsKtPlan())
         return false;
     uint32 const entry = pTarget->GetEntry();
+    // fix47: a shackled guardian is hit by nobody (damage breaks it); an unshackled one only by tanks (off-tank pickup,
+    // UpdateKtAddTank); damage dealers and healers stay on him.
+    if (entry == PB_KT_GUARDIAN)
+        return IsKtShackled(pTarget) || m_role != ROLE_TANK;
     bool const meleeLike = m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK;
     bool const ktAdd = entry == PB_KT_SOLDIER || entry == PB_KT_WEAVER || entry == PB_KT_ABOM;
     // User 2026-11-22 13:5x "healers: no damage"; changed by the user 16:3x ("Yes, healers DPS": 14 healers idle 180-220 s of ~260 s):
@@ -26821,37 +28153,78 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
         pTarget->GetVictim() && GetSlotOf(GetTankSlots(), pTarget->GetVictim()) != PB_TANK_SLOT_NONE &&
         GetSlotOf(GetTankSlots(), pTarget->GetVictim()) != PB_TANK_SLOT_MT &&
         pTarget->GetDistance2d(m_ktMidX, m_ktMidY) <= PB_KT_P2_ADD_RADIUS);
-    if (entry == PB_KT_WEAVER && !heldWeaverOut && (m_role == ROLE_TANK ||
-        (m_role == ROLE_MELEE_DPS && (m_ktPhase != 1 || !pTarget->GetVictim() ||
-        GetSlotOf(GetTankSlots(), pTarget->GetVictim()) == PB_TANK_SLOT_NONE))))
+    // fix38 (user 2026-11-22 21:4x "why do melee run at weavers.....all melee died"; test 21:38: 5 melee walked behind weaver #307381
+    // at 21:43:08 when an off-tank was assigned, its Taunt landed 21:43:13, Wail cones on the melee meanwhile and from loose weaver
+    // #307424: all 6 melee dead): melee never fight a soul weaver; ranged and its off-tank kill it.
+    if (entry == PB_KT_WEAVER && m_role == ROLE_MELEE_DPS)
+        return true;
+    if (entry == PB_KT_WEAVER && !heldWeaverOut && m_role == ROLE_TANK)
         return true;
     // Test 2 (user: "a simple 2-3 s DPS pause when the tank has it is enough on this abom"; the 90%-threat rule of test 2 idled the
     // melee): damage dealers hit an abomination once a tank has held it PB_KT_ABOM_PAUSE_MS, then freely (no threat cap on it);
     // before a tank has it they leave it alone (none alive and free: they fight it).
-    if (entry == PB_KT_ABOM && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS))
+    // fix44 (user 2026-11-23 00:55 "melee abandon a 15% abom to attack a full hp one"; log 00:55:48: #305291 turned onto warrior
+    // Rufuzelewi -> "no tank has it yet" -> all melee left it): a damaged abomination (<= PB_KT_ABOM_FINISH_PCT) has no wait.
+    // fix48 (test 01:19: 1,767 melee waits on abominations, 3-5 alive in the middle at once, 90k health each): melee never wait on
+    // an abomination (no tank pause, no "no tank has it yet"); only ranged keep the pause.
+    // fix50 (test 01:30: warrior Unaja died 01:33:21 to a full-health abomination's melee, 3.3k + 3.8k: with no wait the melee pulled
+    // it): the melee wait is back for a full-health abomination; fix44 stays (<= PB_KT_ABOM_FINISH_PCT = no wait, lowest health first).
+    // fix52: the hold clock runs at any health (it was only kept above PB_KT_ABOM_FINISH_PCT; the Concussion Blow gate reads it too).
+    uint32 ktAbomHeldMs = UINT32_MAX;
+    if (entry == PB_KT_ABOM && (m_role == ROLE_RANGE_DPS || m_role == ROLE_MELEE_DPS) && pTarget->GetVictim() &&
+        GetSlotOf(GetTankSlots(), pTarget->GetVictim()) != PB_TANK_SLOT_NONE)
+    {
+        Unit const* pHolder = pTarget->GetVictim();
+        uint32 const now = WorldTimer::getMSTime();
+        std::lock_guard<std::mutex> lock(s_ktAbomLock);
+        auto& held = s_ktAbomHeld[pTarget->GetObjectGuid()];
+        // Test 14:55:19-27 (Hejemebuy taunted #305022, walked it to the hold point without hitting it; damage started after 2.5 s,
+        // it left the tank at 14:55:24 and killed Zad and Examux): the pause counts only once it stands (the tank is there, hitting).
+        // Test 15:52-15:54 (167 "the tank is still bringing it" waits; the tank's small moves restarted it): moving restarts the
+        // pause only until the abomination has stood once for PB_KT_ABOM_PAUSE_RANGED_MS.
+        if (held.first != pHolder->GetObjectGuid() ||
+            (pTarget->IsMoving() && WorldTimer::getMSTimeDiff(held.second, now) < PB_KT_ABOM_PAUSE_RANGED_MS))
+            held = { pHolder->GetObjectGuid(), now ? now : 1 };
+        ktAbomHeldMs = WorldTimer::getMSTimeDiff(held.second, now);
+    }
+    // fix52 (test 08:08: warrior Irowehaxuri pulled #305339 at 38%, OT3 Oxez taunted it back 08:13:08, his threat still equalled the
+    // tank's, it turned on him again, 5.3k hit, dead 08:13:14): for PB_KT_ABOM_PAUSE_MS after a tank (re)takes an abomination at any
+    // health, a melee bot whose threat is >= 90% of the tank's (the one it just left) holds back. Melee only (ranged: fix51 line).
+    if (entry == PB_KT_ABOM && m_role == ROLE_MELEE_DPS && ktAbomHeldMs < PB_KT_ABOM_PAUSE_MS)
+    {
+        ThreatManager& threat = const_cast<Unit*>(pTarget)->GetThreatManager();
+        if (threat.getThreat(me) >= threat.getThreat(pTarget->GetVictim()) * 0.9f)
+        {
+            uint32 const now = WorldTimer::getMSTime();
+            if (!m_ktHeldLogMs || WorldTimer::getMSTimeDiff(m_ktHeldLogMs, now) >= 2000)
+            {
+                m_ktHeldLogMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: waits on %s: a tank just took it back from me (%s, %.1f s)", me->GetName(),
+                    GetLogName(pTarget).c_str(), pTarget->GetVictim()->GetName(), ktAbomHeldMs / 1000.0f);
+            }
+            return true;
+        }
+    }
+    if (entry == PB_KT_ABOM && (m_role == ROLE_RANGE_DPS || m_role == ROLE_MELEE_DPS) &&
+        pTarget->GetHealthPercent() > PB_KT_ABOM_FINISH_PCT)
     {
         Unit* pHolder = pTarget->GetVictim();
         uint32 const now = WorldTimer::getMSTime();
         char const* why = nullptr;
-        uint32 heldMs = 0;
-        if (pHolder && GetSlotOf(GetTankSlots(), pHolder) != PB_TANK_SLOT_NONE)
+        uint32 const heldMs = ktAbomHeldMs == UINT32_MAX ? 0 : ktAbomHeldMs;
+        if (ktAbomHeldMs != UINT32_MAX)
         {
-            std::lock_guard<std::mutex> lock(s_ktAbomLock);
-            auto& held = s_ktAbomHeld[pTarget->GetObjectGuid()];
-            // Test 14:55:19-27 (Hejemebuy taunted #305022, walked it to the hold point without hitting it; damage started after 2.5 s,
-            // it left the tank at 14:55:24 and killed Zad and Examux): the pause counts only once it stands (the tank is there, hitting).
-            // Test 15:52-15:54 (167 "the tank is still bringing it" waits; the tank's small moves restarted it): moving restarts the
-            // pause only until the abomination has stood once for the longest pause (ranged 6 s).
-            if (held.first != pHolder->GetObjectGuid() ||
-                (pTarget->IsMoving() && WorldTimer::getMSTimeDiff(held.second, now) < PB_KT_ABOM_PAUSE_RANGED_MS))
-                held = { pHolder->GetObjectGuid(), now ? now : 1 };
-            heldMs = WorldTimer::getMSTimeDiff(held.second, now);
-            if (heldMs < (m_role == ROLE_RANGE_DPS && m_ktPhase == 1 ? PB_KT_ABOM_PAUSE_RANGED_MS : PB_KT_ABOM_PAUSE_MS))
+            // fix52 (test 08:08: each abom waited ~20 of its ~35 s alive, it died ~15 s after the waits ended): ranged wait the
+            // melee's 2.5 s too; their fix51 threat line (own + 3000 >= 110% of the tank's) replaces the longer 6 s timer.
+            if (heldMs < PB_KT_ABOM_PAUSE_MS)
                 why = pTarget->IsMoving() ? "the tank is still bringing it" : "a tank just took it";
         }
         // Idle fix (14:56 log: rogue Fopuvixen waited 12 s and 15 s on "no tank has it yet"; melee idle 34%): melee wait for a tank only
         // while it is outside the phase 1 melee circle; inside it hits someone in the stack anyway, so melee take it.
-        else if (pHolder != me && HasFreeKtOffTank() &&
+        // fix65 (test 13:26, world buffs on: abomination #304982 spawned on mage Asiqotizihe, he answered with Combustion + Fireball
+        // ("attacks me"), it landed after OT2's Taunt, the abomination went back to him when the Taunt ended and killed him at 0:40):
+        // a ranged bot an abomination attacks waits for the tank too (no fighting back while a free off-tank comes).
+        else if ((pHolder != me || m_role == ROLE_RANGE_DPS) && HasFreeKtOffTank() &&
             !(m_role == ROLE_MELEE_DPS && m_ktPhase == 1 && pTarget->GetDistance2d(m_ktMidX, m_ktMidY) <= PB_KT_P1_MELEE_RADIUS))
             why = "no tank has it yet";
         if (why)
@@ -26863,6 +28236,30 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
                     pHolder ? pHolder->GetName() : "nobody", heldMs / 1000.0f);
             }
             return true;
+        }
+    }
+    // fix51 (6 mages + 4 warlocks now on aboms; an abom hits 3-8k, test 07:41): a ranged bot leaves a tank-held abomination while
+    // its threat plus one big hit (PB_KT_ABOM_HIT_ROOM) would reach 110% of the tank's; it takes the next add meanwhile (no idle).
+    // Ranged only: the melee threat line was rejected (test 2: it idled the melee); melee keep the pause + no burst cooldowns.
+    if (entry == PB_KT_ABOM && m_role == ROLE_RANGE_DPS)
+    {
+        Unit* pHolder = pTarget->GetVictim();
+        if (pHolder && pHolder != me && GetSlotOf(GetTankSlots(), pHolder) != PB_TANK_SLOT_NONE)
+        {
+            ThreatManager& threat = const_cast<Unit*>(pTarget)->GetThreatManager();
+            float const mine = threat.getThreat(me);
+            float const tank = threat.getThreat(pHolder);
+            if (mine + PB_KT_ABOM_HIT_ROOM >= tank * 1.1f)
+            {
+                uint32 const now = WorldTimer::getMSTime();
+                if (!m_ktHeldLogMs || WorldTimer::getMSTimeDiff(m_ktHeldLogMs, now) >= 2000)
+                {
+                    m_ktHeldLogMs = now ? now : 1;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: threat line on %s (own %.0f, tank %s %.0f): next add", me->GetName(),
+                        GetLogName(pTarget).c_str(), mine, pHolder->GetName(), tank);
+                }
+                return true;
+            }
         }
     }
     // Test 14:22:00 (8-10 ranged on one 2000 HP soldier, "attacks a group member" picks, 34 wasted casts, mages out of mana by 14:25):
@@ -26880,6 +28277,24 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
             for (auto const& claim : itr->second)
                 others += WorldTimer::getMSTimeDiff(claim.second, now) < PB_KT_CLAIM_MS;
             if (others >= PB_KT_SOLDIER_CLAIMS)
+                return true;
+        }
+        // fix54 (test 08:53: mages 236 / warlocks 102 soldier picks via "attacks a group member", around GetKtP1Target): on every path a
+        // warlock never fights a soldier (its Corruption comes from UpdateKtSoldierDots), a mage only one within the plan's near line
+        // that no other bot has claimed (or that it claimed itself / is casting at).
+        if (m_role == ROLE_RANGE_DPS && (me->GetClass() == CLASS_WARLOCK || me->GetClass() == CLASS_MAGE) && !castingAtIt)
+        {
+            if (me->GetClass() == CLASS_WARLOCK)
+                return true;
+            bool mine = false, other = false;
+            if (itr != s_ktSoldierClaims.end())
+                for (auto const& claim : itr->second)
+                {
+                    bool const live = WorldTimer::getMSTimeDiff(claim.second, now) < PB_KT_CLAIM_MS;
+                    mine = mine || (claim.first == me->GetObjectGuid() && live);
+                    other = other || (claim.first != me->GetObjectGuid() && live);
+                }
+            if (!mine && (other || GetKtRaidDist(pTarget, GetKtRaid(), nullptr) > m_planCache.ktNearYd))
                 return true;
         }
     }
@@ -26901,7 +28316,10 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
         // (only a hit on it or 30 yd), so ranged shoot sent soldiers from the same 48 yd as weavers (area spells keep 34 yd).
         float const fightRadius = (entry == PB_KT_WEAVER || entry == PB_KT_SOLDIER) && rangedLike ? PB_KT_WEAVER_ENGAGE :
             PB_KT_P1_FIGHT_RADIUS;
-        if (!heldWeaverOut && (dist > fightRadius || (meleeLike && dist > meleeRadius)))
+        // fix41c (test 22:49: weaver #305332 came in from 62 yd untouched): after the yell the sleeping alcove adds are gone
+        // (DespawnAllIntroCreatures), so ranged single-target spells on a soldier / weaver have no circle limit (their reach stays).
+        bool const noCircle = rangedLike && (entry == PB_KT_WEAVER || entry == PB_KT_SOLDIER) && IsKtPostYell();
+        if (!heldWeaverOut && ((!noCircle && dist > fightRadius) || (meleeLike && dist > meleeRadius)))
             return true;
         // Brief C19: the MT stays clean in phase 1 (no Mortal Wound): it fights only what hits it.
         if (m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && pTarget->GetVictim() != me)
@@ -26909,6 +28327,12 @@ bool PartyBotAI::IsKtForbidden(Unit const* pTarget) const
     }
     // Phase 1 hold after 5:35 (adds left): damage dealers only fight the adds; he stays on the MT at his home.
     if (entry == PB_KT_ENTRY && m_ktPhase == 1 && (m_role == ROLE_MELEE_DPS || rangedLike))
+        return true;
+    // fix36 (user spec 2026-11-22 20:3x; test 19:57: OT1 / OT3 / OT4 ran after him into the melee, 7-8 yd from the MT): in phase 2
+    // only the front tank on spot mt hits him; the other tanks keep their spots (10.5+ yd from everyone).
+    // fix59b (test 11:00, 11:06:49-53: the Chains rush ended every tick, "boss may not be attacked"): the same rule as the tank
+    // paths, the Chains rush included (IsKtHoldOffBoss).
+    if (entry == PB_KT_ENTRY && m_role == ROLE_TANK && IsKtHoldOffBoss())
         return true;
     if (entry == PB_KT_ENTRY && m_ktPhase == 3 && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS))
     {
@@ -26964,15 +28388,21 @@ bool PartyBotAI::UpdateKtAddTank()
                 ots.push_back({ pMember, slot, pAI->m_ktWeaverGuid.IsEmpty() ? 0u : uint32(PB_KT_ADDS_PER_TANK),
                     woundStacks(pMember) >= PB_KT_MW_LIMIT, pAI->m_ktWeaverGuid, !pAI->m_ktGrabGuid.IsEmpty() });
             }
-    float const radius = m_ktPhase == 1 ? PB_KT_P1_ABOM_RADIUS : PB_KT_P2_ADD_RADIUS;
+    // fix59b (test 11:00, 11:05:33-43: abomination #305391 walked in from 53 yd at the yell onto shaman Sah, outside the 28 yd phase 1
+    // circle, no off-tank went, Sah died; test 10:28: warlock Kobehoc the same way): the phase 1 circle keeps tanks away from the
+    // sleeping alcove adds; they despawn at the yell (DespawnAllIntroCreatures), so from the yell the phase 2 radius applies.
+    bool const p1Circle = m_ktPhase == 1 && !IsKtPostYell();
+    float const radius = p1Circle ? PB_KT_P1_ABOM_RADIUS : PB_KT_P2_ADD_RADIUS;
     std::vector<Creature*> loose;
-    for (uint32 entry : { uint32(PB_KT_ABOM) }) // test 1: weavers are left to the ranged (30 yd Wail cone)
+    for (uint32 entry : { uint32(PB_KT_ABOM), uint32(PB_KT_GUARDIAN) }) // test 1: weavers are left to the ranged (30 yd Wail cone)
     {
         std::list<Creature*> found;
         me->GetCreatureListWithEntryInGrid(found, entry, 80.0f);
         for (Creature* pAdd : found)
         {
             if (!pAdd->IsAlive() || !pAdd->IsInCombat() || pAdd->GetDistance2d(m_ktMidX, m_ktMidY) > radius)
+                continue;
+            if (entry == PB_KT_GUARDIAN && IsKtShackled(pAdd)) // fix47: off-tanks hold the guardians no priest shackled
                 continue;
             Unit const* pVictim = pAdd->GetVictim();
             auto const holder = std::find_if(ots.begin(), ots.end(), [pVictim](KtOt const& ot) { return ot.pPlayer == pVictim; });
@@ -26984,8 +28414,18 @@ bool PartyBotAI::UpdateKtAddTank()
         }
     }
     // Nearest to the middle first (it reaches the raid first); the same order on every off-tank.
-    std::sort(loose.begin(), loose.end(), [this](Creature const* a, Creature const* b)
+    // fix58 (test 10:28, 10:33:37-48: OT1 Avenojun taunted #305879 and #305858 off OT2 (Mortal Wound swaps) while #305904 killed
+    // warlock Kobehoc, "no tank has it yet" 10 s): an add on a raid member (or nobody) before a Mortal Wound swap off an off-tank.
+    auto const onOffTank = [&ots](Creature const* pAdd)
     {
+        Unit const* pVictim = pAdd->GetVictim();
+        return std::any_of(ots.begin(), ots.end(), [pVictim](KtOt const& ot) { return ot.pPlayer == pVictim; });
+    };
+    std::sort(loose.begin(), loose.end(), [this, &onOffTank](Creature const* a, Creature const* b)
+    {
+        bool const sa = onOffTank(a), sb = onOffTank(b);
+        if (sa != sb)
+            return !sa;
         float const da = a->GetDistance2d(m_ktMidX, m_ktMidY), db = b->GetDistance2d(m_ktMidX, m_ktMidY);
         return da != db ? da < db : a->GetGUIDLow() < b->GetGUIDLow();
     });
@@ -27021,7 +28461,7 @@ bool PartyBotAI::UpdateKtAddTank()
         std::vector<Creature*> weavers;
         for (Creature* pWeaver : found)
         {
-            if (!pWeaver->IsAlive() || !pWeaver->IsInCombat() || pWeaver->GetDistance2d(m_ktMidX, m_ktMidY) > PB_KT_WEAVER_PICKUP)
+            if (!pWeaver->IsAlive() || !pWeaver->IsInCombat() || pWeaver->GetDistance2d(m_ktMidX, m_ktMidY) > PB_KT_WEAVER_REACH)
                 continue;
             Unit const* pVictim = pWeaver->GetVictim();
             if (std::any_of(ots.begin(), ots.end(), [pWeaver, pVictim](KtOt const& ot)
@@ -27072,13 +28512,15 @@ bool PartyBotAI::UpdateKtAddTank()
     {
         Creature* pGrab = me->GetMap()->GetCreature(m_ktGrabGuid);
         bool const timeout = WorldTimer::getMSTimeDiff(m_ktGrabMs, now) >= PB_KT_GRAB_MAX_MS;
-        if (!pGrab || !pGrab->IsAlive() || pGrab->GetVictim() == me || timeout ||
+        // fix58: a Mortal Wound swap walk stops when another add hits a raid member (that one comes first, list order above).
+        bool const swapYields = pGrab && pMine && pMine != pGrab && onOffTank(pGrab) && !onOffTank(pMine);
+        if (!pGrab || !pGrab->IsAlive() || pGrab->GetVictim() == me || timeout || swapYields ||
             pGrab->GetDistance2d(m_ktMidX, m_ktMidY) > radius + 3.0f ||
             std::find(loose.begin(), loose.end(), pGrab) == loose.end())
         {
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: add grab ends (%s), back to spot %s", me->GetName(),
                 !pGrab || !pGrab->IsAlive() ? "add dead or gone" : pGrab->GetVictim() == me ? "it attacks me" : timeout ? "8 s" :
-                "out of the circle or held by another off-tank", m_roleSpotName.c_str());
+                swapYields ? "another add hits a raid member" : "out of the circle or held by another off-tank", m_roleSpotName.c_str());
             m_ktGrabEndGuid = m_ktGrabGuid;
             m_ktGrabEndMs = now ? now : 1;
             m_ktGrabGuid.Clear();
@@ -27158,7 +28600,7 @@ bool PartyBotAI::UpdateKtAddTank()
     }
     // Phase 1: never past the safe-circle edge (sleeping alcove adds wake at 30 yd flat): wait there on the line to the add.
     float const addDist = pMine->GetDistance2d(m_ktMidX, m_ktMidY);
-    if (m_ktPhase == 1 && addDist > PB_KT_P1_MEET)
+    if (p1Circle && addDist > PB_KT_P1_MEET)
     {
         float const k = PB_KT_P1_MEET / addDist;
         float const x = m_ktMidX + (pMine->GetPositionX() - m_ktMidX) * k;
@@ -27187,7 +28629,7 @@ bool PartyBotAI::UpdateKtWeaverHold(uint32 now)
 {
     Creature* pWeaver = me->GetMap()->GetCreature(m_ktWeaverGuid);
     char const* end = !pWeaver || !pWeaver->IsAlive() ? "dead or gone" : !IsKtPostYell() ? "fight over" :
-        pWeaver->GetDistance2d(m_ktMidX, m_ktMidY) > PB_KT_WEAVER_PICKUP + 6.0f ? "beyond the pickup range" : nullptr;
+        pWeaver->GetDistance2d(m_ktMidX, m_ktMidY) > PB_KT_WEAVER_REACH + 6.0f ? "beyond the pickup range" : nullptr;
     if (end)
     {
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: weaver hold ends (%s), back to spot %s", me->GetName(), end,
@@ -27215,7 +28657,11 @@ bool PartyBotAI::UpdateKtWeaverHold(uint32 now)
     float const dist = std::sqrt(relX * relX + relY * relY);
     bool const onSide = dist <= PB_KT_WEAVER_APPROACH + 0.5f && dist > 0.1f && (relX * tx + relY * ty) / dist >= 0.5f; // within 60 deg
     float const step = onSide ? pWeaver->GetObjectBoundingRadius() + 1.5f : PB_KT_WEAVER_APPROACH;
-    float const x = pWeaver->GetPositionX() + tx * step, y = pWeaver->GetPositionY() + ty * step;
+    // fix37: a weaver on this tank beyond the 34 yd circle is walked in to it (heal and spell range of the stack); it follows.
+    bool const walkIn = pWeaver->GetVictim() == me && r > PB_KT_WEAVER_PICKUP + 1.0f;
+    float const cx = walkIn ? m_ktMidX + ux * PB_KT_WEAVER_PICKUP : pWeaver->GetPositionX();
+    float const cy = walkIn ? m_ktMidY + uy * PB_KT_WEAVER_PICKUP : pWeaver->GetPositionY();
+    float const x = cx + tx * (walkIn ? PB_KT_WEAVER_APPROACH : step), y = cy + ty * (walkIn ? PB_KT_WEAVER_APPROACH : step);
     if (me->GetVictim() != pWeaver)
         me->Attack(pWeaver, true);
     if (me->GetDistance2d(x, y) > (onSide ? 1.5f : 2.0f))
@@ -27341,7 +28787,7 @@ bool PartyBotAI::UpdateKtConcussive()
             continue;
         if (raid.empty())
             raid = GetKtRaid();
-        if (GetKtRaidDist(pSoldier, raid) > m_planCache.ktNearYd)
+        if (GetKtRaidDist(pSoldier, raid) > std::max(m_planCache.ktNearYd, PB_KT_SOLDIER_ALERT_YD)) // fix41f
             continue;
         {
             std::lock_guard<std::mutex> lock(s_ktNovaLock);
@@ -27494,17 +28940,12 @@ bool PartyBotAI::UpdateKtMeleeBehind(uint32 now)
     float const y = pVictim->GetPositionY() + dist * std::sin(angle);
     float z = pVictim->GetPositionZ();
     float const fromMid = std::sqrt((x - m_ktMidX) * (x - m_ktMidX) + (y - m_ktMidY) * (y - m_ktMidY));
-    // Phase 1: the point must keep 30 yd (wake) + 14 yd (soldier wander) from every alcove centre (boss_kelthuzad.cpp alcoves[]).
-    static float const alcoves[7][2] = { { 3768.40f, -5072.00f }, { 3729.30f, -5044.10f }, { 3683.00f, -5054.05f }, { 3654.15f, -5093.48f },
-        { 3664.55f, -5140.50f }, { 3704.00f, -5170.00f }, { 3751.95f, -5158.90f } };
     // Test 14:25:42-48 (Er, Gi, 4 more stepped behind an abomination / weaver at 17-21 yd from the middle; soldier #305291 hit Er at
     // 21.9 yd: Dark Blast): phase 1 melee never step outside the melee circle (the soldiers' lane).
     if (m_ktPhase == 1 && fromMid > PB_KT_P1_MELEE_RADIUS)
         return false;
-    if (m_ktPhase == 1)
-        for (auto const& alcove : alcoves)
-            if ((x - alcove[0]) * (x - alcove[0]) + (y - alcove[1]) * (y - alcove[1]) < PB_KT_ALCOVE_SAFE * PB_KT_ALCOVE_SAFE)
-                return false;
+    if (m_ktPhase == 1 && !IsKtAlcoveSafe(x, y))
+        return false;
     me->UpdateGroundPositionZ(x, y, z);
     m_ktBehindMs = now ? now : 1;
     me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
@@ -27536,6 +28977,296 @@ std::vector<Player*> PartyBotAI::GetKtRaid() const
                 if (pMember->IsAlive() && pMember->IsInMap(me) && !pMember->IsGameMaster())
                     raid.push_back(pMember);
     return raid;
+}
+
+// fix53 (user 2026-11-23 08:4x "emergency only i approve"): a mage never targets a soldier, except an instant Fire Blast at one
+// within PB_KT_WEAVER_CLOSE (12 yd) of a raid member that no other bot has claimed; it claims it (the soldier claim list).
+bool PartyBotAI::UpdateKtMageSoldierBlast()
+{
+    SpellEntry const* pBlast = m_spells.mage.pFireBlast;
+    if (!pBlast || me->GetClass() != CLASS_MAGE || m_role != ROLE_RANGE_DPS || m_ktPhase != 1 || !me->IsAlive() ||
+        !me->IsInCombat() || me->IsNonMeleeSpellCasted(false) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    std::vector<Player*> const raid = GetKtRaid();
+    std::list<Creature*> soldiers;
+    me->GetCreatureListWithEntryInGrid(soldiers, PB_KT_SOLDIER, 40.0f);
+    uint32 const now = WorldTimer::getMSTime();
+    for (Creature* pS : soldiers)
+    {
+        if (!pS->IsAlive() || !pS->IsInCombat() || !IsValidHostileTarget(pS) || GetKtRaidDist(pS, raid) > PB_KT_WEAVER_CLOSE ||
+            !CanTryToCastSpell(pS, pBlast) || !me->IsWithinLOSInMap(pS))
+            continue;
+        float range = Spells::GetSpellMaxRange(sSpellRangeStore.LookupEntry(pBlast->rangeIndex));
+        me->ApplySpellMod(pBlast->Id, SPELLMOD_RANGE, range);
+        if (me->GetCombatDistance(pS) > range)
+            continue;
+        {
+            std::lock_guard<std::mutex> lock(s_ktClaimLock);
+            auto const itr = s_ktSoldierClaims.find(pS->GetObjectGuid());
+            if (itr != s_ktSoldierClaims.end())
+            {
+                bool other = false;
+                for (auto const& claim : itr->second)
+                    other = other || (claim.first != me->GetObjectGuid() && WorldTimer::getMSTimeDiff(claim.second, now) < PB_KT_CLAIM_MS);
+                if (other)
+                    continue;
+            }
+            s_ktSoldierClaims[pS->GetObjectGuid()][me->GetObjectGuid()] = now ? now : 1;
+        }
+        if (DoCastSpell(pS, pBlast) != SPELL_CAST_OK)
+            continue;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: emergency Fire Blast on %s (%.1f yd from the raid)", me->GetName(),
+            GetLogName(pS).c_str(), GetKtRaidDist(pS, raid));
+        return true;
+    }
+    return false;
+}
+
+// fix53 (user 2026-11-23 08:4x: "warlocks put a dot of choice on [soldiers] ... both put serpent sting + corruption on all of them
+// when a lot are coming"): phase 1, a warlock keeps Corruption (instant with Improved Corruption) on every soldier within the near
+// line (35 yd of a raid member) above PB_KT_SOLDIER_DOT_PCT; a hunter puts Serpent Sting on them while PB_KT_STING_SOLDIERS or more
+// fight near the raid. One of each per soldier (the server's aura check). Then back to its own target.
+#define PB_KT_SOLDIER_DOT_PCT 50.0f
+#define PB_KT_STING_SOLDIERS 3
+// fix60b (user 2026-11-23 11:3x "are mages timing frostward and not just once?"; no bot ever cast it, the spell was not in the mage
+// list): Kel'Thuzad from the yell, a mage keeps Frost Ward up (absorbs 919 frost, rank 5; 30 s cooldown) and recasts it whenever
+// it is gone and ready (Volley, Frostbolt and Frost Blast eat it), while it has PB_KT_WARD_MANA_PCT mana.
+#define PB_KT_WARD_MANA_PCT 15.0f
+bool PartyBotAI::UpdateKtFrostWard()
+{
+    SpellEntry const* pWard = m_spells.mage.pFrostWard;
+    if (!pWard || me->GetClass() != CLASS_MAGE || !IsKtPostYell() || !me->IsAlive() || !me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || me->HasAura(pWard->Id) ||
+        me->GetPowerPercent(POWER_MANA) < PB_KT_WARD_MANA_PCT || !CanTryToCastSpell(me, pWard) || DoCastSpell(me, pWard) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: Frost Ward (mana %.0f%%)", me->GetName(), me->GetPowerPercent(POWER_MANA));
+    return true;
+}
+
+// fix62 (user 2026-11-23 11:5x "whatever is best" = yes to stepping in; test 11:28: he stood 10-19 yd off the middle, mages on the far
+// side of ring 2 (34.5 yd) were 43-48 yd from him, out of Fireball range, idle 40-53 s with 89-100% mana; every ring spot taken):
+// phase 2, a ranged damage dealer standing still out of its spell reach of him for PB_KT_STEP_IN_MS walks straight toward him to
+// PB_KT_STEP_IN_MARGIN inside its reach (a hold point, not a saved spot: the user's exception). Back to its own ring spot once he is
+// in reach of it again; again if he moves out of reach of the step-in point. Fire step-out keeps working on the hold point.
+#define PB_KT_STEP_IN_MS 3000
+#define PB_KT_STEP_IN_MARGIN 3.0f
+void PartyBotAI::UpdateKtRangeStepIn(Creature const* pKt, std::vector<PartyBotSpot> const& spots, uint8 phase, uint32 now)
+{
+    if (phase != 3)
+    {
+        m_ktSteppedIn = false;
+        m_ktOutRangeMs = 0;
+        return;
+    }
+    // Not before he first reached the middle (the MT walks him in from his home; the ring is laid out round the middle).
+    if (m_role != ROLE_RANGE_DPS || !m_ktArriveMs || !pKt || !pKt->IsAlive() || pKt->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE) || !me->IsAlive() ||
+        !m_holdPosition || m_ktDetonateOut || me->IsMoving() || me->IsNonMeleeSpellCasted(false) ||
+        me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return;
+    float const reach = GetKtReach();
+    float const radii = pKt->GetObjectBoundingRadius() + me->GetObjectBoundingRadius();
+    if (m_ktSteppedIn)
+        if (PartyBotSpot const* pOwn = FindSpot(spots, m_roleSpotName.c_str()))
+            if (pKt->GetDistance2d(pOwn->x, pOwn->y) - radii <= reach - 1.0f)
+            {
+                m_ktSteppedIn = false;
+                m_ktOutRangeMs = 0;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: he is in reach of spot %s again: back there", me->GetName(), m_roleSpotName.c_str());
+                GoToRoleSpot();
+                return;
+            }
+    if (me->GetCombatDistance(pKt) <= reach)
+    {
+        m_ktOutRangeMs = 0;
+        return;
+    }
+    if (!m_ktOutRangeMs)
+        m_ktOutRangeMs = now ? now : 1;
+    if (WorldTimer::getMSTimeDiff(m_ktOutRangeMs, now) < PB_KT_STEP_IN_MS)
+        return;
+    float const dx = me->GetPositionX() - pKt->GetPositionX(), dy = me->GetPositionY() - pKt->GetPositionY();
+    float const len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1.0f)
+        return;
+    float const d = reach - PB_KT_STEP_IN_MARGIN + radii;
+    float const x = pKt->GetPositionX() + dx / len * d, y = pKt->GetPositionY() + dy / len * d;
+    float z = me->GetPositionZ();
+    me->UpdateGroundPositionZ(x, y, z);
+    float const was = me->GetCombatDistance(pKt);
+    std::string const ownSpot = m_roleSpotName;
+    OrderHoldSpot(me->GetMapId(), x, y, z);
+    m_roleSpotName = ownSpot; // keeps its ring spot (the phase spot sync and the way back)
+    m_ktSteppedIn = true;
+    m_ktOutRangeMs = 0;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: out of reach of him for %.1f s (%.1f yd, reach %.1f): steps in to %.1f yd (spot %s)",
+        me->GetName(), PB_KT_STEP_IN_MS / 1000.0f, was, reach, reach - PB_KT_STEP_IN_MARGIN, ownSpot.c_str());
+}
+
+// Phase 1: a point must keep 30 yd (wake) + 14 yd (soldier wander) from every alcove centre (boss_kelthuzad.cpp alcoves[]).
+bool PartyBotAI::IsKtAlcoveSafe(float x, float y) const
+{
+    static float const alcoves[7][2] = { { 3768.40f, -5072.00f }, { 3729.30f, -5044.10f }, { 3683.00f, -5054.05f }, { 3654.15f, -5093.48f },
+        { 3664.55f, -5140.50f }, { 3704.00f, -5170.00f }, { 3751.95f, -5158.90f } };
+    for (auto const& alcove : alcoves)
+        if ((x - alcove[0]) * (x - alcove[0]) + (y - alcove[1]) * (y - alcove[1]) < PB_KT_ALCOVE_SAFE * PB_KT_ALCOVE_SAFE)
+            return false;
+    return true;
+}
+
+bool PartyBotAI::UpdateKtSoldierDots()
+{
+    bool const warlock = me->GetClass() == CLASS_WARLOCK;
+    SpellEntry const* pDot = warlock ? m_spells.warlock.pCorruption : me->GetClass() == CLASS_HUNTER ? m_spells.hunter.pSerpentSting :
+        nullptr;
+    // fix54 (test 08:53: 0 soldier DoTs): a hunter's Auto Shot counts as a running spell (skipAutorepeat), and GetCastTime(me) is the
+    // base 2 s without talents (spell mods apply only with a Spell): Improved Corruption is read through ApplySpellMod.
+    if (!pDot || m_role != ROLE_RANGE_DPS || m_ktPhase != 1 || !me->IsAlive() || !me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false, false, true) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    // fix55: read-only (dropCharge false: a charge mod such as Presence of Mind is never used up by this check).
+    int32 castMs = int32(pDot->GetCastTime(me));
+    if (warlock)
+        me->ApplySpellMod(pDot->Id, SPELLMOD_CASTING_TIME, castMs, nullptr, false);
+    std::vector<Player*> const raid = GetKtRaid();
+    float const nearYd = std::max(m_planCache.ktNearYd, PB_KT_SOLDIER_ALERT_YD);
+    std::list<Creature*> found;
+    me->GetCreatureListWithEntryInGrid(found, PB_KT_SOLDIER, 45.0f);
+    std::vector<Creature*> nearSoldiers;
+    uint32 invalid = 0;
+    for (Creature* pS : found)
+    {
+        if (!pS->IsAlive() || !pS->IsInCombat())
+            continue;
+        if (!IsValidHostileTarget(pS))
+            ++invalid;
+        else if (GetKtRaidDist(pS, raid) <= nearYd)
+            nearSoldiers.push_back(pS);
+    }
+    // fix55 (test 09:10: 0 soldier DoTs again, no cause found in the code): every 5 s each bot writes why it cast nothing.
+    uint32 lowHp = 0, outOfReach = 0, noSight = 0, cannot = 0, failed = 0;
+    SpellCastResult lastFail = SPELL_CAST_OK;
+    bool cast = false;
+    if (castMs <= 0 && (warlock || nearSoldiers.size() >= PB_KT_STING_SOLDIERS))
+    {
+        float const reach = GetKtReach();
+        for (Creature* pS : nearSoldiers)
+        {
+            if (pS->GetHealthPercent() < PB_KT_SOLDIER_DOT_PCT)
+                ++lowHp;
+            else if (me->GetCombatDistance(pS) > reach)
+                ++outOfReach;
+            else if (!me->IsWithinLOSInMap(pS))
+                ++noSight;
+            else
+            {
+                m_ktSoldierDotCast = true; // fix56: past the KT "no DoT on soldiers" rule in CanTryToCastSpell
+                bool const can = CanTryToCastSpell(pS, pDot);
+                SpellCastResult const result = can ? DoCastSpell(pS, pDot) : SPELL_FAILED_DONT_REPORT;
+                m_ktSoldierDotCast = false;
+                if (!can)
+                {
+                    ++cannot;
+                    continue;
+                }
+                if (result != SPELL_CAST_OK)
+                {
+                    ++failed;
+                    lastFail = result;
+                    continue;
+                }
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: %s on %s (soldier DoTs, %u near)", me->GetName(),
+                    pDot->SpellName[0].c_str(), GetLogName(pS).c_str(), uint32(nearSoldiers.size()));
+                cast = true;
+                break;
+            }
+        }
+    }
+    uint32 const now = WorldTimer::getMSTime();
+    if (!cast && !found.empty() && (!m_ktDotDiagMs || WorldTimer::getMSTimeDiff(m_ktDotDiagMs, now) >= 5000))
+    {
+        m_ktDotDiagMs = now ? now : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: soldier DoTs check: %s cast %d ms, soldiers %u (invalid %u), near %u, low hp %u, "
+            "out of reach %u (reach %.1f), no sight %u, cannot cast %u, failed %u (last %u)", me->GetName(), pDot->SpellName[0].c_str(),
+            castMs, uint32(found.size()), invalid, uint32(nearSoldiers.size()), lowHp, outOfReach, GetKtReach(), noSight, cannot, failed,
+            uint32(lastFail));
+    }
+    return cast;
+}
+
+// fix55 (user 2026-11-23 09:1x: "locks at 50% mana and not a single life tap, healers have tons of mana"; test 09:10: healers idle
+// 50%+ of the fight): KT phase 1, a warlock taps below PB_KT_TAP_MANA_PCT mana while above PB_KT_TAP_HP_PCT health (the generic
+// raid rule waits for < 30% mana). Phase 2 keeps the generic rule (Volley / Frost Blast hit everyone).
+#define PB_KT_TAP_MANA_PCT 80.0f
+#define PB_KT_TAP_HP_PCT 85.0f
+bool PartyBotAI::UpdateKtLifeTap()
+{
+    SpellEntry const* pTap = m_spells.warlock.pLifeTap;
+    if (!pTap || me->GetClass() != CLASS_WARLOCK || m_ktPhase != 1 || !me->IsAlive() || !me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false) || me->GetPowerPercent(POWER_MANA) >= PB_KT_TAP_MANA_PCT ||
+        me->GetHealthPercent() <= PB_KT_TAP_HP_PCT || !CanTryToCastSpell(me, pTap) || DoCastSpell(me, pTap) != SPELL_CAST_OK)
+        return false;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: Life Tap (mana %.0f%%, health %.0f%%)", me->GetName(),
+        me->GetPowerPercent(POWER_MANA), me->GetHealthPercent());
+    return true;
+}
+
+// fix51 (test 07:41: rogue Caji 0:39 after Adrenaline Rush + Blade Flurry, warrior Uhi 1:06 after Death Wish; both pulled an
+// abomination off an off-tank that had just taunted it, 8.1k / 6.9k hits): no melee burst cooldowns on an abomination (KT plan, any phase).
+// fix52: also the Concussion Blow gate.
+bool PartyBotAI::IsKtAbomTarget(Unit const* pVictim) const
+{
+    return pVictim && pVictim->GetEntry() == PB_KT_ABOM && IsKtPlan();
+}
+
+// fix52 (user 2026-11-23 08:1x: "tanks open with concussion blow ... should wait with it when in position and some threat is made";
+// test 08:08: abom #305163 stunned 08:10:36 while its tank walked it in, it moved again -> pause restarted, all waited to 08:10:40):
+// an abomination this tank holds is settled once it attacks this tank, stands still in its melee reach and the tank has held it
+// PB_KT_CB_SETTLED_MS (the damage pause clock, s_ktAbomHeld).
+#define PB_KT_CB_SETTLED_MS 3000
+bool PartyBotAI::IsKtAbomSettledOnMe(Unit const* pAbom) const
+{
+    if (pAbom->GetVictim() != me || pAbom->IsMoving() || !me->CanReachWithMeleeAutoAttack(pAbom))
+        return false;
+    std::lock_guard<std::mutex> lock(s_ktAbomLock);
+    auto const itr = s_ktAbomHeld.find(pAbom->GetObjectGuid());
+    return itr != s_ktAbomHeld.end() && itr->second.first == me->GetObjectGuid() &&
+        WorldTimer::getMSTimeDiff(itr->second.second, WorldTimer::getMSTime()) >= PB_KT_CB_SETTLED_MS;
+}
+
+// fix51 (user 2026-11-23 07:4x "lock put dots on the aboms with more than 30% hp"): phase 1, a warlock whose own pick is an
+// abomination (no weaver / soldier job) keeps Corruption and Curse of Agony on every other abomination it may hit (a tank holds it,
+// pause and threat line passed: IsForbiddenTarget) above PB_KT_DOT_MIN_PCT; one of each per abomination (the server's aura check).
+#define PB_KT_DOT_MIN_PCT 30.0f
+bool PartyBotAI::UpdateKtWarlockDots()
+{
+    if (me->GetClass() != CLASS_WARLOCK || m_role != ROLE_RANGE_DPS || m_ktPhase != 1 || !me->IsAlive() || !me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false) || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    Unit* pVictim = me->GetVictim();
+    if (!pVictim || pVictim->GetEntry() != PB_KT_ABOM)
+        return false;
+    std::list<Creature*> aboms;
+    me->GetCreatureListWithEntryInGrid(aboms, PB_KT_ABOM, 45.0f);
+    float const reach = GetKtReach();
+    for (Creature* pAbom : aboms)
+    {
+        if (pAbom == pVictim || !pAbom->IsAlive() || !pAbom->IsInCombat() || pAbom->GetHealthPercent() <= PB_KT_DOT_MIN_PCT ||
+            !IsValidHostileTarget(pAbom) || IsForbiddenTarget(pAbom) || me->GetCombatDistance(pAbom) > reach ||
+            !me->IsWithinLOSInMap(pAbom))
+            continue;
+        Unit const* pHolder = pAbom->GetVictim();
+        if (!pHolder || GetSlotOf(GetTankSlots(), pHolder) == PB_TANK_SLOT_NONE)
+            continue;
+        for (SpellEntry const* pDot : { m_spells.warlock.pCorruption, m_spells.warlock.pCurseofAgony })
+        {
+            if (!pDot || !CanTryToCastSpell(pAbom, pDot) || DoCastSpell(pAbom, pDot) != SPELL_CAST_OK)
+                continue;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: %s on %s (%.0f%%, abom DoTs)", me->GetName(), pDot->SpellName[0].c_str(),
+                GetLogName(pAbom).c_str(), pAbom->GetHealthPercent());
+            return true;
+        }
+    }
+    return false;
 }
 
 // The raid's first living bot (lowest GUID) writes the raid-wide lines (same rule as LogKtAdds).
@@ -27579,7 +29310,13 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
     bool const ranged = m_role == ROLE_RANGE_DPS || m_role == ROLE_HEALER; // healers: soldiers / weavers only (IsKtForbidden)
     std::vector<Player*> const raid = GetKtRaid();
     PartyBotTankSlotMap const& slots = GetTankSlots();
-    float const nearYd = m_planCache.ktNearYd;
+    float const nearYd = std::max(m_planCache.ktNearYd, PB_KT_SOLDIER_ALERT_YD); // fix41f
+    // fix51 (user 2026-11-23 07:4x, test 07:41: 5 aboms alive at the yell, ranged cast 162 times at aboms vs ~1,060 at soldiers /
+    // weavers): fixed jobs. fix53 (user 08:4x, test 08:28: mages 400 Fireballs at 2000 HP soldiers, gem 0:45, Evocation 2-3 min,
+    // potion 4:00): soldier team = hunters + healers; abom team = every mage and warlock: weavers, then aboms, never a soldier as a
+    // target (mages: emergency Fire Blast, UpdateKtMageSoldierBlast; warlocks: Corruption on soldiers, UpdateKtSoldierDots).
+    bool const soldierGroup = ranged && (me->GetClass() == CLASS_HUNTER || m_role == ROLE_HEALER);
+    bool const abomTeam = ranged && !soldierGroup;
     struct Cand { Unit* pUnit; uint8 tier; float key; };
     std::vector<Cand> cands;
     for (uint32 entry : { uint32(PB_KT_SOLDIER), uint32(PB_KT_WEAVER), uint32(PB_KT_ABOM) })
@@ -27606,16 +29343,45 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
                 //   hunter / healer:   1 near soldier, 2 soldier, 3 close weaver, 4 weaver
                 // (Tanking weavers outside was rejected: the tank would stand ~30 yd out, inside the 30 yd wake range of the sleeping
                 // alcove adds, and each Wail knocks it further out.)
-                bool const soldierGroup = me->GetClass() == CLASS_HUNTER || m_role == ROLE_HEALER;
+                // fix53: warlocks never pick a soldier (Corruption only, UpdateKtSoldierDots). fix54 (test 08:53: 31 soldiers reached
+                // the raid with mages off them; mages still cast 171 Fireballs via "attacks a group member" after they arrived): a mage
+                // takes a soldier within the plan's near line (20 yd of a raid member) that no other bot has claimed, one mage per
+                // soldier (one Fireball kills 2000 HP), before weavers that are not close.
+                if (entry == PB_KT_SOLDIER && abomTeam && (me->GetClass() != CLASS_MAGE || key > m_planCache.ktNearYd))
+                    continue;
                 if (entry == PB_KT_SOLDIER)
-                    tier = key <= nearYd ? 1 : soldierGroup ? 2 : 4;
+                    tier = key <= nearYd ? 1 : 2;
                 else if (entry == PB_KT_WEAVER)
                 {
-                    bool const close = key <= PB_KT_WEAVER_CLOSE;
+                    // fix41 (test 22:36, wipe 22:42:06-29, 9 dead to Dark Blast: after the yell off-tanks held the 4 leftover weavers
+                    // beside the raid (UpdateKtWeaverHold), each counted "close" (0 yd from its own tank) = top job of every mage and
+                    // warlock: 79 casts on held weavers, soldiers first picked 0-5 s before they reached the raid, 6 reached): a weaver
+                    // a tank holds is no emergency; it stays the mages' / warlocks' own job behind a soldier near the raid.
+                    // fix41c (test 22:49, wipe 22:55:19-24, Wail killed 32): "its target is a tank" is not "a tank holds it": weaver
+                    // #305332 walked in at 100% for 60 s on OT3 Awa, who tanked an abomination, and was nobody's job. Held = an
+                    // off-tank's own side hold (UpdateKtWeaverHold, m_ktWeaverGuid) standing within PB_KT_WEAVER_HELD_YD of it.
+                    Unit* pHolder = pAdd->GetVictim();
+                    bool held = false;
+                    if (pHolder && pHolder->GetTypeId() == TYPEID_PLAYER && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE &&
+                        pAdd->GetDistance(pHolder, SizeFactor::None) <= PB_KT_WEAVER_HELD_YD)
+                        if (PartyBotAI const* pHolderAI = GetOwnPartyBotAI(static_cast<Player*>(pHolder)))
+                            held = pHolderAI->m_ktWeaverGuid == pAdd->GetObjectGuid();
+                    // fix41e (test 23:16: with every unheld weaver tier 0 after the yell, soldier casts fell to 0 and 5 soldiers blew up
+                    // 23:22:05-14, 14 dead): only a weaver about to reach someone (12 yd) beats a soldier near the raid; other weavers
+                    // stay tier 2 (shot from any distance after the yell: no circle limit in IsKtForbidden).
+                    bool const close = !held && key <= PB_KT_WEAVER_CLOSE;
                     tier = soldierGroup ? (close ? 3 : 4) : (close ? 0 : 2);
+                    // fix41h (test 23:49: 4 weavers at 87/49/46/100% at 23:54:36, none died, #305327 reached the stack at 97%:
+                    // every bot took the weaver nearest the raid and kept its own): weavers are focused, lowest health first
+                    // (nearest as tie-break), so the whole group kills one 70k weaver after the other.
+                    key = pAdd->GetHealthPercent() * 1000.0f + key;
                 }
                 else
-                    tier = 5;
+                {
+                    // fix51: the abom team's own job after weavers (tier 3, before far soldiers); soldier team last (tier 5).
+                    tier = abomTeam ? 3 : 5;
+                    key = pAdd->GetHealthPercent() * 1000.0f + key; // fix44: abominations lowest health first, as melee
+                }
             }
             else
             {
@@ -27624,8 +29390,12 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
                 key = me->GetDistance(pAdd);
                 if (entry == PB_KT_WEAVER && held)
                     tier = 1;
-                else if (entry == PB_KT_ABOM && (held || pAdd->GetDistance2d(m_ktMidX, m_ktMidY) <= PB_KT_P1_MELEE_RADIUS))
+                else if (entry == PB_KT_ABOM && (held || pAdd->GetDistance2d(m_ktMidX, m_ktMidY) <= PB_KT_P1_MELEE_RADIUS ||
+                    pAdd->GetHealthPercent() <= PB_KT_ABOM_FINISH_PCT)) // fix50: melee circle again (fix48 reach pulled a full one)
+                {
                     tier = 2; // idle fix: also one already inside the melee circle that no tank has yet
+                    key = pAdd->GetHealthPercent() * 1000.0f + key; // fix44: lowest health first, the whole melee group on one
+                }
                 else if (entry == PB_KT_SOLDIER && key <= m_planCache.ktMeleeYd)
                     tier = 3;
                 else
@@ -27653,12 +29423,13 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
                     itr->second.erase(claim) : std::next(claim);
             itr = itr->second.empty() ? s_ktSoldierClaims.erase(itr) : std::next(itr);
         }
-        auto const isFree = [ranged](Cand const& c)
+        // fix54: a mage takes a soldier only while nobody else has claimed it (own claim already removed above).
+        auto const isFree = [ranged, abomTeam](Cand const& c)
         {
             if (!ranged || c.pUnit->GetEntry() != PB_KT_SOLDIER)
                 return true;
             auto const itr = s_ktSoldierClaims.find(c.pUnit->GetObjectGuid());
-            return itr == s_ktSoldierClaims.end() || itr->second.size() < PB_KT_SOLDIER_CLAIMS;
+            return itr == s_ktSoldierClaims.end() || itr->second.size() < (abomTeam ? 1u : uint32(PB_KT_SOLDIER_CLAIMS));
         };
         for (Cand const& c : cands)
             if (isFree(c))
@@ -27673,8 +29444,14 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
             for (Cand const& c : cands)
                 // Idle fix (14:56 log: ranged flipped weaver <-> soldier every 1-2 s, each switch a new cast start): a soldier / weaver
                 // that is not an emergency is kept while the best pick is not an emergency either.
+                // fix41h: never keeps one weaver while the focus is another weaver (split damage left all 4 alive).
+                // fix51: the 2-4 keep band never spans an abomination (abom team: tier 3): a weaver takes the abom team off its abom,
+                // an abom takes it off a far soldier; every bot focuses the lowest-health abomination (was melee only).
                 if (c.pUnit == pCurrent && ((casting && c.pUnit->GetEntry() != PB_KT_ABOM) ||
-                    ((c.tier == pBest->tier || (pBest->tier >= 2 && c.tier >= 2 && c.tier <= 4)) && isFree(c))))
+                    ((c.tier == pBest->tier || (pBest->tier >= 2 && c.tier >= 2 && c.tier <= 4 && (!ranged ||
+                    (c.pUnit->GetEntry() != PB_KT_ABOM && pBest->pUnit->GetEntry() != PB_KT_ABOM)))) && isFree(c) &&
+                    !(c.pUnit->GetEntry() == PB_KT_WEAVER && pBest->pUnit->GetEntry() == PB_KT_WEAVER) &&
+                    !(c.pUnit->GetEntry() == PB_KT_ABOM && pBest->pUnit->GetEntry() == PB_KT_ABOM))))
                 {
                     pBest = &c;
                     break;
@@ -27688,7 +29465,8 @@ Unit* PartyBotAI::GetKtP1Target(char const*& reason) const
         "KT weaver about to reach someone (hunter/healer, no soldier)", "KT other kind (nothing of its own in reach)", "KT abomination (nothing else in reach)" };
     static char const* const meleeWhy[4] = { "", "KT weaver a tank holds", "KT abomination a tank holds", "KT soldier in melee range" };
     m_ktPickGuid = pBest->pUnit->GetObjectGuid();
-    m_ktPickReason = ranged ? rangedWhy[pBest->tier] : meleeWhy[pBest->tier];
+    m_ktPickReason = abomTeam && pBest->pUnit->GetEntry() == PB_KT_ABOM ? "KT abomination (abom team)" :
+        ranged ? rangedWhy[pBest->tier] : meleeWhy[pBest->tier];
     reason = m_ktPickReason;
     return pBest->pUnit;
 }

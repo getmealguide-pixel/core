@@ -5258,6 +5258,58 @@ bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
     return true;
 }
 
+// fix63 (user 2026-11-23 "can world buff be separate, ony only, ... ony+nef+dm and other aka FULL"; the Onyxia and Nefarian heads
+// both cast Rallying Cry of the Dragonslayer 22888 = one buff): .partybot worldbuff ony | onydm | full gives the leader and its living
+// bots exactly that set; buffs of the other sets are removed. Like the real ones they are lost on death (normal auras).
+//   ony   Rallying Cry of the Dragonslayer 22888
+//   onydm + Fengus' Ferocity 22817, Mol'dar's Moxie 22818, Slip'kik's Savvy 22820 (Dire Maul)
+//   full  + Songflower Serenade 15366, Spirit of Zandalar 24425, Warchief's Blessing 16609, Sayge (healer bots Intelligence 23766,
+//         everyone else Damage 23768)
+// Stacking: the core's own aura rules (SpellAuras.cpp).
+static uint32 const PB_WB_ALL[] = { 22888, 22817, 22818, 22820, 15366, 24425, 16609,
+    23735, 23736, 23737, 23738, 23766, 23767, 23768, 23769 };
+bool ChatHandler::HandlePartyBotWorldBuffCommand(char* args)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    std::string word;
+    if (char* arg = ExtractArg(&args))
+        word = arg;
+    std::transform(word.begin(), word.end(), word.begin(), ::tolower);
+    uint8 const tier = word == "ony" ? 1 : word == "onydm" ? 2 : word == "full" ? 3 : 0;
+    if (!tier)
+    {
+        SendSysMessage("Use .partybot worldbuff ony | onydm | full (Rallying Cry; + Dire Maul; + Songflower, Zandalar, Warchief, Sayge).");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    std::vector<std::pair<Player*, bool>> members = { { pPlayer, false } };
+    for (auto const& bot : GetLeaderBots(pPlayer))
+        members.push_back({ bot.first, bot.second->GetRole() == ROLE_HEALER });
+    uint32 count = 0;
+    for (auto const& member : members)
+    {
+        Player* pMember = member.first;
+        if (!pMember->IsAlive())
+            continue;
+        std::vector<uint32> want = { 22888 };
+        if (tier >= 2)
+            want.insert(want.end(), { 22817, 22818, 22820 });
+        if (tier >= 3)
+            want.insert(want.end(), { 15366, 24425, 16609, member.second ? 23766u : 23768u });
+        for (uint32 spellId : PB_WB_ALL)
+            if (std::find(want.begin(), want.end(), spellId) == want.end())
+                pMember->RemoveAurasDueToSpell(spellId);
+        for (uint32 spellId : want)
+            if (!pMember->HasAura(spellId))
+                pMember->AddAura(spellId);
+        ++count;
+    }
+    char const* text = tier == 1 ? "Onyxia (Rallying Cry)" : tier == 2 ? "Onyxia + Dire Maul" : "FULL (Onyxia, Dire Maul, Songflower, Zandalar, Warchief, Sayge)";
+    PSendSysMessage("World buffs %s on %u living member(s) (you included). Lost on death: press again after a wipe.", text, count);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: world buffs %s on %u living members", pPlayer->GetName(), text, count);
+    return true;
+}
+
 // .partybot boss [name] | off | info | go (22).
 bool ChatHandler::HandlePartyBotBossCommand(char* args)
 {
