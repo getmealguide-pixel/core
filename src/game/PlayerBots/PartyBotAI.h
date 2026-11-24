@@ -1079,6 +1079,9 @@ public:
     bool IsFhmForbidden(Unit const* pTarget) const;      // other corners' Horsemen, spirits, Zeliek for melee
     Unit* GetFhmTarget(char const*& reason) const;       // the Horseman of its corner
     void AddFhmDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Void Zones
+    void GetFhmDetour(float& x, float& y, float& z) const; // a point beside a Void Zone on the way to x y z
+    bool IsFhmMarkFree(float x, float y, int8 except = -1) const; // x y is out of the mark range of every Horseman, alive or dead (its spirit)
+    bool IsFhmPullHealHold() const; // 4HM pull window: no healthstone / healing potion (self-heal threat on all 4)
     Creature* GetFhmHorseman(int8 corner) const;         // the living Horseman of a corner (nullptr: dead / not here)
     uint8 GetFhmStacks(int8 corner) const;               // its stacks of that Horseman's mark
     int8 m_fhmCorner = -1;                               // corner (Horseman index) it stands on / walks to; -1 = none (rest)
@@ -1092,6 +1095,11 @@ public:
     uint32 m_fhmHealHoldLogMs = 0;                       // last "holds heals" line (healer heal-threat gate)
     int8 m_fhmRunTo = -1;                                // a Horseman attacks it: it runs to his tank spot (-1 = no)
     uint32 m_fhmOutReachMs = 0;                          // a corner tank out of its Horseman's melee reach since
+    uint32 m_fhmNoStepLogMs = 0;                         // last "no free point in his reach" log line
+    uint32 m_fhmPetHeelMs = 0;                           // last pet "stay at the heels" order on Zeliek's corner
+    uint32 m_fhmMeteorWaitMs = 0;                        // waiting outside Thane's Meteor range since (walking into his corner)
+    uint32 m_fhmFreshPlaceMs = 0;                        // last "Void Zone on its place: a fresh place" (HoldSpotInGroundFire)
+    uint32 m_fhmRestCheckMs = 0;                         // last "rest place in a mark range?" check (IsFhmMarkFree)
     bool m_fhmGrabbed = false;                           // a corner tank: its Horseman attacked it on this corner (pull done)
     bool m_fhmIncoming = false;                          // a tank walking in to take a corner over (claimed, not yet holding)
     int8 m_fhmStart = -2;                                // its first corner, worked out once per fight (-2 = not yet, -1 = rest)
