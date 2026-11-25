@@ -343,6 +343,7 @@ struct PartyBotPlanExtras
     float ktMeleeYd = 12.0f;              //    "kelthuzad melee <yd>": phase 1 melee take a soldier this close (user 2026-11-22)
     float ktNearYd = 20.0f;               //    ".. near <yd>": emergency / slow distance of soldiers and soul weavers (user 2026-11-22)
     bool fhm = false;                     // 36 "fourhorsemen": Four Horsemen rules (corners, mark rotation, pull to the corners)
+    bool patch = false;                   // 37 "patchwerk": Patchwerk rules (Hateful Strike soakers, threat order, melee wait)
 };
 
 struct PartyBotBossProfile
@@ -1067,6 +1068,13 @@ public:
     // <name>_tank and group spot <name>_group), mark-free spot rest. Every bot leaves a corner at the plan's rotate value of that
     // Horseman's mark and enters a corner only with 0 stacks of its mark (else it waits on rest). 8 tanks: 4 hold, 4 rest.
     bool IsFhmPlan() const;
+    // 37 Patchwerk (plan line patchwerk, plan approved 2026-11-25): Hateful Strike hits the player with the most health among
+    // the first 4 players on his threat list who stand in his melee reach, never his target while another one is there
+    // (boss_patchwerk.cpp DoHatefulStrike). Soakers = living tank-slot players in his melee reach that he does not attack.
+    bool IsPatchPlan() const;
+    uint32 GetPatchSoakers(Creature* pBoss, float& lowest, std::string& lowestName) const; // count; lowest threat of them
+    void UpdatePatchMeleeWait(Creature* pBoss, float myThreat, float room, uint8 stopPct, bool& hold); // melee: spot meleeout
+    void UpdatePatchHealerTop();                         // log: a healer is his top threat after the MT died
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending
@@ -1371,6 +1379,10 @@ public:
     uint8 m_healJob = PB_HEAL_JOB_NONE;
     ObjectGuid m_healJobBossGuid;
     bool m_aggroRunToMt = false;                  // 23: melee with the boss's aggro runs to spot mt
+    bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
+    uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
+    uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
+    ObjectGuid m_patchJobTankGuid;                // 37 Patchwerk: tank a healjob healer took over after its tank died (log once)
     std::vector<uint32> m_consumeQueue;           // items still to use (flask)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);

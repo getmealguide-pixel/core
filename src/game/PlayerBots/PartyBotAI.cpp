@@ -5428,6 +5428,14 @@ void PartyBotAI::QueueConsumes(char const* why)
     m_consumeQueue.clear();
     if (mode == PB_CONSUMES_OFF || me->GetLevel() < 50)
         return;
+    // 37 (Patchwerk 13:13:37-13:14:37, user "he sits down to eat": B-Go pressed again while the MT's pull ran, it got its
+    // consumables again and ate Chimaerok Chops twice on the pull spot): the puller takes nothing while its pull runs (the rule
+    // StartSpotPull applies when the pull starts, now also for a later B-Go). Any plan with a tank / hunter pull.
+    if (std::string(why) == "boss go" && HasSpotPull())
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: no consumables at boss go: it pulls", me->GetName());
+        return;
+    }
     // 2026-11-20 (user: "Make the warlock use flask of titan or wisdom?" -> Titans for the warlock tanks: +1200 health against the
     // Shadow Bolts, about a quarter of their health in the shadow resistance set).
     // 2026-11-21 07:4x (user: "let ALL warlock tanks use flask of titans when .consumes on"): every warlock in a tank slot (A, B and
@@ -5450,7 +5458,9 @@ void PartyBotAI::QueueConsumes(char const* why)
         m_consumeQueue.push_back(lockTank ? PB_ITEM_SHADOW_PROTECTION : PB_ITEM_FIRE_PROTECTION);
     for (uint32 itemId : GetRoleElixirs(m_role, me->GetClass(), me->GetMapId()))
         if (ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId))
-            if (!(IsTwinsPlan() && bossGo && IsFoodItem(pProto)))
+            // 37 Patchwerk: the Twins rule (user 2026-11-20 "you eat during break and before pulls", not at B-Go): food comes at
+            // Get in position; at boss go nobody sits down (the pull may come any second of his patrol).
+            if (!((IsTwinsPlan() || IsPatchPlan()) && bossGo && IsFoodItem(pProto)))
                 m_consumeQueue.push_back(itemId);
     // fix63 (user 2026-11-23 "are mages utilizing all the mana+ items?"; test 12:41: mages at 2-8% mana at the yell, wand 18-44% of
     // phase 2): on the KT plan only (Sapphiron frozen) mages also Mageblood Potion (20007, +12 mana per 5 s, 1 h) and Nightfin Soup
@@ -10623,6 +10633,8 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
         }
         else if (key == "fourhorsemen")
             profile.extras.fhm = true; // 36: Four Horsemen rules (creature, mark and spot names are fixed in the code)
+        else if (key == "patchwerk")
+            profile.extras.patch = true; // 37: Patchwerk rules (soakers, threat order, spot meleeout; no arguments)
         else if (key == "hunterstep") // 34 (user 2026-11-22: "basic system behaviour that can be put on or off depending on the boss")
         {
             std::string value;
@@ -11083,6 +11095,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   stays on spot mt, everyone else on air<n> (its party); after Icebolt 5 or at the Frost Breath cast everyone not in a\n"
             "#   block hides behind an ice block (8 per block, outside the fixed breath zone); landing: damage dealers wait until he is\n"
             "#   on the MT on spot mt (+dpsdelay). OT1 stays second on threat; Life Drain decursed first; frost protection potions.\n"
+            "# patchwerk: Patchwerk. Soakers = tanks in his melee reach he does not attack (OT1-3; OT4 waits out of reach and takes\n"
+            "#   the spot of a dead tank, spot mt too). Off-tanks stay below the MT, melee below the lowest soaker, ranged below the\n"
+            "#   tank he attacks. Fewer than 3 soakers or a melee above one: melee wait on spot meleeout until 3 soakers are above them.\n"
+            "#   A healjob healer heals the tank on its tank's spot (the backup after a death) and helps the lowest tank above 80%.\n"
             "# anchors <name> ..: you save only the spots anchor_<name> (panel buttons); place lines compute every other spot from them\n"
             "#   (on floor, in sight, walkable) each time an anchor is saved, the layout changes or Check runs. layout stack|close|spread:\n"
             "#   group spots 0 / 2 / 5 yd between bots (.partybot boss layout <mode>).\n"
@@ -11331,6 +11347,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "kelthuzad melee " << ex.ktMeleeYd << " near " << ex.ktNearYd << '\n';
     if (ex.fhm)
         file << "fourhorsemen\n";
+    if (ex.patch)
+        file << "patchwerk\n";
     if (ex.hunterStep)
         file << "hunterstep on\n";
     if (!ex.roster.empty())
@@ -15312,6 +15330,10 @@ bool PartyBotAI::UpdateSpotGrab()
         return false;
     }
 
+    // 37 Patchwerk (plan approved 2026-11-25): tanks keep their saved spots - soakers in his reach, OT4 out of it on purpose (the
+    // backup takeover moves it); the 20b "every tank runs after a taunt-immune boss" rule would pull them all out.
+    if (m_grabBossGuid.IsEmpty() && IsPatchPlan())
+        return false;
     if (m_grabBossGuid.IsEmpty())
     {
         if (!m_holdPosition || m_roleSpotName.empty() || !me->IsInCombat())
@@ -15751,6 +15773,30 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
         refName = pHolder->GetName();
         return std::max(1.0f, pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)));
     }
+    // 37 Patchwerk (plan approved 2026-11-25; user change 1: "ranged threat cap = 90% of the MT's threat ... keep melee at 90% of
+    // the lowest soaker and OTs at 90% of the MT"): off-tanks and ranged measure against the living MT (dead: the tank he
+    // attacks), melee damage dealers against the soaker with the least threat (0 = no soaker with threat: UpdateThreatCap holds).
+    if (GetBossExtras(m_leaderGuid).patch && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    {
+        if (m_role == ROLE_MELEE_DPS && GetSlotOf(slots, me) == PB_TANK_SLOT_NONE)
+        {
+            float lowest = 0.0f;
+            std::string lowestName;
+            GetPatchSoakers(pBoss, lowest, lowestName);
+            refName = lowestName.empty() ? std::string("no soaker") : lowestName;
+            return lowest;
+        }
+        for (auto const& slot : slots)
+            if (slot.second == PB_TANK_SLOT_MT && slot.first != me->GetObjectGuid())
+                if (Unit* pMt = me->GetMap()->GetUnit(slot.first))
+                    if (pMt->IsAlive())
+                    {
+                        refName = pMt->GetName();
+                        return std::max(1.0f, pBoss->GetThreatManager().getThreat(pMt));
+                    }
+        refName = pHolder->GetName();
+        return std::max(1.0f, pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)));
+    }
     if (IsBossCapTopTank(m_leaderGuid))
     {
         refName = anyName;
@@ -15856,7 +15902,9 @@ bool PartyBotAI::UpdateThreatCap()
     // 2026-11-17 (user Chromaggus: OT1 always 2nd on threat): on hidecast plans OT2 and later stay below OT1 like damage dealers.
     uint8 const mySlot = m_role == ROLE_TANK ? GetSlotOf(GetTankSlots(), me) : uint8(PB_TANK_SLOT_NONE);
     // 19:31 (OT1 had 167% of the MT's threat, he stayed on OT1, OT1 never hid and was Time Lapsed): OT1 stays below the MT.
-    bool const cappedTank = m_role == ROLE_TANK && mySlot >= PB_TANK_SLOT_OT1 && !GetBossExtras(m_leaderGuid).hideCastSpells.empty();
+    // 37 Patchwerk (plan approved 2026-11-25): the off-tanks (soakers and the backup) stay below the MT too.
+    bool const cappedTank = m_role == ROLE_TANK && mySlot >= PB_TANK_SLOT_OT1 &&
+        (!GetBossExtras(m_leaderGuid).hideCastSpells.empty() || IsPatchPlan());
     if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS && !cappedTank) || !me->IsInCombat() || mode == PB_THREAT_OFF)
     {
         EndThreatCap("cap off or not fighting");
@@ -15878,6 +15926,7 @@ bool PartyBotAI::UpdateThreatCap()
         if (pBoss && !pBoss->IsInCombat())
             for (auto itr = s_threatStepMax.begin(); itr != s_threatStepMax.end();)
                 itr = itr->first.first == pBoss->GetObjectGuid() ? s_threatStepMax.erase(itr) : std::next(itr);
+        m_patchOut = false; // 37 Patchwerk: the meleeout wait ends with the fight
         EndThreatCap("no boss fighting");
         return false;
     }
@@ -15939,7 +15988,9 @@ bool PartyBotAI::UpdateThreatCap()
                     pCast->m_spellInfo->SpellName[0].c_str(), GetLogName(pBoss).c_str(), ktWipeAge / 1000.0f);
                 me->InterruptNonMeleeSpells(false);
             }
-    if (capOn && reference <= 0.0f && !ktWipeHold)
+    // 37 Patchwerk: a melee damage dealer's reference is the lowest soaker; 0 (no soaker with threat yet) holds it (below).
+    bool const patchMelee = m_role == ROLE_MELEE_DPS && IsPatchPlan() && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE;
+    if (capOn && reference <= 0.0f && !ktWipeHold && !patchMelee)
     {
         EndThreatCap("no tank threat on the boss");
         return false;
@@ -16036,11 +16087,23 @@ bool PartyBotAI::UpdateThreatCap()
         bossLoose = false;
     if (ktWipeHold)
         bossLoose = true;
+    // 37 Patchwerk: fewer than 3 soakers in his reach, or this melee above one of them -> it waits on spot meleeout (out of the
+    // Hateful Strike list) until 3 soakers are back and it is under the cap of the lowest; no soaker threat yet -> it holds.
+    bool patchHold = false;
+    if (patchMelee)
+    {
+        UpdatePatchMeleeWait(pBoss, myThreat, room, stopPct, patchHold);
+        if (patchHold)
+            bossLoose = true;
+    }
     if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose))
     {
         m_threatCapped = true;
         m_threatCapSince = WorldTimer::getMSTime();
-        if (ktWipeHold)
+        if (patchHold)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: %s (Patchwerk soakers first)", me->GetName(),
+                GetLogName(pBoss).c_str(), m_patchOut ? "waits on spot meleeout" : "no soaker has threat yet");
+        else if (ktWipeHold)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: Chains threat wipe %.1f s ago (resumes at %u s)", me->GetName(),
                 GetLogName(pBoss).c_str(), ktWipeAge / 1000.0f, PB_KT_WIPE_HOLD_MS / IN_MILLISECONDS);
         else if (bossLoose && (!capOn || pct < stopPct))
@@ -16090,6 +16153,135 @@ bool PartyBotAI::UpdateThreatCap()
         if (pPet->GetVictim() == pBoss)
             pPet->AttackStop(true);
     return !SelectPartyAttackTarget();
+}
+
+// 37 Patchwerk (plan line patchwerk, plan approved 2026-11-25). Facts (boss_patchwerk.cpp, DB): Hateful Strike 28308 every 1.2 s,
+// 22100-29900 physical; DoHatefulStrike walks his threat list in order, counts only players in his melee reach
+// (CanReachWithMeleeSpellAttack), stops after 4 of them and hits the one with the most current health that is not his target
+// (his target only when nobody else is there). He is taunt immune (immunity_flags 0x02).
+bool PartyBotAI::IsPatchPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.patch;
+}
+
+// Soakers: living tank-slot players he does not attack, in his melee reach (the script's own check). Returns how many; lowest =
+// the least threat among them (0 with none).
+uint32 PartyBotAI::GetPatchSoakers(Creature* pBoss, float& lowest, std::string& lowestName) const
+{
+    lowest = 0.0f;
+    lowestName.clear();
+    uint32 count = 0;
+    Unit const* pHolder = pBoss->GetVictim();
+    for (auto const& slot : GetTankSlots())
+    {
+        Player* pTank = me->GetMap()->GetPlayer(slot.first);
+        if (!pTank || !pTank->IsAlive() || pTank == pHolder || !pTank->IsInMap(me) || !pBoss->CanReachWithMeleeSpellAttack(pTank))
+            continue;
+        float const threat = pBoss->GetThreatManager().getThreat(pTank);
+        if (!count || threat < lowest)
+        {
+            lowest = threat;
+            lowestName = pTank->GetName();
+        }
+        ++count;
+    }
+    return count;
+}
+
+// A melee damage dealer leaves his strike list: with fewer than 3 soakers in his reach (a tank died, the backup still walks
+// in), or once its own threat reaches the lowest soaker's while it stands in his reach, it walks to spot meleeout (saved out
+// of his reach) and holds. Back on its melee spot once 3 soakers are in his reach and its threat is under the cap (stopPct)
+// of the lowest one. hold = waiting out there, or no soaker has threat yet (pull start: it stays on its spot and waits).
+#define PB_PATCH_SOAKERS 3
+void PartyBotAI::UpdatePatchMeleeWait(Creature* pBoss, float myThreat, float room, uint8 stopPct, bool& hold)
+{
+    float lowest = 0.0f;
+    std::string lowestName;
+    uint32 const count = GetPatchSoakers(pBoss, lowest, lowestName);
+    float const raw = pBoss->GetThreatManager().getThreat(me);
+    bool const tooFew = count < PB_PATCH_SOAKERS;
+    bool const above = raw > 0.0f && raw >= lowest && pBoss->CanReachWithMeleeSpellAttack(me);
+    if (!m_patchOut && (tooFew || above))
+    {
+        m_patchOut = true;
+        std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+        PartyBotSpot const* pOut = FindSpot(spots, "meleeout");
+        char why[96];
+        if (tooFew)
+            snprintf(why, sizeof(why), "%u soaker(s) in his reach", count);
+        else
+            snprintf(why, sizeof(why), "threat %.0f above soaker %s (%.0f)", raw, lowestName.c_str(), lowest);
+        if (pOut)
+        {
+            float x = pOut->x, y = pOut->y, z = pOut->z;
+            GetOwnSpotPoint(*pOut, x, y, z);
+            std::string const ownSpot = m_roleSpotName; // copied from the aggro run to spot mt: the melee spot stays its spot
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            m_roleSpotName = ownSpot;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Patchwerk] %s: %s: walks to spot meleeout (%.1f yd) and waits", me->GetName(), why,
+                me->GetDistance(x, y, z, SizeFactor::None));
+        }
+        else
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Patchwerk] %s: %s: NO SPOT meleeout saved, holds where it stands", me->GetName(), why);
+    }
+    else if (m_patchOut && !tooFew && lowest > 0.0f && (myThreat + room) * 100.0f / lowest < float(stopPct))
+    {
+        m_patchOut = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Patchwerk] %s: %u soakers in his reach, threat %.0f under %u%% of %s (%.0f): back to its melee spot",
+            me->GetName(), count, myThreat, uint32(stopPct), lowestName.c_str(), lowest);
+        GoToRoleSpot();
+    }
+    hold = m_patchOut || lowest <= 0.0f;
+}
+
+// User change 5 (2026-11-25): healers have no threat cap; once the MT is dead a healer that is his top threat says so (every 10 s
+// at most while it lasts). Checked once a second.
+void PartyBotAI::UpdatePatchHealerTop()
+{
+    if (m_role != ROLE_HEALER || !me->IsAlive() || !me->IsInCombat() || !IsPatchPlan())
+        return;
+    if (m_patchTopCheckMs && WorldTimer::getMSTimeDiffToNow(m_patchTopCheckMs) < 1000)
+        return;
+    m_patchTopCheckMs = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    bool mtDead = false;
+    for (auto const& slot : slots)
+        if (slot.second == PB_TANK_SLOT_MT)
+        {
+            Unit const* pMt = me->GetMap()->GetUnit(slot.first);
+            mtDead = !pMt || !pMt->IsAlive();
+        }
+    Creature* pBoss = mtDead ? FindWorldBossNear(me, 100.0f) : nullptr;
+    if (!pBoss || !pBoss->IsInCombat())
+        return;
+    Unit const* pTop = nullptr;
+    float top = 0.0f, tankTop = 0.0f;
+    std::string tankName = "none";
+    for (auto const* pRef : pBoss->GetThreatManager().getThreatList())
+    {
+        Unit const* pUnit = me->GetMap()->GetUnit(pRef->getUnitGuid());
+        if (!pUnit || !pUnit->IsAlive())
+            continue;
+        float const threat = pRef->getThreat();
+        if (threat > top)
+        {
+            top = threat;
+            pTop = pUnit;
+        }
+        if (GetSlotOf(slots, pUnit) != PB_TANK_SLOT_NONE && threat > tankTop)
+        {
+            tankTop = threat;
+            tankName = pUnit->GetName();
+        }
+    }
+    if (pTop != me || (m_patchTopLogMs && WorldTimer::getMSTimeDiffToNow(m_patchTopLogMs) < 10000))
+        return;
+    m_patchTopLogMs = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Patchwerk] %s (healer): TOP THREAT on %s after the MT died: %.0f (highest tank %s %.0f; he attacks %s)",
+        me->GetName(), GetLogName(pBoss).c_str(), top, tankName.c_str(), tankTop, pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody");
 }
 
 // 20b: the camper of a device died: the nearest living rogue bot of the group takes the device over.
@@ -16463,6 +16655,42 @@ bool PartyBotAI::UpdateAssignedHeal()
             if (name == job.first)
                 pTank = me->GetMap()->GetPlayer(slot.first);
         }
+        // 37 Patchwerk (plan approved 2026-11-25: "OT4 takes the free soaker place + its healers"; "own tank first, lowest soaker
+        // when own > 80%"): the job's tank dead -> the living tank that holds its spot now (spot name = slot name: mt, ot1, ..).
+        // Own tank at 80% or more -> the tank with the lowest health below 80% first (in reach and sight).
+        if (IsPatchPlan())
+        {
+            if (!pTank || !pTank->IsAlive())
+            {
+                pTank = nullptr;
+                for (auto const& slot : GetTankSlots())
+                    if (Player* pOther = me->GetMap()->GetPlayer(slot.first))
+                        if (PartyBotAI const* pAI = pOther->IsAlive() ? dynamic_cast<PartyBotAI const*>(pOther->AI()) : nullptr)
+                            if (pAI->m_roleSpotName == job.first)
+                                pTank = pOther;
+                ObjectGuid const newGuid = pTank ? pTank->GetObjectGuid() : ObjectGuid();
+                if (newGuid != m_patchJobTankGuid)
+                {
+                    m_patchJobTankGuid = newGuid;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Patchwerk] %s: its %s tank is dead: heals %s (on spot %s) first", me->GetName(),
+                        job.first.c_str(), pTank ? pTank->GetName() : "nobody yet", job.first.c_str());
+                }
+            }
+            else
+                m_patchJobTankGuid.Clear();
+            if (!pTank || pTank->GetHealthPercent() >= 80.0f)
+            {
+                Player* pLow = nullptr;
+                for (auto const& slot : GetTankSlots())
+                    if (Player* pOther = me->GetMap()->GetPlayer(slot.first))
+                        if (pOther->IsAlive() && pOther->IsInMap(me) && pOther->GetHealthPercent() < 80.0f &&
+                            me->IsWithinDist(pOther, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pOther) &&
+                            (!pLow || pOther->GetHealthPercent() < pLow->GetHealthPercent()))
+                            pLow = pOther;
+                if (pLow && CastMainHeal(pLow, GetHealNeed(pLow)))
+                    return true;
+            }
+        }
         if (!pTank || !pTank->IsAlive() || pTank->GetHealthPercent() >= 95.0f || !me->IsWithinDist(pTank, HEAL_TARGET_RANGE) ||
             !me->IsWithinLOSInMap(pTank))
             return false;
@@ -16473,6 +16701,7 @@ bool PartyBotAI::UpdateAssignedHeal()
 
 bool PartyBotAI::UpdateHealJob()
 {
+    UpdatePatchHealerTop(); // 37 Patchwerk: log only (healers have no threat cap)
     if (HealHoldAtPull())
         return false;
     // 2026-11-17 (plan line lowhp): below it every healer has the tank job (the boss's target first).
@@ -18394,7 +18623,10 @@ void PartyBotAI::UpdateBackupTakeover()
         if (isFront(spot.name) && !held.count(spot.name) && std::find(vacant.begin(), vacant.end(), spot.name) == vacant.end())
             vacant.push_back(spot.name);
     // 2026-11-17 16:1x (user): a dead MT's spot goes to the tank the boss attacks (UpdateTakeMtSpot), not to a backup.
-    if (pBoss->GetVictim() && pBoss->GetVictim()->IsAlive() && GetSlotOf(slots, pBoss->GetVictim()) != PB_TANK_SLOT_NONE)
+    // 37 Patchwerk (plan approved 2026-11-25: "any tank dies -> OT4 takes the free soaker place"): no tanks onspot there, the tank
+    // he attacks after the MT stays on its spot, so the backup takes spot mt like any other front spot (3 soakers again).
+    if (!GetBossExtras(m_leaderGuid).patch &&
+        pBoss->GetVictim() && pBoss->GetVictim()->IsAlive() && GetSlotOf(slots, pBoss->GetVictim()) != PB_TANK_SLOT_NONE)
         vacant.erase(std::remove(vacant.begin(), vacant.end(), std::string("mt")), vacant.end());
     std::sort(vacant.begin(), vacant.end(), [](std::string const& a, std::string const& b)
         { return a == "mt" ? b != "mt" : b == "mt" ? false : a < b; }); // mt first, then ot1, ot2, ..
@@ -18574,8 +18806,15 @@ bool PartyBotAI::UpdateTankPullShot(Unit* pBoss, float sinceStart)
     MaNGOS::AnyUnfriendlyUnitInObjectRangeCheck check(pBoss, me, PB_SPOTPULL_TRASH_DIST);
     MaNGOS::UnitListSearcher<MaNGOS::AnyUnfriendlyUnitInObjectRangeCheck> searcher(enemies, check);
     Cell::VisitAllObjects(pBoss, searcher, PB_SPOTPULL_TRASH_DIST);
+    // 37 Patchwerk (DB 2026-11-25: Maggot 16030 / Rat 4075, faction 31 critters, one 15 yd from his spawn, others near his route):
+    // critters never join a fight, they do not block his pull (other plans unchanged).
+    // 37 (test 13:13:35-13:14:25: the MT waited 60 s with him standing 31 yd away, "trash near him: Living Poison"): the instance's
+    // frogger waves (instance_naxxramas.cpp EVENT_SUMMON_FROGGER_WAVE, 3 every 6 s, 13 s life) cross his walk end. Creatures on the
+    // plan's ignore line (never attacked) do not block a pull either (only Nefarian has another ignore line; his pull is no shot).
+    bool const patchPull = IsPatchPlan();
     for (Unit* pOther : enemies)
-        if (pOther != pBoss && pOther->IsAlive() && !pOther->IsInCombat() && pOther->IsCreature() && !pOther->IsPet())
+        if (pOther != pBoss && pOther->IsAlive() && !pOther->IsInCombat() && pOther->IsCreature() && !pOther->IsPet() &&
+            !(patchPull && pOther->GetCreatureType() == CREATURE_TYPE_CRITTER) && !IsPlanIgnored(pOther))
         {
             waitLog((std::string("trash near him: ") + pOther->GetName()).c_str());
             return true;
@@ -18636,7 +18875,9 @@ bool PartyBotAI::UpdateSpotPull()
             // 20b (user 2026-11-14 01:37): the tank hits the boss first and only then walks him back
             // to its spot. Walking back with zero threat let the zone-combat boss go for the waiting
             // raid (01:32 test: Ovagowar 1.7 s, Ojutakevukil 3.5 s after the pull); he is taunt-immune.
-            if (m_spotPullTank)
+            // 37 Patchwerk (no zone combat; Hateful Strike hits his target when nobody else is in his reach): the MT does not run
+            // out to meet him, it holds its spot (the walk-back branch below, 0 yd from pre_mt) and he runs into the soakers.
+            if (m_spotPullTank && !IsPatchPlan())
             {
                 // Only a saved role spot ("spot mt") becomes the role spot; any other back point is held unnamed.
                 std::string const spotName = m_spotPullBackName.rfind("spot ", 0) == 0 ? m_spotPullBackName.substr(5) : std::string();

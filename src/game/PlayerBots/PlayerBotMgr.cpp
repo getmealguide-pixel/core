@@ -5823,6 +5823,15 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             ThreatText(profile).c_str(), profile.curses ? "on" : "off", profile.camp ? "on" : "off", GearText(profile.gear));
         SendSysMessage(line);
         PSendSysMessage("Spots: %s.", spots.empty() ? "none (.partybot spot save <name>)" : spots.c_str());
+        // 37 Patchwerk: the rules in one line (also in the log: the self-test runner reads boss info from there).
+        if (profile.extras.patch)
+        {
+            std::string const rules = "Patchwerk rules: soakers = tanks in his melee reach he does not attack (3 needed: OT1-OT3, OT4 "
+                "takes a dead tank's spot). Off-tanks and ranged stay below the MT, melee below the lowest soaker; fewer than 3 soakers "
+                "or a melee above one: melee wait on spot meleeout. Healjob healers heal the tank on their tank's spot.";
+            SendSysMessage(rules.c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: boss info %s: %s", pPlayer->GetName(), profile.name.c_str(), rules.c_str());
+        }
         // 2026-11-17 (user Chromaggus): which 2 breaths this instance has.
         std::string const breaths = PartyBotAI::GetBreathText(pPlayer->GetMapId() == profile.mapId ? pPlayer->GetMap() : nullptr, profile.extras);
         if (!breaths.empty())
@@ -6768,8 +6777,12 @@ static float PlanBossMeleeReach(Player* pPlayer, PartyBotBossProfile const& plan
 // Healer spots: within 40 yd of every tank spot and in sight of it (heal range).
 // healerOutOfSight (2026-11-17, user Firemaw: plan with a stacking aura to hide from): the healer spot must be out of the
 // boss's sight from spot boss, and must see the melee spot, the melee hide spot and every tank spot.
+// 37 Patchwerk (patch): Hateful Strike picks among players in his melee reach. Spots mt, ot1-ot3 and melee must be in his reach;
+// the backup tanks (ot4 and up), meleeout, ranged and healer spots out of it with PB_PATCH_CHECK_MARGIN yd to spare (he may
+// stand a little off spot boss, close / spread points sit around the saved point).
+#define PB_PATCH_CHECK_MARGIN 5.0f
 static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map const* pMap, float eyeHeight, float meleeReach,
-    bool healerOutOfSight = false)
+    bool healerOutOfSight = false, bool patch = false)
 {
     auto const itr = std::find_if(spots.begin(), spots.end(), [](PartyBotSpot const& spot) { return spot.name == "boss"; });
     if (!pMap || itr == spots.end())
@@ -6789,6 +6802,25 @@ static std::string PlanSpotReach(std::vector<PartyBotSpot> const& spots, Map con
     {
         bool const seen = pMap->isInLineOfSight(boss.x, boss.y, boss.z + eyeHeight, spot.x, spot.y, spot.z + 1.0f, true);
         float const dist = dist2d(spot, boss);
+        if (patch)
+        {
+            bool const backupTank = spot.name.size() > 2 && spot.name.compare(0, 2, "ot") == 0 && std::atoi(spot.name.c_str() + 2) >= 4;
+            bool const mustBeOut = backupTank || spot.name == "meleeout" || spot.name.compare(0, 6, "ranged") == 0 ||
+                spot.name.compare(0, 6, "healer") == 0;
+            if (mustBeOut && dist < meleeReach + PB_PATCH_CHECK_MARGIN)
+            {
+                snprintf(buf, sizeof(buf), "%s %.1f yd from spot boss (TOO NEAR: must be %.0f+ yd, out of his melee reach)", spot.name.c_str(),
+                    dist, meleeReach + PB_PATCH_CHECK_MARGIN);
+                add();
+            }
+            if (spot.name == "melee" && dist > meleeReach)
+            {
+                snprintf(buf, sizeof(buf), "melee %.1f yd from spot boss (OUT OF MELEE REACH)", dist);
+                add();
+            }
+            if (backupTank)
+                continue; // a backup waits out of his reach on purpose; the tank check below would call that a fault
+        }
         if (isTank(spot.name))
         {
             if (dist > meleeReach || !seen)
@@ -7465,7 +7497,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         PlanReply(pPlayer, "Check " + title + ": ground: " + PlanSpotGeometry(spots, inMap ? pPlayer->GetMap() : nullptr,
             PlanBossEyeHeight(pPlayer, plan, inMap)) + ".");
         PlanReply(pPlayer, "Check " + title + ": reach: " + PlanSpotReach(spots, inMap ? pPlayer->GetMap() : nullptr,
-            PlanBossEyeHeight(pPlayer, plan, inMap), PlanBossMeleeReach(pPlayer, plan, inMap), plan.hideAura != 0) + ".");
+            PlanBossEyeHeight(pPlayer, plan, inMap), PlanBossMeleeReach(pPlayer, plan, inMap), plan.hideAura != 0, plan.extras.patch) + ".");
         PlanReply(pPlayer, "Check " + title + ": settings: pull " + PullText(plan) + ", threat " + ThreatText(plan) + ", gear " +
             GearText(plan.gear) + ", curses " + (plan.curses ? "on" : "off") + ", camp " + (plan.camp ? "on" : "off") +
             ", main tank setting " + plan.mainTank + ".");
@@ -8927,6 +8959,9 @@ struct SelfTestState
     std::string watcherName;
     uint32 watcherLow = 0;
     bool watcherSent = false;
+    // 37 (2026-11-25, Patchwerk acceptance "boss info + Check pass" before any fight): request line "checkonly" runs only the
+    // setup commands (e.g. .partybot boss info, .partybot plan check ..), then ends: no plan steps, no Boss Go, no fight.
+    bool checkOnly = false;
     std::vector<std::string> lines; // result lines
 };
 static SelfTestState s_selfTest;
@@ -8979,11 +9014,14 @@ static void UpdateSelfTest(uint32 diff)
             line[0] = 0;
         std::vector<std::string> setup, afterGo;
         std::string watcherName;
+        bool checkOnly = false;
         for (char more[256] = {}; fgets(more, sizeof(more), pFile);)
         {
             std::string command = more;
             command.erase(command.find_last_not_of("\r\n ") + 1);
-            if (!command.empty() && command[0] == '.')
+            if (ToLowerText(command) == "checkonly")
+                checkOnly = true;
+            else if (!command.empty() && command[0] == '.')
                 setup.push_back(command);
             else if (ToLowerText(command).compare(0, 8, "aftergo ") == 0)
                 afterGo.push_back(command.substr(8));
@@ -8997,6 +9035,7 @@ static void UpdateSelfTest(uint32 diff)
         st.setup = setup;
         st.afterGo = afterGo;
         st.watcherName = watcherName;
+        st.checkOnly = checkOnly;
         in >> st.leaderName >> st.mapId >> st.plan;
         st.plan = ToLowerText(st.plan);
         SelfTestLine("request: leader " + st.leaderName + ", plan " + std::to_string(st.mapId) + " " + st.plan);
@@ -9036,6 +9075,8 @@ static void UpdateSelfTest(uint32 diff)
                 SelfTestLine("leader " + st.leaderName + " is in the world (map " + std::to_string(pLeader->GetMapId()) + ")");
                 for (auto const& command : st.setup)
                     SelfTestLine("setup " + command + ": " + (SelfTestCommand(pLeader, command) ? "ok" : "FAILED"));
+                if (st.checkOnly)
+                    return SelfTestEnd("check only: setup commands done (no steps, no fight)");
                 st.phase = PB_ST_STEPS;
                 st.step = 1;
                 st.nextAction = now + 3000;
