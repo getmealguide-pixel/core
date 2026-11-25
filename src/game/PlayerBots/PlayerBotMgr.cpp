@@ -4036,6 +4036,14 @@ static std::vector<std::pair<Player*, PartyBotAI*>> GetLeaderBots(Player* pLeade
 // number stay where they are.
 #define PB_RAID_LAYOUT_QUIET_MS 5000
 static std::map<ObjectGuid, uint32> s_raidJoinMs;
+// 2026-11-24 Ready (.partybot ready): when its boss reset ran (the boss respawns within a second; the plan stays on meanwhile).
+static std::map<ObjectGuid, uint32> s_readyResetMs;
+#define PB_READY_GRACE_MS 5000
+// 2026-11-24 test 21:26:50 (Ready after Remove all: it added the roster and said "press again"; the second press 20 s later added the
+// roster again, the user pressed B-Go with nothing set up): one press is enough. Missing bots added -> Ready waits for their joins and
+// finishes by itself (the leader loop below); a press meanwhile adds nothing.
+static std::map<ObjectGuid, uint32> s_readyPendingMs;
+#define PB_READY_PENDING_MAX_MS 60000
 
 static std::string RaidLayoutFile(Player const* pLeader)
 {
@@ -5185,6 +5193,7 @@ static void UpdateBossProfiles(uint32 diff)
         auto const stateItr = s_bossStates.find(leaderGuid);
         if (!pLeader || !pLeader->IsInWorld())
         {
+            s_readyPendingMs.erase(leaderGuid);
             // Leader offline: the profile ends without messages (bots are gone with the leader).
             if (stateItr != s_bossStates.end())
             {
@@ -5192,6 +5201,22 @@ static void UpdateBossProfiles(uint32 diff)
                 PartyBotAI::SetActiveBossProfile(leaderGuid, nullptr);
             }
             continue;
+        }
+        // 2026-11-24 Ready waiting for the bots it added: it finishes once nobody joined for PB_RAID_LAYOUT_QUIET_MS (s_raidJoinMs gone).
+        {
+            auto const pending = s_readyPendingMs.find(leaderGuid);
+            if (pending != s_readyPendingMs.end() && !s_raidJoinMs.count(leaderGuid))
+            {
+                s_readyPendingMs.erase(pending);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Ready] %s: the bots have joined: Ready finishes now", pLeader->GetName());
+                ChatHandler(pLeader->GetSession()).ExecuteCommandNow(".partybot ready");
+                continue; // the plan was loaded again (stateItr is stale): the boss checks run next tick
+            }
+            if (pending != s_readyPendingMs.end() && WorldTimer::getMSTimeDiffToNow(pending->second) >= PB_READY_PENDING_MAX_MS)
+            {
+                s_readyPendingMs.erase(pending);
+                ChatHandler(pLeader->GetSession()).SendSysMessage("Ready: the bots did not finish joining within 60 s. Press Ready again.");
+            }
         }
 
         if (stateItr != s_bossStates.end())
@@ -5226,6 +5251,15 @@ static void UpdateBossProfiles(uint32 diff)
                         break;
                     }
                 }
+            // 2026-11-24 Ready: its boss reset despawned the boss (Four Horsemen: all 4) for a respawn on his spawn spot in 1 s; that
+            // is no kill and no "boss gone": the plan stays on.
+            if (s_readyResetMs.count(leaderGuid))
+            {
+                if (WorldTimer::getMSTimeDiffToNow(s_readyResetMs[leaderGuid]) >= PB_READY_GRACE_MS)
+                    s_readyResetMs.erase(leaderGuid);
+                else if (!state.bossGuid.IsEmpty() && (!pBoss || !pBoss->IsAlive()))
+                    continue;
+            }
             if (!state.bossGuid.IsEmpty() && (!pBoss || !pBoss->IsAlive()))
             {
                 if (pBoss && !pBoss->IsAlive())
@@ -5454,6 +5488,7 @@ bool ChatHandler::HandlePartyBotConsumesCommand(char* args)
 //   full  + Songflower Serenade 15366, Spirit of Zandalar 24425, Warchief's Blessing 16609, Sayge (healer bots Intelligence 23766,
 //         everyone else Damage 23768)
 // Stacking: the core's own aura rules (SpellAuras.cpp).
+static std::map<ObjectGuid, uint8> s_worldBuffTier; // 2026-11-24: last world buff level per leader (Ready gives it again)
 static uint32 const PB_WB_ALL[] = { 22888, 22817, 22818, 22820, 15366, 24425, 16609,
     23735, 23736, 23737, 23738, 23766, 23767, 23768, 23769 };
 bool ChatHandler::HandlePartyBotWorldBuffCommand(char* args)
@@ -5464,15 +5499,32 @@ bool ChatHandler::HandlePartyBotWorldBuffCommand(char* args)
         word = arg;
     std::transform(word.begin(), word.end(), word.begin(), ::tolower);
     uint8 const tier = word == "ony" ? 1 : word == "onydm" ? 2 : word == "full" ? 3 : 0;
-    if (!tier)
+    if (!tier && word != "off")
     {
-        SendSysMessage("Use .partybot worldbuff ony | onydm | full (Rallying Cry; + Dire Maul; + Songflower, Zandalar, Warchief, Sayge).");
+        SendSysMessage("Use .partybot worldbuff ony | onydm | full | off (Rallying Cry; + Dire Maul; + Songflower, Zandalar, Warchief, Sayge; none).");
         SetSentErrorMessage(true);
         return false;
     }
     std::vector<std::pair<Player*, bool>> members = { { pPlayer, false } };
     for (auto const& bot : GetLeaderBots(pPlayer))
         members.push_back({ bot.first, bot.second->GetRole() == ROLE_HEALER });
+    // 2026-11-24 (user: Ready button gives the world buffs again; "WB off" button): the last level is kept for Ready.
+    if (!tier)
+    {
+        s_worldBuffTier[pPlayer->GetObjectGuid()] = 0; // off: Ready gives none
+        uint32 removed = 0;
+        for (auto const& member : members)
+            for (uint32 spellId : PB_WB_ALL)
+                if (member.first->HasAura(spellId))
+                {
+                    member.first->RemoveAurasDueToSpell(spellId);
+                    ++removed;
+                }
+        PSendSysMessage("World buffs off: %u buff(s) removed from you and your bots. Ready gives none now.", removed);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: world buffs off (%u removed)", pPlayer->GetName(), removed);
+        return true;
+    }
+    s_worldBuffTier[pPlayer->GetObjectGuid()] = tier;
     uint32 count = 0;
     for (auto const& member : members)
     {
@@ -5495,6 +5547,162 @@ bool ChatHandler::HandlePartyBotWorldBuffCommand(char* args)
     char const* text = tier == 1 ? "Onyxia (Rallying Cry)" : tier == 2 ? "Onyxia + Dire Maul" : "FULL (Onyxia, Dire Maul, Songflower, Zandalar, Warchief, Sayge)";
     PSendSysMessage("World buffs %s on %u living member(s) (you included). Lost on death: press again after a wipe.", text, count);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: world buffs %s on %u living members", pPlayer->GetName(), text, count);
+    return true;
+}
+
+// 2026-11-24 (user 18:5x: one "Ready" panel button after a wipe instead of the slow set-up; plan approved 19:1x with "Yes, reset all"
+// for the cooldowns): .partybot ready = the active plan loaded again (settings, gear), its boss back home (boss reset; Four Horsemen:
+// all 4), trash within 60 yd killed (slay 60), the plan's roster complete (missing roster lines added, nobody removed: press Ready
+// again once they joined), every bot alive and full with its cooldowns ready (PartyBotAI::MakeReady), the last world buffs again
+// (WB button; WB off = none), Get in position (groups, consumes, spots) and every bot on its spot at once. B-Go stays the user's.
+bool ChatHandler::HandlePartyBotReadyCommand(char* /*args*/)
+{
+    Player* pPlayer = GetSession()->GetPlayer();
+    ObjectGuid const leaderGuid = pPlayer->GetObjectGuid();
+    PartyBotBossProfile active;
+    if (!PartyBotAI::GetActiveBossProfile(leaderGuid, active))
+    {
+        SendSysMessage("Ready: no plan is on. Press the plan's first step (B-Teleport) once, then Ready works after every wipe.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    if (pPlayer->GetMapId() != active.mapId || !pPlayer->GetMap()->IsDungeon())
+    {
+        SendSysMessage("Ready: go into the plan's instance first (B-Teleport).");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    if (s_readyPendingMs.count(leaderGuid) || s_raidJoinMs.count(leaderGuid))
+    {
+        if (!s_readyPendingMs.count(leaderGuid))
+            s_readyPendingMs[leaderGuid] = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+        SendSysMessage("Ready: bots are joining the raid. Ready finishes by itself once they are in (a few seconds). Wait for \"Press B-Go\".");
+        return true;
+    }
+    auto const run = [this, pPlayer](std::string const& command) -> bool
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Ready] %s: -> .%s", pPlayer->GetName(), command.c_str());
+        std::vector<char> text(command.begin(), command.end());
+        text.push_back(0);
+        ExecuteCommand(text.data());
+        return LastCommandOk();
+    };
+    // Roster (frozen per raid: only added, never removed): the plan's roster lines no bot covers (class; warriors tank / melee, a
+    // fury warrior tanking for the plan counts as melee).
+    if (!active.extras.roster.empty())
+    {
+        std::string const file = "raid_" + active.extras.roster + ".txt";
+        std::vector<std::string> missing;
+        if (FILE* pFile = fopen(file.c_str(), "r"))
+        {
+            std::map<std::string, uint32> have;
+            for (auto const& bot : GetLeaderBots(pPlayer))
+            {
+                std::string key = bot.second->GetClassNumberName();
+                key.erase(std::find_if(key.begin(), key.end(), [](char c) { return std::isdigit(uint8(c)); }), key.end());
+                if (bot.first->GetClass() == CLASS_WARRIOR)
+                    key += bot.second->GetRole() == ROLE_TANK && !bot.second->IsFhmFury() ? " tank" : " melee";
+                ++have[key];
+            }
+            char line[256];
+            while (fgets(line, sizeof(line), pFile))
+            {
+                line[strcspn(line, "\r\n")] = 0;
+                if (!line[0] || line[0] == '#')
+                    continue;
+                std::string text = line;
+                size_t const at = text.find(" group ");
+                if (at != std::string::npos)
+                    text.erase(at);
+                std::string key = text.substr(0, text.find(' '));
+                std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+                if (key == "warrior")
+                    key += (" " + text + " ").find(" tank ") != std::string::npos ? " tank" : " melee";
+                auto const itr = have.find(key);
+                if (itr != have.end() && itr->second)
+                    --itr->second;
+                else
+                    missing.push_back(text);
+            }
+            fclose(pFile);
+        }
+        if (!missing.empty())
+        {
+            uint32 added = 0;
+            std::string names;
+            for (std::string const& text : missing)
+            {
+                std::vector<char> buffer(text.begin(), text.end());
+                buffer.push_back(0);
+                if (HandlePartyBotAddCommand(buffer.data()))
+                    ++added;
+                names += (names.empty() ? "" : ", ") + text;
+            }
+            SetSentErrorMessage(false);
+            uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+            s_raidJoinMs[leaderGuid] = now; // joining from now (their joins keep it fresh), so a second press adds nobody
+            s_readyPendingMs[leaderGuid] = now;
+            PSendSysMessage("Ready: %u of %u missing roster bot(s) added. Ready finishes by itself once they are in (a few seconds). Wait for \"Press B-Go\".",
+                added, uint32(missing.size()));
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Ready] %s: roster %s: %u missing, %u added (%s); finishes after the joins", pPlayer->GetName(),
+                active.extras.roster.c_str(), uint32(missing.size()), added, names.c_str());
+            return true;
+        }
+    }
+    if (GetLeaderBots(pPlayer).empty())
+    {
+        SendSysMessage("Ready: you have no bots. Press Add Raid first.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    // The plan again first (its settings and gear; the same as B-Teleport), so the reset below finds the profile's bosses.
+    if (!run("partybot boss " + active.name))
+    {
+        SendSysMessage("Ready: stopped, the plan could not be loaded again (see the line above).");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    s_readyResetMs[leaderGuid] = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1; // before: the reset despawns him at once
+    if (!run("partybot boss reset"))
+    {
+        SendSysMessage("Ready: stopped, the boss reset failed (see the line above).");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    run("partybot slay 60");
+    if (active.extras.fhm)
+        PartyBotAI::ClearFhmPull(leaderGuid); // no B-Go pending: the corner tanks' spot is stage, not pull
+    uint32 revived = 0;
+    for (auto const& bot : GetLeaderBots(pPlayer))
+    {
+        if (!bot.first->IsAlive())
+            ++revived;
+        bot.second->MakeReady();
+    }
+    auto const tier = s_worldBuffTier.find(leaderGuid);
+    std::string buffs = "none (no WB button pressed)";
+    if (tier != s_worldBuffTier.end() && tier->second)
+    {
+        char const* word = tier->second == 1 ? "ony" : tier->second == 2 ? "onydm" : "full";
+        run(std::string("partybot worldbuff ") + word);
+        buffs = word;
+    }
+    if (!run("partybot plan prepare " + std::to_string(active.mapId) + " " + active.name))
+    {
+        SendSysMessage("Ready: Get in position did not work (see the line above). Press Ready again.");
+        SetSentErrorMessage(true);
+        return false;
+    }
+    uint32 placed = 0;
+    for (auto const& bot : GetLeaderBots(pPlayer))
+        if (bot.second->TeleportToHoldSpot())
+            ++placed;
+    char text[300];
+    snprintf(text, sizeof(text), "Ready: %u bot(s) (%u back alive) full, cooldowns ready, world buffs %s, %u on their spots. Press B-Go.",
+        uint32(GetLeaderBots(pPlayer).size()), revived, buffs.c_str(), placed);
+    SetSentErrorMessage(false);
+    SendSysMessage(text);
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Ready] %s: %s", pPlayer->GetName(), text);
     return true;
 }
 
@@ -5796,6 +6004,62 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
                 "His bones could not be loaded here (log).");
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: Sapphiron reset: %u despawned, bones %s", pPlayer->GetName(), gone,
                 bonesBack ? "back" : "not found");
+            return true;
+        }
+        // 2026-11-24 (user: one Ready button after a wipe): Four Horsemen = all 4 back on their spawn spots, the same as their own
+        // wipe reset (encounter FAIL: the dead ones respawn, boss_four_horsemen.cpp / instance_naxxramas.cpp), then each living one
+        // respawns there at once (no walk home); their spirits and Blaumeux's Void Zones are removed.
+        if (resetProfile.extras.fhm)
+        {
+            if (InstanceData* pInstance = pMap->GetInstanceData())
+                pInstance->SetData(8, 2); // TYPE_FOUR_HORSEMEN = FAIL
+            std::string bossText;
+            for (uint32 entry : { 16064u, 16062u, 16063u, 16065u })
+            {
+                ObjectGuid const guid = sObjectMgr.GetOneCreatureByEntry(entry);
+                char const* how = "no spawn on this map";
+                if (Creature* pHorseman = guid.IsEmpty() ? nullptr : pMap->GetCreature(guid))
+                {
+                    pHorseman->ResetHomePosition();
+                    if (pHorseman->IsAlive())
+                        pHorseman->ForcedDespawn(0, 1);
+                    else
+                        pHorseman->Respawn();
+                    how = "respawns";
+                }
+                else if (!guid.IsEmpty())
+                {
+                    pMap->GetPersistentState()->SaveCreatureRespawnTime(guid.GetCounter(), 0);
+                    Creature* pNew = new Creature;
+                    if (pNew->LoadFromDB(guid.GetCounter(), pMap, true))
+                    {
+                        pMap->Add(pNew);
+                        how = "loaded again";
+                    }
+                    else
+                    {
+                        delete pNew;
+                        how = "could not be loaded";
+                    }
+                }
+                CreatureInfo const* pInfo = sObjectMgr.GetCreatureTemplate(entry);
+                bossText += (bossText.empty() ? "" : ", ") + std::string(pInfo ? pInfo->name : "?") + " " + how;
+            }
+            uint32 removed = 0;
+            for (uint32 entry : { 16775u, 16776u, 16777u, 16778u, 16697u }) // the 4 spirits, Void Zone
+            {
+                std::list<Creature*> found;
+                pPlayer->GetCreatureListWithEntryInGrid(found, entry, 300.0f);
+                for (Creature* pFound : found)
+                {
+                    pFound->ForcedDespawn();
+                    ++removed;
+                }
+            }
+            std::string const text = "Four Horsemen reset: " + bossText + "; " + std::to_string(removed) +
+                " spirit(s) / Void Zone(s) removed, encounter reset.";
+            SendSysMessage(text.c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), text.c_str());
             return true;
         }
         ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);

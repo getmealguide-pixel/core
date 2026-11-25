@@ -730,6 +730,10 @@ public:
     // 28 (Boss Planner Panic, wipe, kill): every boss order ends (pull jobs and waits, holds, spots, hiding,
     // camps, kite, stealth order, grabs); the bot follows the leader and does its normal duty.
     void ResetBossOrders(char const* why);
+    // 2026-11-24 (user: one Ready button after a wipe): alive again where it lies, full health / mana / energy, rage 0, every
+    // cooldown ready, no debuffs (marks), standing (no eat / drink); its boss orders end; the join refill covers the buff round.
+    void MakeReady();
+    bool TeleportToHoldSpot();                   // Ready: onto its hold point at once (after Get in position); false = none
     static std::vector<PartyBotDevice> CollectDevices(Player* pLeader); // sorted: nearest to staging first
     static bool IsDisarmableDevice(GameObject const* pGo);
     static bool IsDeviceUp(GameObject const* pGo);
@@ -1063,6 +1067,7 @@ public:
     // <name>_tank and group spot <name>_group), mark-free spot rest. Every bot leaves a corner at the plan's rotate value of that
     // Horseman's mark and enters a corner only with 0 stacks of its mark (else it waits on rest). 8 tanks: 4 hold, 4 rest.
     bool IsFhmPlan() const;
+    bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending
     static std::string CheckFhmSpots(std::vector<PartyBotSpot> const& spots, Map const* pMap); // Spots step rules ("" = ok)
@@ -1072,6 +1077,7 @@ public:
     bool UpdateFourHorsemen();                           // spots, corner moves, fury tank role; true = tick used
     bool UpdateFhmTankRotation();                        // the tank hand-off on a corner (from UpdateTankRotation)
     void OnFhmRevived();                                 // first tick alive again: a tank gives up its corner job
+    void ResetFhmFight();                                // fight over / Ready: no corner, rotation not started (spot stage)
     std::string GetFhmSpotName() const;                  // its spot now
     int8 GetFhmStartCorner() const;                      // first corner (group / tank order), -1 = a resting tank
     uint8 GetFhmFirstLeave() const;                      // marks of its first corner (healers staggered 1 / 2 / 3)
@@ -1080,8 +1086,9 @@ public:
     Unit* GetFhmTarget(char const*& reason) const;       // the Horseman of its corner
     void AddFhmDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Void Zones
     void GetFhmDetour(float& x, float& y, float& z) const; // a point beside a Void Zone on the way to x y z
+    bool FhmWayBlocked(float tx, float ty, float tz, float maxLen) const; // a Void Zone on the straight way ahead (not the one it is in)
     bool IsFhmMarkFree(float x, float y, int8 except = -1) const; // x y is out of the mark range of every Horseman, alive or dead (its spirit)
-    bool IsFhmPullHealHold() const; // 4HM pull window: no healthstone / healing potion (self-heal threat on all 4)
+    bool UpdateFhmPullShield();     // 4HM B-Go: priests shield the corner tanks before they fight (no threat)
     Creature* GetFhmHorseman(int8 corner) const;         // the living Horseman of a corner (nullptr: dead / not here)
     uint8 GetFhmStacks(int8 corner) const;               // its stacks of that Horseman's mark
     int8 m_fhmCorner = -1;                               // corner (Horseman index) it stands on / walks to; -1 = none (rest)
@@ -1091,6 +1098,7 @@ public:
     bool m_fhmFury = false;                              // a fury warrior acting as tank while the plan is on
     uint32 m_fhmSyncMs = 0;                              // last spot sync
     uint32 m_fhmTauntMs = 0;                             // last hand-off taunt
+    uint32 m_fhmShoutMs = 0;                             // last hand-off Challenging Shout (6 s fixate, no threat)
     uint32 m_fhmOverLogMs = 0;                           // last "over the stack limit" line
     uint32 m_fhmHealHoldLogMs = 0;                       // last "holds heals" line (healer heal-threat gate)
     int8 m_fhmRunTo = -1;                                // a Horseman attacks it: it runs to his tank spot (-1 = no)
@@ -1098,8 +1106,12 @@ public:
     uint32 m_fhmNoStepLogMs = 0;                         // last "no free point in his reach" log line
     uint32 m_fhmPetHeelMs = 0;                           // last pet "stay at the heels" order on Zeliek's corner
     uint32 m_fhmMeteorWaitMs = 0;                        // waiting outside Thane's Meteor range since (walking into his corner)
-    uint32 m_fhmFreshPlaceMs = 0;                        // last "Void Zone on its place: a fresh place" (HoldSpotInGroundFire)
     uint32 m_fhmRestCheckMs = 0;                         // last "rest place in a mark range?" check (IsFhmMarkFree)
+    uint32 m_fhmGroupNextMs = 0;                         // next "group place in another mark range?" check
+    float m_fhmWalkX = 0.0f, m_fhmWalkY = 0.0f, m_fhmWalkZ = 0.0f; // its own walk's point (ReturnToHoldSpot), Void Zone re-check
+    bool m_fhmWalkSet = false;
+    uint32 m_fhmWalkCheckMs = 0;                         // last re-check of that walk's way
+    uint32 m_fhmWalkWaitMs = 0;                          // waiting outside a Void Zone on its way since (no way round)
     bool m_fhmGrabbed = false;                           // a corner tank: its Horseman attacked it on this corner (pull done)
     bool m_fhmIncoming = false;                          // a tank walking in to take a corner over (claimed, not yet holding)
     int8 m_fhmStart = -2;                                // its first corner, worked out once per fight (-2 = not yet, -1 = rest)

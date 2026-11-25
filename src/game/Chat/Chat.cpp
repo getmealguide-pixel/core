@@ -113,6 +113,7 @@ ChatCommand * ChatHandler::getCommandTable()
         { "raid",       SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotRaidCommand,        "", nullptr },
         { "consumes",   SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotConsumesCommand,    "", nullptr },
         { "worldbuff",  SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotWorldBuffCommand,   "", nullptr },
+        { "ready",      SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotReadyCommand,       "", nullptr },
         { "wait",       SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotWaitCommand,        "", nullptr },
         { "stopdps",    SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotWaitCommand,        "", nullptr },
         { "threatcap",  SEC_ADMINISTRATOR,      false, &ChatHandler::HandlePartyBotThreatCapCommand,   "", nullptr },
