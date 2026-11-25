@@ -87,6 +87,9 @@ class PathInfo
         float Length() const;
         void ExcludeSteepSlopes() { m_filter.setExcludeFlags(NAV_STEEP_SLOPES); }
         static dtPolyRef FindWalkPoly(dtNavMeshQuery const* query, float const* pointYZX, dtQueryFilter const& filter, float* closestPointYZX, float zSearchDist = 10.0f);
+        // 38 (2026-11-25): the walkable floor at (x, y) nearest to z within maxDiff yd up or down, from the walk map (navmesh), never
+        // from a ray cast (a ray from above finds the underside of a ramp or a platform first). False: no walk map there.
+        static bool GetWalkHeight(Unit const* unit, float x, float y, float z, float maxDiff, float& outZ);
         void SetTransport(GenericTransport* t) { m_transport = t; }
         GenericTransport* GetTransport() const { return m_transport; }
         void FillTargetAllowedFlags(Unit* target);
@@ -131,6 +134,7 @@ class PathInfo
 
         void BuildPolyPath(Vector3 const& startPos, Vector3 const& endPos);
         void BuildPointPath(float const* startPoint, float const* endPoint, float distToStartPoly, float distToEndPoly);
+        void DenseBotPath(uint32 pointCount, dtPolyRef const* refs, unsigned char const* flags);
         void BuildShortcut();
         void BuildUnderwaterPath();
         void BuildPathWithoutMMaps(Vector3 const& start, Vector3 const& dest); // build path using only maps following terrain (no vmap or mmap)

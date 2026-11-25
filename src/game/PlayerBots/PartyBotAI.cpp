@@ -34,6 +34,7 @@
 #include "PathFinder.h"
 #include "DynamicObject.h"
 #include "MoveSpline.h"
+#include "MoveSplineInit.h"
 #include "CellImpl.h"
 #include "GridNotifiersImpl.h"
 
@@ -1540,6 +1541,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     }
 
+    // 38 Thaddius: a server slide (Magnetic Pull, the jump down to his floor) owns the bot until it lands.
+    if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateThadSlide())
+    {
+        m_block = PB_BLOCK_THAD_SLIDE;
+        return;
+    }
+
     if (m_initialized && me->IsInWorld())
     {
         // Toggle: always; other follow modes: out of combat (a cast must not hold the bot back).
@@ -2002,6 +2010,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 36 Four Horsemen plan (line fourhorsemen): corners, mark rotation, spots, fury tanks (the tank hand-off: UpdateTankRotation).
     if (UpdateFourHorsemen())
         return;
+    // 38 Thaddius plan (line thaddius): phase 1 sides, tank duty after Magnetic Pull, hold %, jump down to his floor.
+    if (UpdateThaddius())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2300,6 +2311,11 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 35 Kel'Thuzad (test 17:12:32: at 5:35 OT Ekada had his aggro and took spot mt, the MT got Ekada's spot, then walked to spot mt,
     // 5 yd past the middle, and he followed it into the held stack): the Kel'Thuzad rules own every tank spot (GetKtSpotNameFor).
     if (m_role == ROLE_TANK && IsKtPlan())
+        keepMtSpot = true;
+    // 38 Thaddius (user try 15:42: "they go straight to phase 2 spots ... down to thaddius instead of the mini boss"; Weq / Lec /
+    // Dowajeqo swapped spot mt <-> tank_a / tank_b several times a second, spot mt lies on his floor and the jump took them down):
+    // the add tanks keep their tank spots; GetThadSpotName owns every tank spot (the stunned Thaddius "attacking" a tank is no aggro).
+    if (m_role == ROLE_TANK && IsThadPlan())
         keepMtSpot = true;
     if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" && !spotTanksOnSpot && !keepMtSpot)
         for (auto const pAttacker : me->GetAttackers())
@@ -2977,13 +2993,13 @@ static std::mutex s_fightMutex;
 static std::map<ObjectGuid, PartyBotFightRecord> s_fights; // leader -> current / last fight
 static uint32 s_lastFightId = 0;
 
-static_assert(PB_BLOCK_COUNT == 22, "fight report: block names below");
+static_assert(PB_BLOCK_COUNT == 24, "fight report: block names below");
 static char const* GetFightBlockName(uint8 block)
 {
     static char const* const names[PB_BLOCK_COUNT] = { "", "orb job", "leader away", "potion/bandage", "consumables",
         "fire dodge", "kiting", "spot pull", "threat hold", "wand/gun running", "device job", "device camp",
         "stealth order", "ranged pull", "pull wait", "boss grab", "walk to spot", "off-tank wait", "off-tank threat hold",
-        "eat/drink", "buffing", "hiding from stacks" };
+        "eat/drink", "buffing", "hiding from stacks", "Thaddius slide", "Thaddius hold" };
     return block < PB_BLOCK_COUNT ? names[block] : "?";
 }
 
@@ -5879,14 +5895,18 @@ uint32 PartyBotAI::PathMoveFlags(float x, float y, float z) const
     float const dist = me->GetDistance2d(x, y);
     if (dist > PB_STRAIGHT_WALK_MAX || std::fabs(z - sz) > 2.0f || !me->IsWithinLOS(x, y, z))
         return flags;
-    for (float d = 2.0f; d < dist; d += 2.0f)
+    // 38 (user 2026-11-25: "they fly through the floor and levitate"): a straight walk is drawn as one line from start to end height;
+    // the ground under it was sampled every 2 yd with 1.5 yd allowed, so on steps and slopes bots sank into or floated over the floor.
+    // Now every yard, at most 0.4 yd off the line (else the walk map path, which follows the ground).
+    for (float d = 1.0f; d < dist; d += 1.0f)
     {
         float const t = d / dist;
         float const px = me->GetPositionX() + (x - me->GetPositionX()) * t;
         float const py = me->GetPositionY() + (y - me->GetPositionY()) * t;
         float const pz = sz + (z - sz) * t;
-        float const h = me->GetMap()->GetHeight(px, py, pz + 2.0f);
-        if (h <= INVALID_HEIGHT || std::fabs(h - pz) > 1.5f)
+        // The floor from the walk map (2026-11-25 Thaddius: a ray from above found the underside of the ramp first).
+        float h = 0.0f;
+        if (!PathInfo::GetWalkHeight(me, px, py, pz, 3.0f, h) || std::fabs(h - pz) > 0.4f)
             return flags;
     }
     return MOVE_RUN_MODE;
@@ -7507,7 +7527,9 @@ bool PartyBotAI::UpdateCombatRebirth()
             return false;
         // 36 Four Horsemen (try 17:54: a druid walked 145 yd across the room for a dead tank, through other corners' marks): no
         // Rebirth walk on this plan (a dead tank in Rebirth range is still taken).
-        if (IsFhmPlan())
+        // 38 Thaddius (try 18:48: the walk-in point toward a tank dead on Feugen's platform lay in the air over his floor; both side
+        // b druids took it for a floor spot and jumped down mid phase 1): no Rebirth walk either.
+        if (IsFhmPlan() || IsThadPlan())
             return false;
         {
             std::lock_guard<std::mutex> lock(s_rebirthMutex);
@@ -7842,6 +7864,8 @@ Unit* PartyBotAI::GetPreferredTarget(char const*& reason) const
         return pAdd;
     if (Unit* pHorseman = GetFhmTarget(reason)) // 36 Four Horsemen: the Horseman of its corner
         return pHorseman;
+    if (Unit* pAdd = GetThadTarget(reason)) // 38 Thaddius: its side's add (tanks: their duty add)
+        return pAdd;
     return GetKillOrderTarget(reason); // 25
 }
 
@@ -7907,6 +7931,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
         return true;
     // 36 Four Horsemen: only the Horseman of its own corner (melee: not Zeliek), never a spirit or a Void Zone.
     if (IsFhmForbidden(pTarget))
+        return true;
+    // 38 Thaddius: the other side's add, an add in fake death, the coils; the MT none of the adds.
+    if (IsThadForbidden(pTarget))
         return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
@@ -10635,6 +10662,43 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             profile.extras.fhm = true; // 36: Four Horsemen rules (creature, mark and spot names are fixed in the code)
         else if (key == "patchwerk")
             profile.extras.patch = true; // 37: Patchwerk rules (soakers, threat order, spot meleeout; no arguments)
+        else if (key == "thaddius") // 38: thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]
+        {
+            PartyBotPlanExtras& ex = profile.extras;
+            if (!(in >> ex.thadStalagg >> ex.thadFeugen) || !ex.thadStalagg || !ex.thadFeugen)
+            {
+                ex.thadStalagg = ex.thadFeugen = 0;
+                problem("thaddius needs <stalagg> <feugen> [hold <pct>] [<class> a|b ..]");
+            }
+            else
+            {
+                static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage",
+                    "warlock", "", "druid" };
+                std::string word, value;
+                while (in >> word >> value)
+                {
+                    word = ToLower(word);
+                    value = ToLower(value);
+                    if (word == "hold")
+                    {
+                        int const pct = atoi(value.c_str());
+                        if (pct < 1 || pct > 20)
+                            problem("thaddius hold needs 1-20 (%)");
+                        else
+                            ex.thadHold = uint8(pct);
+                        continue;
+                    }
+                    uint8 cls = 0;
+                    for (uint8 i = 1; i < 12; ++i)
+                        if (word == classNames[i])
+                            cls = i;
+                    if (!cls || (value != "a" && value != "b"))
+                        problem("thaddius: " + word + " " + value + " is not hold <pct> or <class> a|b");
+                    else
+                        ex.sideClasses.emplace_back(cls, value == "a" ? 0 : 1);
+                }
+            }
+        }
         else if (key == "hunterstep") // 34 (user 2026-11-22: "basic system behaviour that can be put on or off depending on the boss")
         {
             std::string value;
@@ -11099,6 +11163,12 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   the spot of a dead tank, spot mt too). Off-tanks stay below the MT, melee below the lowest soaker, ranged below the\n"
             "#   tank he attacks. Fewer than 3 soakers or a melee above one: melee wait on spot meleeout until 3 soakers are above them.\n"
             "#   A healjob healer heals the tank on its tank's spot (the backup after a death) and helps the lowest tank above 80%.\n"
+            "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
+            "#   their side, every other class split in half). Before the pull everyone waits on wait_a / wait_b (tanks, melee) or its\n"
+            "#   ranged_x / heal_x spot; B-Go: OT1 walks to tank_b, OT2 to tank_a, each taunts its add; OT3 b / OT4 a wait on backup_x and\n"
+            "#   take an add that lost its tank. The MT waits on wait_a and jumps down to spot mt once the adds fight. Magnetic Pull slides\n"
+            "#   the bot tanks to the other add. Damage stops at <pct> (warlocks 4 more) until both adds are there. A bot whose spot lies\n"
+            "#   on his floor walks to drop_a / drop_b and jumps to land_a / land_b (pets dismissed). Both adds dead: all to land_a / land_b.\n"
             "# anchors <name> ..: you save only the spots anchor_<name> (panel buttons); place lines compute every other spot from them\n"
             "#   (on floor, in sight, walkable) each time an anchor is saved, the layout changes or Check runs. layout stack|close|spread:\n"
             "#   group spots 0 / 2 / 5 yd between bots (.partybot boss layout <mode>).\n"
@@ -11349,6 +11419,17 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "fourhorsemen\n";
     if (ex.patch)
         file << "patchwerk\n";
+    if (ex.thadStalagg)
+    {
+        static char const* const classNames[] = { "", "warrior", "paladin", "hunter", "rogue", "priest", "", "shaman", "mage",
+            "warlock", "", "druid" };
+        file << "thaddius " << ex.thadStalagg << ' ' << ex.thadFeugen << " hold " << uint32(ex.thadHold);
+        if (!ex.sidesOn)
+            for (auto const& entry : ex.sideClasses)
+                if (entry.first < 12)
+                    file << ' ' << classNames[entry.first] << ' ' << (entry.second ? 'b' : 'a');
+        file << '\n';
+    }
     if (ex.hunterStep)
         file << "hunterstep on\n";
     if (!ex.roster.empty())
@@ -14340,6 +14421,16 @@ bool PartyBotAI::TeleportToHoldSpot()
 
 void PartyBotAI::OnBossReset(Unit const* pBoss)
 {
+    // 38 Thaddius (try 16:08: "Thaddius resets after 24.2 s (evading)" while Stalagg / Feugen fought: every bot left its spot and
+    // followed, side A did no damage): the stunned Thaddius joins the zone fight and evades in phase 1; that is no reset while the
+    // adds fight (TYPE_THADDIUS 12 = IN_PROGRESS 1) or in the transition / phase 2 (SPECIAL 4).
+    // Try 16:31: Stalagg "reset" too (his tank fell into the pit, he evaded) and sent everyone off: no reset of any of the three
+    // (Thaddius 15928, Stalagg / Feugen) while the encounter runs; a wipe sets TYPE_THADDIUS to FAIL (2) and resets as usual.
+    uint32 const thadEntry = pBoss->GetEntry();
+    if (IsThadPlan() && (thadEntry == 15928 || thadEntry == m_planCache.thadStalagg || thadEntry == m_planCache.thadFeugen) &&
+        (GetThadData() == 1 || GetThadData() == 4))
+        return; // no log line: Thaddius evades every second in phase 1
+
     if (m_hostilePullGuid == pBoss->GetObjectGuid())
         m_hostilePullGuid.Clear();
     if (HasSpotPull() && m_spotPullBossGuid == pBoss->GetObjectGuid())
@@ -14439,6 +14530,9 @@ std::string PartyBotAI::GetRoleSpotName() const
         // 36 Four Horsemen: stage, pull, rest, its corner's tank / group spot.
         if (m_planCache.fhm)
             return GetFhmSpotName();
+        // 38 Thaddius: wait / side / tank spots, the jump to his floor, land spots after phase 1.
+        if (m_planCache.thadStalagg)
+            return GetThadSpotName();
         // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
         // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
         // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
@@ -15334,6 +15428,9 @@ bool PartyBotAI::UpdateSpotGrab()
     // backup takeover moves it); the 20b "every tank runs after a taunt-immune boss" rule would pull them all out.
     if (m_grabBossGuid.IsEmpty() && IsPatchPlan())
         return false;
+    // 38 Thaddius: no run-out grab either; the add tanks / backups take a loose add by the Thaddius duty rule (GetThadDuty + taunt).
+    if (m_grabBossGuid.IsEmpty() && IsThadPlan())
+        return false;
     if (m_grabBossGuid.IsEmpty())
     {
         if (!m_holdPosition || m_roleSpotName.empty() || !me->IsInCombat())
@@ -15876,6 +15973,8 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
     return reference;
 }
 
+static bool IsThadAddUp(Creature const* pAdd); // 38 Thaddius, defined with the Thaddius plan code
+
 void PartyBotAI::EndThreatCap(char const* why)
 {
     if (!m_threatCapped)
@@ -15919,6 +16018,17 @@ bool PartyBotAI::UpdateThreatCap()
     // 36 Four Horsemen: the cap is on the Horseman of its corner (none while it rests or walks to rest).
     if (IsFhmPlan())
         pBoss = GetFhmHorseman(m_fhmCorner);
+    // 38 Thaddius (try 16:31: side b held back on the stunned Thaddius, "boss on Mana Spring Totem"): phase 1 the cap is on its side's
+    // add (the nearest world boss is often Thaddius, who only stands there).
+    if (IsThadPlan() && GetThadData() == 1)
+        pBoss = GetThadAdd(m_planSide);
+    // 38 Thaddius (try 18:48: Aj taunted Feugen at 2.9% with no threat, every melee held "97% of Ur", Feugen stayed at 2.5% while
+    // Stalagg died alone and came back full): both adds at or below the hold = the kill window, no threat cap.
+    if (IsThadPlan() && GetThadData() == 1 && IsThadKillWindow())
+    {
+        EndThreatCap("Thaddius kill window");
+        return false;
+    }
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->CanHaveThreatList() || !pBoss->GetVictim())
     {
         m_aggroRunToMt = false;
@@ -15963,7 +16073,27 @@ bool PartyBotAI::UpdateThreatCap()
     PartyBotTankSlotMap const& slots = GetTankSlots();
     Unit const* pHolder = pBoss->GetVictim();
     std::string refName;
-    float const reference = GetBossThreatReference(pBoss, refName);
+    float reference = GetBossThreatReference(pBoss, refName);
+    // 38 Thaddius (try 17:43, [ThreatWhy]: "188% of Piba 1065 ... holder Yikuxococeg"): the reference was the other tank, who has almost
+    // no threat on this add after the Magnetic Pull swap; every caster held all fight. The reference is the tank the add attacks.
+    if (IsThadPlan() && pHolder && GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE)
+    {
+        reference = pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder));
+        refName = pHolder->GetName();
+        // Try 19:14 (every Magnetic Pull from 19:16:00: the incoming tank brought 43.9k from the other add, Feugen's melee had 44-45k,
+        // Feugen hopped to a melee; Emaqinuru died): the threat the other add's tank brings at the next Pull is a reference too.
+        Creature* pOtherAdd = GetThadAdd(pBoss == GetThadAdd(0) ? 1 : 0);
+        Unit* pIncoming = IsThadAddUp(pOtherAdd) ? pOtherAdd->GetVictim() : nullptr;
+        if (pIncoming && pIncoming != pHolder && pIncoming->IsPlayer() && GetSlotOf(slots, pIncoming) >= PB_TANK_SLOT_OT1)
+        {
+            float const incoming = pOtherAdd->GetThreatManager().getThreat(pIncoming);
+            if (incoming < reference)
+            {
+                reference = incoming;
+                refName = std::string(pIncoming->GetName()) + " at the next Magnetic Pull";
+            }
+        }
+    }
     bool const capOn = mode == PB_THREAT_CAP;
     // fix36 Kel'Thuzad: Chains threat wipe windows (see the room rule below).
     bool const ktBoss = pBoss->GetEntry() == 15990 && IsKtPlan(); // Kel'Thuzad (PB_KT_ENTRY, defined below)
@@ -16057,7 +16187,9 @@ bool PartyBotAI::UpdateThreatCap()
     // 23 (user 2026-11-15, Vael 11:26: a fury warrior kept the boss 7 s in the melee group and got the
     // tank bomb there): a melee damage dealer the boss attacks runs to the mt spot at once (the tanks take
     // him back there) and walks back to its own spot once a tank has him.
-    if (m_role == ROLE_MELEE_DPS)
+    // 38 Thaddius (try 18:48: Uweneray got Feugen's aggro, ran to spot mt on his floor and jumped down mid phase 1): not on this plan,
+    // the add's tank or backup taunts it back.
+    if (m_role == ROLE_MELEE_DPS && !IsThadPlan())
     {
         if (pHolder == me && !m_aggroRunToMt)
         {
@@ -16125,6 +16257,15 @@ bool PartyBotAI::UpdateThreatCap()
     }
     if (!m_threatCapped)
         return false;
+    // 38 Thaddius (try 17:35: every caster held once after the pull and never resumed, tanks at 60k threat): why it still holds.
+    if (IsThadPlan() && (!m_thadCapLogMs || WorldTimer::getMSTimeDiff(m_thadCapLogMs, WorldTimer::getMSTime()) >= 5000))
+    {
+        m_thadCapLogMs = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[ThreatWhy] %s: holds on %s: mine %.0f + room %.0f = %.0f%% of %s %.0f (start %u%%, cap %s, "
+            "loose %s: holder %s, tank %s, reach %s)", me->GetName(), GetLogName(pBoss).c_str(), myThreat, room, pct, refName.c_str(),
+            reference, uint32(startPct), capOn ? "on" : "offtank", bossLoose ? "YES" : "no", pHolder ? pHolder->GetName() : "-",
+            GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE ? "yes" : "NO", pHolder && pBoss->CanReachWithMeleeAutoAttack(pHolder) ? "yes" : "NO");
+    }
 
     // Holding back: no swings, no auto shot / wand, no cast running on the boss (17:5x: only on the boss; adds are fought).
     if (Spell* pRepeat = me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
@@ -16526,6 +16667,9 @@ bool PartyBotAI::UpdateOffTankThreatHold()
         release = "front tank on Kel'Thuzad";
     else if (IsDoomedToDie(pHolder))
         release = "the holding tank is bombed";
+    // 38 Thaddius (try 15:52: OT2 Il held back on Stalagg at 0% of OT1's threat): each add has its own tank (Magnetic Pull swaps them).
+    else if (IsThadPlan())
+        release = "Thaddius: its own add";
     else
     {
         myThreat = pBoss->GetThreatManager().getThreat(me);
@@ -22363,7 +22507,7 @@ void PartyBotAI::RefreshPlanCache() const
 int8 PartyBotAI::ComputeSide() const
 {
     PartyBotPlanExtras const& ex = m_planCache;
-    if (!ex.sidesOn)
+    if (!ex.sidesOn && !ex.thadStalagg) // 38: Thaddius phase 1 uses the same split (a = Stalagg, b = Feugen)
         return -1;
     PartyBotTankSlotMap const& slots = GetTankSlots();
     uint8 const mySlot = GetSlotOf(slots, me);
@@ -31757,6 +31901,767 @@ bool PartyBotAI::UpdateFourHorsemen()
             }
             return true;
         }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// 38 Thaddius (plan line thaddius; user 2026-11-25: "Phase 1 tactic: B", "build phase 1 only (tactic B, tank swap after Magnetic Pull,
+// 4% hold, two-tank pull, jump to the platform edge spots)"). Facts (boss_thaddius.cpp, DB, walk map 2026-11-25):
+//  Stalagg 15929 / Feugen 15930: 499,650 health, aggro 20 yd (+3 for level 63), tauntable, on two platforms (z 312) 84 yd apart.
+//  Thaddius's floor (z 303-304) lies ~10 yd across a pit from each platform and 9 yd lower: no walk path, players jump.
+//  An add aggro = zone combat; the other add attacks the same player unless it fights already. Magnetic Pull (Stalagg, every 20.5 s,
+//  both alive with a victim): the two threat tables swap and each tank is thrown to the other add (bots: ThaddiusPull). Static Field
+//  (Feugen) burns 500 mana within 30 yd every 6 s: his platform has no room 30+ yd from him, so side b ranged / healers stand on
+//  Thaddius's floor (33-37 yd from Feugen, within 40 yd of his tank). An add "dies" -> fake death 5 s (health 0, not selectable);
+//  the other dead within those 5 s = TYPE_THADDIUS SPECIAL (both stay dead), else it revives at full health. 14 s after SPECIAL he
+//  attacks the nearest player. Phase 2 is not built yet: after the jump the bots stand on land_a / land_b.
+// ---------------------------------------------------------------------------------------------------------------------------------
+#define PB_THAD_MAP 533
+#define PB_THAD_DATA 12                 // naxxramas.h TYPE_THADDIUS
+#define PB_THAD_IN_PROGRESS 1           // ScriptedInstance.h EncounterState
+#define PB_THAD_DONE 3
+#define PB_THAD_SPECIAL 4               // both adds dead: transition / phase 2
+#define PB_THAD_SEARCH 150.0f
+#define PB_THAD_PULL_LAND_YD 3.0f       // lands this far from the add's centre (wight combat reach 3.75)
+#define PB_THAD_DROP_SPEED 12.0f        // the jump across the pit (~11 yd) in ~1 s
+#define PB_THAD_DROP_REACH_YD 1.0f      // this close to its edge spot: jumps (user 16:1x: the jump starts right at the edge)
+#define PB_THAD_DROP_PEAK 1.5f          // the jump rises this much above the straight line, then drops onto land_x
+#define PB_THAD_DOT_EXTRA 4             // warlocks (damage over time keeps ticking) stop this many % earlier
+#define PB_THAD_SYNC_LEAD 1.0f          // kill window without a measured pace: an add this many % below the other waits for it
+#define PB_THAD_SYNC_SLACK_S 1.5f       // kill window: an add that would die this many s sooner than the other waits for it
+#define PB_THAD_PACE_FROM 95.0f         // pace of each side: health % per s from this % down to the hold %
+#define PB_THAD_LOG_MS 6000             // raid summary line in phase 1
+#define PB_THAD_CHARGE_LOG_MS 10000     // charge summary line after phase 1 (polarity fix check)
+#define PB_THAD_CHARGE_PLUS 28059       // Positive Charge (aura)
+#define PB_THAD_CHARGE_MINUS 28084      // Negative Charge (aura)
+#define PB_THAD_CHARGE_YD 13.0f         // charge ticks 28062 / 28085: SpellRadius 17 = 13 yd, the other charge only
+
+static std::mutex s_thadMutex;
+static std::map<ObjectGuid, uint32> s_thadPull; // leader -> B-Go time (until the adds fight)
+// Try 19:03 (kill window: Stalagg's 20 casters took him 4.8% -> 0 in 2 s, Feugen's melee did 2.4% in 5 s): each side's pace, health %
+// per second from PB_THAD_PACE_FROM down to the hold (the side's own damage, threat cap included); per leader, Stalagg 0 / Feugen 1.
+struct ThadPace
+{
+    uint32 fromMs[2] = { 0, 0 };    // first seen at or below PB_THAD_PACE_FROM
+    float pace[2] = { 0.0f, 0.0f }; // % per s, 0 = not measured yet
+};
+static std::map<ObjectGuid, ThadPace> s_thadPace;
+// Try 19:14 (19:16:21: Feugen hopped from Cozugagi to a melee; the fixed slot order gave the loose add to backup Fi on the far side,
+// Cozugagi walked 94 yd to backup_a and never taunted): per leader, the slotted tank each add (Stalagg 0 / Feugen 1) attacked last.
+static std::map<ObjectGuid, std::pair<ObjectGuid, ObjectGuid>> s_thadLastTank;
+
+// His floor: the square below the platforms (walk map: x 3465-3554, y -2975..-2886, z 302.8-304.1). The ramps around the platforms
+// go down to z 305 outside that square.
+static bool IsThadFloor(float x, float y, float z)
+{
+    return z < 305.0f && x > 3460.0f && x < 3560.0f && y > -2980.0f && y < -2880.0f;
+}
+
+static bool IsThadAddUp(Creature const* pAdd)
+{
+    return pAdd && pAdd->IsAlive() && pAdd->GetHealth() > 0 && !pAdd->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+}
+
+// Each side's pace (see s_thadPace); a full add (fresh pull, or back after dying alone) starts over.
+void PartyBotAI::UpdateThadPace()
+{
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    std::lock_guard<std::mutex> lock(s_thadMutex);
+    ThadPace& pace = s_thadPace[m_leaderGuid];
+    for (int8 side = 0; side < 2; ++side)
+    {
+        Creature const* pAdd = GetThadAdd(side);
+        if (!IsThadAddUp(pAdd))
+            continue;
+        float const pct = pAdd->GetHealthPercent();
+        if (pct > 99.0f)
+        {
+            if (pace.fromMs[side] || pace.pace[side] > 0.0f)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s full again: its pace starts over", pAdd->GetName());
+            pace.fromMs[side] = 0;
+            pace.pace[side] = 0.0f;
+            continue;
+        }
+        if (!pace.fromMs[side] && pct <= PB_THAD_PACE_FROM)
+            pace.fromMs[side] = now;
+        if (pace.fromMs[side] && pace.pace[side] <= 0.0f && pct <= m_planCache.thadHold)
+        {
+            float const seconds = WorldTimer::getMSTimeDiff(pace.fromMs[side], now) / 1000.0f;
+            if (seconds >= 5.0f)
+            {
+                pace.pace[side] = (PB_THAD_PACE_FROM - pct) / seconds;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s pace: %.0f%% -> %.1f%% in %.0f s = %.2f%%/s", pAdd->GetName(),
+                    PB_THAD_PACE_FROM, pct, seconds, pace.pace[side]);
+            }
+        }
+    }
+}
+
+// Seconds each add needs at its side's pace (0 / false: not measured).
+bool PartyBotAI::GetThadTimeToKill(int8 side, float& seconds) const
+{
+    Creature const* pAdd = GetThadAdd(side);
+    if (!IsThadAddUp(pAdd))
+        return false;
+    std::lock_guard<std::mutex> lock(s_thadMutex);
+    auto const itr = s_thadPace.find(m_leaderGuid);
+    if (itr == s_thadPace.end() || itr->second.pace[side] <= 0.0f)
+        return false;
+    seconds = pAdd->GetHealthPercent() / itr->second.pace[side];
+    return true;
+}
+
+// Both adds up and both at or below the plan's hold %: they must die within 5 s of each other.
+bool PartyBotAI::IsThadKillWindow() const
+{
+    Creature const* pStalagg = GetThadAdd(0);
+    Creature const* pFeugen = GetThadAdd(1);
+    return IsThadAddUp(pStalagg) && IsThadAddUp(pFeugen) && pStalagg->GetHealthPercent() <= m_planCache.thadHold &&
+        pFeugen->GetHealthPercent() <= m_planCache.thadHold;
+}
+
+static bool IsThadPullPending(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_thadMutex);
+    auto const itr = s_thadPull.find(leaderGuid);
+    return itr != s_thadPull.end() && itr->second;
+}
+
+void PartyBotAI::StartThadPull(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_thadMutex);
+    s_thadPull[leaderGuid] = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+}
+
+void PartyBotAI::ClearThadPull(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_thadMutex);
+    s_thadPull.erase(leaderGuid);
+}
+
+bool PartyBotAI::IsThadPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid) || me->GetMapId() != PB_THAD_MAP)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.thadStalagg != 0;
+}
+
+Creature* PartyBotAI::GetThadAdd(int8 side) const
+{
+    if (side < 0 || side > 1)
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    if (!m_thadAddMs || WorldTimer::getMSTimeDiff(m_thadAddMs, now) >= 1000)
+    {
+        m_thadAddMs = now ? now : 1;
+        for (int8 i = 0; i < 2; ++i)
+        {
+            Creature* pAdd = me->FindNearestCreature(i ? m_planCache.thadFeugen : m_planCache.thadStalagg, PB_THAD_SEARCH, true);
+            m_thadAddGuid[i] = pAdd ? pAdd->GetObjectGuid() : ObjectGuid();
+        }
+    }
+    if (m_thadAddGuid[side].IsEmpty())
+        return nullptr;
+    Creature* pAdd = me->GetMap()->GetCreature(m_thadAddGuid[side]);
+    return pAdd && pAdd->IsAlive() ? pAdd : nullptr;
+}
+
+uint32 PartyBotAI::GetThadData() const
+{
+    InstanceData* pData = me->GetMap()->GetInstanceData();
+    return pData ? pData->GetData(PB_THAD_DATA) : 0;
+}
+
+// Tank duty (off-tank slots; the MT has none): the add that attacks it (both: the nearer one); else an add without a tank (no
+// victim, a non-tank, the MT, or a tank that holds the other add too and is nearer to that one): its side's first tank (OT1 b, OT2 a)
+// when free, else its side's backup (OT3 b, OT4 a). Free = alive and no add on it. Before the fight the adds have no victim: the first
+// tanks take them (B-Go). After a Magnetic Pull each tank holds the other add (the swap keeps the threat): rule 1.
+int8 PartyBotAI::GetThadDuty() const
+{
+    if (m_role != ROLE_TANK)
+        return -1;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    uint8 const mySlot = GetSlotOf(slots, me);
+    if (mySlot < PB_TANK_SLOT_OT1)
+        return -1;
+    Creature* adds[2] = { GetThadAdd(0), GetThadAdd(1) };
+    bool const up[2] = { IsThadAddUp(adds[0]), IsThadAddUp(adds[1]) };
+    int8 onMe = -1;
+    for (int8 i = 0; i < 2; ++i)
+        if (up[i] && adds[i]->GetVictim() == me &&
+            (onMe < 0 || me->GetDistance(adds[i], SizeFactor::None) < me->GetDistance(adds[onMe], SizeFactor::None)))
+            onMe = i;
+    ObjectGuid lastTank[2];
+    {
+        std::lock_guard<std::mutex> lock(s_thadMutex);
+        auto& last = s_thadLastTank[m_leaderGuid];
+        for (int8 i = 0; i < 2; ++i)
+        {
+            ObjectGuid& lastOfAdd = i ? last.second : last.first;
+            if (up[i] && adds[i]->GetVictim() && adds[i]->GetVictim()->IsPlayer() &&
+                GetSlotOf(slots, adds[i]->GetVictim()) >= PB_TANK_SLOT_OT1)
+                lastOfAdd = adds[i]->GetVictim()->GetObjectGuid();
+            lastTank[i] = lastOfAdd;
+        }
+    }
+    if (onMe >= 0)
+        return onMe;
+    auto const slotPlayer = [&](uint8 slot) -> Player*
+    {
+        for (auto const& entry : slots)
+            if (entry.second == slot)
+                return me->GetMap()->GetPlayer(entry.first);
+        return nullptr;
+    };
+    auto const isFree = [&](Player const* pTank)
+    {
+        if (!pTank || !pTank->IsAlive() || !pTank->IsInMap(me))
+            return false;
+        for (int8 i = 0; i < 2; ++i)
+            if (up[i] && adds[i]->GetVictim() == pTank)
+                return false;
+        return true;
+    };
+    for (int8 i = 0; i < 2; ++i)
+    {
+        if (!up[i])
+            continue;
+        Unit* pVictim = adds[i]->GetVictim();
+        bool loose = !pVictim || !pVictim->IsAlive() || !pVictim->IsPlayer() || GetSlotOf(slots, pVictim) < PB_TANK_SLOT_OT1;
+        if (!loose && up[1 - i] && adds[1 - i]->GetVictim() == pVictim &&
+            pVictim->GetDistance(adds[i], SizeFactor::None) > pVictim->GetDistance(adds[1 - i], SizeFactor::None))
+            loose = true;
+        if (!loose)
+            continue;
+        Player* pLast = lastTank[i].IsEmpty() ? nullptr : me->GetMap()->GetPlayer(lastTank[i]);
+        Player* pFirst = slotPlayer(i ? PB_TANK_SLOT_OT1 : PB_TANK_SLOT_OT1 + 1);
+        Player* pBackup = slotPlayer(i ? PB_TANK_SLOT_OT1 + 2 : PB_TANK_SLOT_OT1 + 3);
+        Player const* pTaker = isFree(pLast) ? pLast : isFree(pFirst) ? pFirst : isFree(pBackup) ? pBackup : nullptr;
+        if (pTaker == me)
+            return i;
+    }
+    return -1;
+}
+
+// Spots (plan file thaddius): before the pull everyone waits on wait_a / wait_b, off the platforms: the only way up to Stalagg's
+// platform (its ramp top) and every jump edge lie 16-25 yd from an add, inside his aggro (~25 yd; walk map 2026-11-25). B-Go: the
+// first tanks to tank_a / tank_b; once the adds fight: ranged_x, heal_x (side b on his floor), melee_b, backups backup_x, the MT
+// on spot mt (his floor); both adds dead: everyone to land_a / land_b (phase 2 not built yet), the MT stays on mt.
+// Phase 2 (user 2026-11-25 "Yes, build it", tactic A; his floor is an L around him: camps north-east and south-west of him, opposite
+// each other, 16+ yd apart; charge ticks hit the other charge within 13 yd): each bot's camp by its charge (no charge yet: side a
+// plus, side b minus; the MT keeps spot mt until it has a charge), melee and tanks (the MT too) on <camp>_melee, the rest on
+// <camp>_ranged. Spots not saved -> the caller keeps the old spot.
+std::string PartyBotAI::GetThadCampName() const
+{
+    bool const mt = GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT;
+    char const* camp = me->HasAura(PB_THAD_CHARGE_PLUS) ? "plus" : me->HasAura(PB_THAD_CHARGE_MINUS) ? "minus" :
+        mt ? nullptr : m_planSide == 1 ? "minus" : "plus";
+    if (!camp)
+        return std::string();
+    return std::string(camp) + (m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS ? "_melee" : "_ranged");
+}
+
+std::string PartyBotAI::GetThadSpotName() const
+{
+    uint32 const data = GetThadData();
+    uint8 const mySlot = GetSlotOf(GetTankSlots(), me);
+    std::string const side = m_planSide == 1 ? "_b" : "_a";
+    if (data == PB_THAD_SPECIAL)
+    {
+        std::string const camp = GetThadCampName();
+        if (!camp.empty() && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), camp.c_str()))
+            return camp;
+    }
+    if (data == PB_THAD_SPECIAL || data == PB_THAD_DONE)
+        return mySlot == PB_TANK_SLOT_MT ? "mt" : "land" + side;
+    bool const fight = data == PB_THAD_IN_PROGRESS;
+    if (mySlot == PB_TANK_SLOT_MT)
+        return fight ? "mt" : "wait_a";
+    bool const pull = fight || IsThadPullPending(m_leaderGuid);
+    if (m_role == ROLE_TANK)
+    {
+        int8 const duty = pull ? GetThadDuty() : -1;
+        // B-Go (try 15:52: the sync in UpdateThaddius never ran, the 35 yd tank pulled 1.3 s before the 40 yd one): a first tank
+        // nearer to its add than the other first tank to its own keeps its wait spot until both have as far left to go.
+        // Try 17:51 (Qoyire flipped tank_a <-> wait_a every second: walking in made it the nearer one again): once it walks in, it keeps
+        // walking (m_thadPullGo, cleared when no pull is pending).
+        if (!pull)
+            m_thadPullGo = false;
+        if (duty >= 0 && !fight && !m_thadPullGo && (mySlot == PB_TANK_SLOT_OT1 || mySlot == PB_TANK_SLOT_OT1 + 1))
+        {
+            uint8 const otherSlot = mySlot == PB_TANK_SLOT_OT1 ? PB_TANK_SLOT_OT1 + 1 : PB_TANK_SLOT_OT1;
+            for (auto const& entry : GetTankSlots())
+                if (entry.second == otherSlot)
+                    if (Player const* pOther = me->GetMap()->GetPlayer(entry.first))
+                    {
+                        Creature const* pMine = GetThadAdd(duty);
+                        Creature const* pTheirs = GetThadAdd(int8(1 - duty));
+                        if (pOther->IsAlive() && pMine && pTheirs && me->GetDistance(pMine, SizeFactor::None) + 1.5f <
+                            pOther->GetDistance(pTheirs, SizeFactor::None))
+                            return "wait" + side;
+                    }
+        }
+        if (duty >= 0)
+        {
+            if (pull && !fight)
+                m_thadPullGo = true;
+            return duty ? "tank_b" : "tank_a";
+        }
+        return (fight && mySlot != PB_TANK_SLOT_NONE ? "backup" : "wait") + side; // backup spots lie in aggro (18 yd)
+    }
+    if (m_role == ROLE_MELEE_DPS)
+        return (fight ? "melee" : "wait") + side;
+    return (fight ? (m_role == ROLE_HEALER ? "heal" : "ranged") : "wait") + side;
+}
+
+bool PartyBotAI::IsThadForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || !IsThadPlan())
+        return false;
+    uint32 const entry = pTarget->GetEntry(); // the Tesla Coils 16218: plan line ignore
+    // Try 17:09 (side b cast Serpent Sting / Aimed Shot on him 28 times, "Thaddius -> Feugen" 55 times): the stunned Thaddius is
+    // nobody's target until both adds are dead (TYPE_THADDIUS 12 = SPECIAL 4) or he is the plan's boss after that.
+    if (entry == 15928)
+        return GetThadData() != PB_THAD_SPECIAL && GetThadData() != PB_THAD_DONE;
+    int8 const side = entry == m_planCache.thadStalagg ? 0 : entry == m_planCache.thadFeugen ? 1 : -1;
+    if (side < 0)
+        return false;
+    if (!IsThadAddUp(static_cast<Creature const*>(pTarget)))
+        return true; // fake death
+    if (GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        return true; // the MT waits on his floor with no threat on the adds
+    if (m_role == ROLE_TANK)
+        return GetThadDuty() != side;
+    if (m_role == ROLE_HEALER)
+        return false;
+    return m_planSide >= 0 && side != m_planSide;
+}
+
+Unit* PartyBotAI::GetThadTarget(char const*& reason) const
+{
+    if (!IsThadPlan() || m_role == ROLE_HEALER || GetThadData() != PB_THAD_IN_PROGRESS)
+        return nullptr;
+    if (GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        return nullptr;
+    int8 const side = m_role == ROLE_TANK ? GetThadDuty() : m_planSide;
+    Creature* pAdd = GetThadAdd(side);
+    if (!IsThadAddUp(pAdd) || !pAdd->IsInCombat())
+        return nullptr;
+    reason = side ? "Thaddius: Feugen (its side)" : "Thaddius: Stalagg (its side)";
+    return pAdd;
+}
+
+// User 16:1x ("they are flying ... make the weird glitchy thing be when they step out from the edge"): 1.12 has no jump spline for a
+// bot (MotionMaster::MoveJump is empty), so the move is a server path of points on an arc: the straight line from start to end plus
+// 4 * peak * t * (1 - t) height (the top in the middle), walked at the given speed.
+void PartyBotAI::StartThadSlide(float x, float y, float z, float speed, float peak, char const* why)
+{
+    float const sx = me->GetPositionX(), sy = me->GetPositionY(), sz = me->GetPositionZ();
+    float const dist = me->GetDistance(x, y, z, SizeFactor::None);
+    if (me->IsNonMeleeSpellCasted(false))
+        me->InterruptNonMeleeSpells(false);
+    me->StopMoving();
+    me->GetMotionMaster()->Clear(false, true);
+    me->GetMotionMaster()->MoveIdle();
+    Movement::PointsArray path;
+    uint32 const steps = std::max(4u, uint32(std::hypot(x - sx, y - sy) / 2.0f));
+    float length = 0.0f;
+    // User 17:1x ("still running through the platform ... a wall they think they have to fly through"): the walk map edge (drop_x)
+    // lies a yard or two inside the real platform edge, so the arc cut through the platform's side. Every point stays at least
+    // 0.2 yd above the real ground under it (the game's height map): the bot stays on top until it is past the edge, then drops.
+    for (uint32 i = 0; i <= steps; ++i)
+    {
+        float const t = float(i) / float(steps);
+        float const px = sx + (x - sx) * t, py = sy + (y - sy) * t;
+        float pz = sz + (z - sz) * t + 4.0f * peak * t * (1.0f - t);
+        if (i > 0 && i < steps)
+        {
+            float const ground = me->GetMap()->GetHeight(px, py, std::max(pz, std::max(sz, z)) + 2.0f);
+            if (ground > INVALID_HEIGHT && ground + 0.2f > pz)
+                pz = ground + 0.2f;
+        }
+        Vector3 const point(px, py, pz);
+        if (!path.empty())
+            length += (point - path.back()).length();
+        path.push_back(point);
+    }
+    Movement::MoveSplineInit init(*me, "PartyBotAI::StartThadSlide");
+    init.MovebyPath(path);
+    init.SetVelocity(speed);
+    init.Launch();
+    m_thadSlideEnd = WorldTimer::getMSTime() + uint32(length / speed * 1000.0f) + 600;
+    if (!m_thadSlideEnd)
+        m_thadSlideEnd = 1;
+    m_thadSlideX = x;
+    m_thadSlideY = y;
+    m_thadSlideZ = z;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: %s: slides %.1f yd to %.1f %.1f %.1f", me->GetName(), why, dist, x, y, z);
+}
+
+// A knockback moves only a player with its own client (Unit::KnockBack: IsMovedByPlayer is never true for a bot). The pulled bot
+// slides to the side of the add it faces from (both adds face each other: that is the tank spot), at the knockback's speed.
+void PartyBotAI::ThaddiusPull(Player* pBot, WorldObject const* pCaster)
+{
+    PartyBotAI* pAI = pBot && pCaster ? dynamic_cast<PartyBotAI*>(pBot->AI()) : nullptr;
+    if (!pAI || !pBot->IsAlive() || pBot->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_ROOT))
+        return; // the player knockback skips these too (Unit::KnockBackFrom)
+    float const angle = pCaster->GetAngle(pBot);
+    char why[96];
+    snprintf(why, sizeof(why), "Magnetic Pull by %s", pCaster->GetName());
+    float const dist = pBot->GetDistance2d(pCaster);
+    float x = pCaster->GetPositionX() + std::cos(angle) * PB_THAD_PULL_LAND_YD;
+    float y = pCaster->GetPositionY() + std::sin(angle) * PB_THAD_PULL_LAND_YD;
+    float z = pCaster->GetPositionZ();
+    // User 16:31 screenshot (a pulled tank hanging in the air under Stalagg): the point beside the add can lie over the pit when he
+    // stands near the platform edge. The tank lands on the saved tank spot of the casting add (tank_a Stalagg, tank_b Feugen):
+    // solid ground, in his reach. Plan without that spot: the point beside him.
+    if (pAI->IsThadPlan() && pCaster->IsCreature())
+    {
+        uint32 const entry = static_cast<Creature const*>(pCaster)->GetEntry();
+        char const* spotName = entry == pAI->m_planCache.thadStalagg ? "tank_a" : entry == pAI->m_planCache.thadFeugen ? "tank_b" : nullptr;
+        std::vector<PartyBotSpot> const spots = GetSpots(pAI->m_leaderGuid, pBot->GetMapId());
+        if (PartyBotSpot const* pSpot = spotName ? FindSpot(spots, spotName) : nullptr)
+        {
+            x = pSpot->x;
+            y = pSpot->y;
+            z = pSpot->z;
+            snprintf(why, sizeof(why), "Magnetic Pull by %s (to spot %s)", pCaster->GetName(), spotName);
+        }
+    }
+    // User 17:1x screenshot ("tank in the air. all that work for nothing"): no flight at all - the pulled tank blinks onto the spot
+    // (1.12 has no yank animation for a bot; any glide shows as flying). Facing the add; the spot sync re-reads its duty next tick.
+    if (pBot->IsNonMeleeSpellCasted(false))
+        pBot->InterruptNonMeleeSpells(false);
+    pBot->StopMoving();
+    pBot->GetMotionMaster()->Clear(false, true);
+    pBot->GetMotionMaster()->MoveIdle();
+    pBot->NearTeleportTo(x, y, z, std::atan2(pCaster->GetPositionY() - y, pCaster->GetPositionX() - x));
+    pAI->m_roleSpotName.clear();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: %s: blinks %.1f yd to %.1f %.1f %.1f", pBot->GetName(), why, dist, x, y, z);
+}
+
+bool PartyBotAI::UpdateThadSlide()
+{
+    if (!m_thadSlideEnd)
+        return false;
+    bool const arrived = me->GetDistance(m_thadSlideX, m_thadSlideY, m_thadSlideZ, SizeFactor::None) < 1.0f;
+    if (me->IsAlive() && !arrived && int32(WorldTimer::getMSTime() - m_thadSlideEnd) < 0)
+        return true;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: slide over (%.1f yd from its point%s)", me->GetName(),
+        me->GetDistance(m_thadSlideX, m_thadSlideY, m_thadSlideZ, SizeFactor::None), me->IsAlive() ? "" : ", dead");
+    m_thadSlideEnd = 0;
+    m_roleSpotName.clear(); // the spot sync walks it to its spot of the moment
+    return false;
+}
+
+bool PartyBotAI::UpdateThaddius()
+{
+    if (!IsThadPlan())
+    {
+        m_thadHoldLogged = 0;
+        return false;
+    }
+    if (!me->IsAlive())
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    uint32 const data = GetThadData();
+    bool const fight = data == PB_THAD_IN_PROGRESS;
+    if (fight)
+        ClearThadPull(m_leaderGuid); // the adds fight: the B-Go walk is over (a wipe must not send the tanks in again)
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+
+    // Raid lines (one bot): who holds each add (Magnetic Pull, take-overs), health every PB_THAD_LOG_MS; after phase 1 the charges.
+    if (IsKtLogger())
+    {
+        if (fight)
+        {
+            Creature* adds[2] = { GetThadAdd(0), GetThadAdd(1) };
+            bool changed = false;
+            for (int8 i = 0; i < 2; ++i)
+            {
+                Unit const* pVictim = IsThadAddUp(adds[i]) ? adds[i]->GetVictim() : nullptr;
+                ObjectGuid const guid = pVictim ? pVictim->GetObjectGuid() : ObjectGuid();
+                changed = changed || guid != m_thadVictim[i];
+                m_thadVictim[i] = guid;
+            }
+            if (changed || !m_thadLogMs || WorldTimer::getMSTimeDiff(m_thadLogMs, now) >= PB_THAD_LOG_MS)
+            {
+                m_thadLogMs = now ? now : 1;
+                std::string text;
+                for (int8 i = 0; i < 2; ++i)
+                {
+                    Creature const* pAdd = adds[i];
+                    Unit const* pVictim = IsThadAddUp(pAdd) ? pAdd->GetVictim() : nullptr;
+                    char part[160];
+                    snprintf(part, sizeof(part), "%s %s %.1f%% on %s", i ? "| Feugen" : "Stalagg", !pAdd ? "gone" : IsThadAddUp(pAdd) ?
+                        "" : "DEAD (fake)", pAdd ? pAdd->GetHealthPercent() : 0.0f, pVictim ? pVictim->GetName() : "nobody");
+                    text += part;
+                }
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s%s", changed ? "TARGET CHANGE: " : "", text.c_str());
+            }
+        }
+        else if ((data == PB_THAD_SPECIAL) && (!m_thadChargeLogMs || WorldTimer::getMSTimeDiff(m_thadChargeLogMs, now) >= PB_THAD_CHARGE_LOG_MS))
+        {
+            m_thadChargeLogMs = now ? now : 1;
+            uint32 positive = 0, negative = 0, none = 0, buffed = 0, stackSum = 0, stackMax = 0, exposed = 0;
+            std::vector<Player*> plus, minus;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (pMember->IsAlive() && pMember->IsInMap(me))
+                        {
+                            if (pMember->HasAura(PB_THAD_CHARGE_PLUS))
+                                plus.push_back(pMember);
+                            else if (pMember->HasAura(PB_THAD_CHARGE_MINUS))
+                                minus.push_back(pMember);
+                        }
+            // Phase 2 check: players within the charge tick's 13 yd of someone with the other charge (both take the tick).
+            std::string exposedNames;
+            for (Player* pPlus : plus)
+                for (Player* pMinus : minus)
+                    if (pPlus->GetDistance2d(pMinus) < PB_THAD_CHARGE_YD)
+                    {
+                        ++exposed;
+                        if (exposedNames.size() < 200)
+                            exposedNames += std::string(exposedNames.empty() ? "" : ", ") + pPlus->GetName() + "+/" + pMinus->GetName() + "-";
+                    }
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                    {
+                        if (!pMember->IsAlive() || !pMember->IsInMap(me))
+                            continue;
+                        bool const pos = pMember->HasAura(PB_THAD_CHARGE_PLUS), neg = pMember->HasAura(PB_THAD_CHARGE_MINUS);
+                        positive += pos;
+                        negative += neg;
+                        none += !pos && !neg;
+                        for (uint32 amp : { 29659u, 29660u })
+                            if (SpellAuraHolder const* pHolder = pMember->GetSpellAuraHolder(amp))
+                            {
+                                ++buffed;
+                                stackSum += pHolder->GetStackAmount();
+                                stackMax = std::max(stackMax, pHolder->GetStackAmount());
+                            }
+                    }
+            if (positive || negative)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] charges: %u positive, %u negative, %u none; same-charge damage buff on "
+                    "%u (stacks avg %.1f, max %u = +%u%%); %u pairs within %.0f yd of the other charge%s%s", positive, negative, none, buffed,
+                    buffed ? float(stackSum) / buffed : 0.0f, stackMax, stackMax * 10, exposed, PB_THAD_CHARGE_YD,
+                    exposedNames.empty() ? "" : ": ", exposedNames.c_str());
+        }
+    }
+
+    // User 17:1x screenshots ("tank in the air ... he stands like that from the pull"; the server thought it stood on spot tank_a): a
+    // standing bot more than 1 yd above or below the real ground under it is logged with its place and put back on the ground.
+    if (!me->IsMoving() && !m_thadSlideEnd && (!m_thadGroundMs || WorldTimer::getMSTimeDiff(m_thadGroundMs, now) >= 2000))
+    {
+        m_thadGroundMs = now ? now : 1;
+        float const gx = me->GetPositionX(), gy = me->GetPositionY(), gz = me->GetPositionZ();
+        // The walk map's floor nearest to the bot (8 yd up or down), never a ray from above: at the foot of Stalagg's ramp that ray
+        // hit the ramp's underside and put Piba inside the ramp (17:45:07, then 1.7 yd lower again at 17:45:09).
+        float ground = 0.0f;
+        if (PathInfo::GetWalkHeight(me, gx, gy, gz, 8.0f, ground) && std::fabs(gz - ground) > 1.0f)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Ground] %s: stood %.1f yd %s the ground at %.1f %.1f %.1f (spot %s): put on the ground",
+                me->GetName(), std::fabs(gz - ground), gz > ground ? "above" : "below", gx, gy, gz,
+                m_roleSpotName.empty() ? "none" : m_roleSpotName.c_str());
+            me->NearTeleportTo(gx, gy, ground + 0.1f, me->GetOrientation());
+        }
+    }
+
+    // Pets cannot jump: none on his floor (a hunter's pet left on Feugen's edge would stand in his aggro range).
+    bool const onFloor = IsThadFloor(me->GetPositionX(), me->GetPositionY(), me->GetPositionZ());
+    auto const dismissPet = [this](char const* why)
+    {
+        Pet* pPet = me->GetPet();
+        if (!pPet || (pPet->GetPetType() != HUNTER_PET && pPet->GetPetType() != SUMMON_PET))
+            return;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pet] %s: %s dismissed (%s)", me->GetName(), GetLogName(pPet).c_str(), why);
+        m_petDismissedForFight = true;
+        me->RemovePet(pPet->GetPetType() == HUNTER_PET ? PET_SAVE_AS_CURRENT : PET_SAVE_NOT_IN_SLOT);
+    };
+    if (onFloor)
+    {
+        m_petDismissedForFight = true; // no summon while it stands there (the flag clears when a fight ends)
+        dismissPet("Thaddius: pets cannot stand on his floor");
+    }
+
+    // Its spot of the moment - only once it was placed (Get in position, Ready, B-Go: it holds a role spot) or a fight runs. User
+    // 15:2x (Add Raid: "they just went there no matter what i said, no buffing"): a follow / stay order keeps them with you.
+    bool const placed = m_holdPosition && !m_roleSpotName.empty();
+    std::string const want = GetThadSpotName();
+    if ((placed || (data != 0 && data != 2) || IsThadPullPending(m_leaderGuid)) && want != m_roleSpotName && FindSpot(spots, want.c_str()))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: spot %s -> %s%s", me->GetName(), m_roleSpotName.empty() ? "none" :
+            m_roleSpotName.c_str(), want.c_str(), data != PB_THAD_SPECIAL ? "" : me->HasAura(PB_THAD_CHARGE_PLUS) ? " (charge +)" :
+            me->HasAura(PB_THAD_CHARGE_MINUS) ? " (charge -)" : " (no charge yet)");
+        GoToRoleSpot();
+    }
+
+    // Its spot lies on his floor and it stands on a platform: to its side's edge spot (walk map path), then the jump.
+    if (m_holdPosition && !m_roleSpotName.empty() && !onFloor && IsThadFloor(m_holdX, m_holdY, m_holdZ))
+    {
+        bool const sideB = m_planSide == 1;
+        PartyBotSpot const* pDrop = FindSpot(spots, sideB ? "drop_b" : "drop_a");
+        PartyBotSpot const* pLand = FindSpot(spots, sideB ? "land_b" : "land_a");
+        if (!pDrop || !pLand)
+        {
+            if (!m_thadRouteLogMs || WorldTimer::getMSTimeDiff(m_thadRouteLogMs, now) >= 10000)
+            {
+                m_thadRouteLogMs = now ? now : 1;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: NO SPOT %s / %s saved: cannot jump down to spot %s, waits",
+                    me->GetName(), sideB ? "drop_b" : "drop_a", sideB ? "land_b" : "land_a", m_roleSpotName.c_str());
+            }
+            return true;
+        }
+        if (me->GetDistance(pDrop->x, pDrop->y, pDrop->z, SizeFactor::None) <= PB_THAD_DROP_REACH_YD)
+        {
+            dismissPet("Thaddius: pets cannot jump down");
+            StartThadSlide(pLand->x, pLand->y, pLand->z, PB_THAD_DROP_SPEED, PB_THAD_DROP_PEAK,
+                sideB ? "jumps down to land_b" : "jumps down to land_a");
+            m_block = PB_BLOCK_THAD_SLIDE;
+            return true;
+        }
+        if (!me->IsMoving() || !m_thadRouteLogMs || WorldTimer::getMSTimeDiff(m_thadRouteLogMs, now) >= 2000)
+        {
+            if (!me->IsMoving())
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: spot %s is on his floor: walks to %s (%.1f yd) to jump down",
+                    me->GetName(), m_roleSpotName.c_str(), sideB ? "drop_b" : "drop_a",
+                    me->GetDistance(pDrop->x, pDrop->y, pDrop->z, SizeFactor::None));
+            m_thadRouteLogMs = now ? now : 1;
+            me->GetMotionMaster()->MovePoint(0, pDrop->x, pDrop->y, pDrop->z, PathMoveFlags(pDrop->x, pDrop->y, pDrop->z));
+        }
+        m_block = PB_BLOCK_SPOT_WALK;
+        return true;
+    }
+
+    if (!fight)
+    {
+        m_thadHoldLogged = 0;
+        return false;
+    }
+    if (GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        return false; // waits on spot mt (both adds are forbidden targets)
+
+    // Healers: their side's add's victim first (below 95%, in reach and sight).
+    if (m_role == ROLE_HEALER)
+    {
+        if (m_planSide < 0 || me->IsNonMeleeSpellCasted(false))
+            return false;
+        Creature* pAdd = GetThadAdd(m_planSide);
+        Unit* pTank = IsThadAddUp(pAdd) ? pAdd->GetVictim() : nullptr;
+        if (pTank && pTank->IsPlayer() && pTank->IsAlive() && pTank->GetHealthPercent() < 95.0f &&
+            me->IsWithinDist(pTank, HEAL_TARGET_RANGE) && me->IsWithinLOSInMap(pTank))
+            return CastMainHeal(pTank, GetHealNeed(pTank));
+        return false;
+    }
+
+    // Tanks: taunt their duty add when it is on someone else (the pull: the other add runs to the first puller; a backup takes over).
+    int8 const duty = GetThadDuty();
+    Creature* pDutyAdd = m_role == ROLE_TANK && duty >= 0 ? GetThadAdd(duty) : nullptr;
+    if (pDutyAdd && pDutyAdd->GetVictim() != me)
+        for (auto const& pSpellEntry : m_spellListTaunt)
+            if (!pSpellEntry->IsAreaOfEffectSpell() && CanTryToCastSpell(pDutyAdd, pSpellEntry) &&
+                DoCastSpell(pDutyAdd, pSpellEntry) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: taunts %s off %s", me->GetName(), pDutyAdd->GetName(),
+                    pDutyAdd->GetVictim() ? pDutyAdd->GetVictim()->GetName() : "nobody");
+                return true;
+            }
+
+    // Hold: its add at the plan's hold % (warlocks PB_THAD_DOT_EXTRA earlier), the other add still above it: no damage (pet too)
+    // until the other add is there too; then both die within the 5 s window.
+    int8 const side = m_role == ROLE_TANK ? duty : m_planSide;
+    Creature* pMine = side >= 0 ? GetThadAdd(side) : nullptr;
+    Creature* pOther = side >= 0 ? GetThadAdd(int8(1 - side)) : nullptr;
+    uint8 const holdPct = m_planCache.thadHold + (me->GetClass() == CLASS_WARLOCK ? PB_THAD_DOT_EXTRA : 0);
+    // Try 18:48 (Stalagg 1.9% / Feugen 2.9% at 18:51:31, Stalagg died alone 3 s later, Feugen's side does a third of the damage) and
+    // try 19:03 (a 1% gap: Stalagg's casters still took him 4.8% -> 0 in 2 s with spells in flight, Feugen at 0.1% 5 s later): in the
+    // kill window the add that would die more than PB_THAD_SYNC_SLACK_S sooner at its side's pace waits until both would die together.
+    UpdateThadPace();
+    bool const holdPhase = IsThadAddUp(pMine) && IsThadAddUp(pOther) && pMine->GetHealthPercent() <= holdPct &&
+        pOther->GetHealthPercent() > m_planCache.thadHold;
+    float mineTtk = 0.0f, otherTtk = 0.0f;
+    bool const paced = side >= 0 && GetThadTimeToKill(side, mineTtk) && GetThadTimeToKill(int8(1 - side), otherTtk);
+    bool const syncWait = IsThadAddUp(pMine) && IsThadAddUp(pOther) && IsThadKillWindow() && (paced ?
+        mineTtk < otherTtk - PB_THAD_SYNC_SLACK_S : pMine->GetHealthPercent() < pOther->GetHealthPercent() - PB_THAD_SYNC_LEAD);
+    if (holdPhase || syncWait)
+    {
+        uint8 const holdState = syncWait ? 2 : 1;
+        if (m_thadHoldLogged != holdState)
+        {
+            m_thadHoldLogged = holdState;
+            if (syncWait)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: kill window: %s %.1f%% (%.1f s) waits for %s %.1f%% (%.1f s)%s",
+                    me->GetName(), pMine->GetName(), pMine->GetHealthPercent(), mineTtk, pOther->GetName(), pOther->GetHealthPercent(),
+                    otherTtk, paced ? "" : " - no pace measured, 1% rule");
+            else
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: holds: %s %.1f%% (hold %u%%), %s %.1f%% not yet at %u%%", me->GetName(),
+                    pMine->GetName(), pMine->GetHealthPercent(), uint32(holdPct), pOther->GetName(), pOther->GetHealthPercent(),
+                    uint32(m_planCache.thadHold));
+        }
+        if (me->GetVictim())
+            me->AttackStop(true);
+        if (me->IsNonMeleeSpellCasted(false))
+            me->InterruptNonMeleeSpells(true);
+        if (Pet* pPet = me->GetPet())
+            if (pPet->GetVictim())
+            {
+                pPet->AttackStop();
+                pPet->InterruptNonMeleeSpells(false);
+                if (CharmInfo* pCharm = pPet->GetCharmInfo())
+                {
+                    pCharm->SetIsCommandAttack(false);
+                    pCharm->SetCommandState(COMMAND_FOLLOW);
+                }
+                pPet->GetMotionMaster()->MoveFollow(me, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+            }
+        // Try 19:14: a holding tank's threat froze for 2 min while the other add's melee kept building theirs; at each Magnetic Pull it
+        // brought that frozen threat to the other add. Holding tanks build threat with Sunder Armor (no damage), no swings.
+        if (m_role == ROLE_TANK && IsThadAddUp(pMine) && m_spells.warrior.pSunderArmor && me->CanReachWithMeleeAutoAttack(pMine) &&
+            CanTryToCastSpell(pMine, m_spells.warrior.pSunderArmor) && DoCastSpell(pMine, m_spells.warrior.pSunderArmor) == SPELL_CAST_OK)
+        {
+            if (me->GetVictim())
+                me->AttackStop(true);
+            if (!m_thadSunderLogged)
+            {
+                m_thadSunderLogged = true;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: holds %s with Sunder Armor only (threat, no damage)", me->GetName(),
+                    pMine->GetName());
+            }
+        }
+        m_block = PB_BLOCK_THAD_HOLD;
+        return true;
+    }
+    m_thadSunderLogged = false;
+    if (m_thadHoldLogged)
+    {
+        m_thadHoldLogged = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: hold over (Stalagg %.1f%%, Feugen %.1f%%): attacks", me->GetName(),
+            GetThadAdd(0) ? GetThadAdd(0)->GetHealthPercent() : 0.0f, GetThadAdd(1) ? GetThadAdd(1)->GetHealthPercent() : 0.0f);
+    }
+
+    // Tanks stay on their duty add (the generic tank rules would not switch after a Magnetic Pull on their own).
+    if (pDutyAdd && IsThadAddUp(pDutyAdd) && me->GetVictim() != pDutyAdd)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: tanks %s", me->GetName(), pDutyAdd->GetName());
+        me->AttackStop(true);
+        AttackStart(pDutyAdd);
+    }
+    // Try 15:52 (OT2 Il taunted Stalagg, then stood on tank_a shooting its gun while he walked to a healer 30+ yd away): a duty add
+    // on someone else and out of melee reach -> the tank runs to it (taunt above once in reach); an add on the tank comes to it.
+    if (pDutyAdd && IsThadAddUp(pDutyAdd) && pDutyAdd->GetVictim() != me && !me->CanReachWithMeleeAutoAttack(pDutyAdd))
+    {
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: runs to %s (on %s, %.1f yd)", me->GetName(), pDutyAdd->GetName(),
+                pDutyAdd->GetVictim() ? pDutyAdd->GetVictim()->GetName() : "nobody", me->GetDistance(pDutyAdd, SizeFactor::None));
+            me->GetMotionMaster()->MoveChase(pDutyAdd, 1.0f, 0.0f);
+        }
+        m_block = PB_BLOCK_GRAB;
+        return true;
     }
     return false;
 }

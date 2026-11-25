@@ -4913,6 +4913,8 @@ static void ActivateBossProfile(Player* pLeader, PartyBotBossProfile const& prof
     PartyBotAI::SetActiveBossProfile(pLeader->GetObjectGuid(), &profile);
     if (profile.extras.fhm)
         PartyBotAI::ClearFhmPull(pLeader->GetObjectGuid()); // 36: no old B-Go pending (try 18:18: new raid pulled at Get in position)
+    if (profile.extras.thadStalagg)
+        PartyBotAI::ClearThadPull(pLeader->GetObjectGuid()); // 38: no old B-Go pending
     BossProfileState& state = s_bossStates[pLeader->GetObjectGuid()];
     state = BossProfileState();
     state.name = profile.name;
@@ -5017,6 +5019,76 @@ static bool StartFhmPull(Player* pLeader, PartyBotBossProfile const& profile, st
     return true;
 }
 
+// 38 Thaddius (plan line thaddius): OT1 walks to tank_b (Feugen), OT2 to tank_a (Stalagg) at once (both from their side's wait spot,
+// the same walk); each taunts its add (PartyBotAI::UpdateThaddius). OT3 / OT4 walk to their backup spots, the MT jumps down once the
+// adds fight; damage dealers wait the pull timer, healers the healwait.
+static bool StartThadPull(Player* pLeader, PartyBotBossProfile const& profile, std::string& reply)
+{
+    for (uint32 entry : { profile.extras.thadStalagg, profile.extras.thadFeugen })
+    {
+        Creature* pAdd = pLeader->FindNearestCreature(entry, 250.0f, true);
+        if (!pAdd || !pAdd->GetHealth())
+        {
+            reply = "Stalagg and Feugen must be alive and near you (press B-Reset).";
+            return false;
+        }
+        if (pAdd->IsInCombat())
+        {
+            reply = std::string(pAdd->GetName()) + " is already fighting: no pull.";
+            return false;
+        }
+    }
+    std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId());
+    std::string missing;
+    for (char const* name : { "wait_a", "wait_b", "tank_a", "tank_b", "backup_a", "backup_b", "melee_b", "ranged_a", "ranged_b",
+        "heal_a", "heal_b", "drop_a", "land_a", "drop_b", "land_b", "mt" })
+        if (!FindTwinsSpot(spots, name)) // any spot by exact name
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+    {
+        reply = "Spots not saved: " + missing + ". No pull.";
+        return false;
+    }
+    uint32 tanks = 0;
+    for (auto const& bot : GetLeaderBots(pLeader))
+        tanks += bot.first->IsAlive() && bot.second->GetRole() == ROLE_TANK;
+    if (tanks < 3)
+    {
+        reply = "Only " + std::to_string(tanks) + " living tanks (need the MT, OT1 and OT2).";
+        return false;
+    }
+    PartyBotAI::StartThadPull(pLeader->GetObjectGuid());
+    uint32 const duration = (profile.pullSeconds ? profile.pullSeconds : 10) * IN_MILLISECONDS;
+    uint32 waiting = 0;
+    std::string names;
+    for (auto const& bot : GetLeaderBots(pLeader))
+    {
+        if (!bot.first->IsAlive())
+            continue;
+        if (bot.second->GetRole() == ROLE_TANK)
+        {
+            names += (names.empty() ? "" : ", ") + std::string(bot.first->GetName());
+            bot.second->GoToRoleSpot(); // tank_x / backup_x (the MT: wait_a until the adds fight)
+        }
+        else if (bot.second->GetRole() == ROLE_HEALER && profile.healWaitSeconds >= 0)
+        {
+            if (profile.healWaitSeconds > 0)
+                bot.second->StartPullWait(uint32(profile.healWaitSeconds) * IN_MILLISECONDS, true);
+            ++waiting;
+        }
+        else if (bot.second->GetRole() != ROLE_HEALER)
+        {
+            bot.second->StartPullWait(duration, true);
+            ++waiting;
+        }
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] %s: B-Go: tanks %s to their spots; %u bots wait %u s", pLeader->GetName(),
+        names.c_str(), waiting, duration / IN_MILLISECONDS);
+    reply = "Thaddius pull: OT1 to Feugen, OT2 to Stalagg at once, backups to their spots, the MT jumps down when they fight; " +
+        std::to_string(waiting) + " bots wait " + std::to_string(duration / IN_MILLISECONDS) + " s.";
+    return true;
+}
+
 // The pull step of boss go (also after the sweep). False: reply = why not.
 static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile, Creature* pBoss, std::string& reply)
 {
@@ -5034,6 +5106,8 @@ static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile
         return StartTwinsPull(pLeader, profile, reply);
     if (profile.extras.fhm) // 36 Four Horsemen: 4 corner tanks at once
         return StartFhmPull(pLeader, profile, reply);
+    if (profile.extras.thadStalagg) // 38 Thaddius: two tanks at once, one per add
+        return StartThadPull(pLeader, profile, reply);
     switch (profile.pull)
     {
         case PB_BOSS_PULL_NONE:
@@ -5672,6 +5746,8 @@ bool ChatHandler::HandlePartyBotReadyCommand(char* /*args*/)
     run("partybot slay 60");
     if (active.extras.fhm)
         PartyBotAI::ClearFhmPull(leaderGuid); // no B-Go pending: the corner tanks' spot is stage, not pull
+    if (active.extras.thadStalagg)
+        PartyBotAI::ClearThadPull(leaderGuid); // 38: no B-Go pending: tanks wait on wait_a / wait_b
     uint32 revived = 0;
     for (auto const& bot : GetLeaderBots(pPlayer))
     {

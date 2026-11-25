@@ -19,6 +19,7 @@
 #include "MoveMap.h"
 #include "GridMap.h"
 #include "Creature.h"
+#include "Player.h"
 #include "PathFinder.h"
 #include "Log.h"
 #include "Map.h"
@@ -140,6 +141,77 @@ dtPolyRef PathInfo::FindWalkPoly(dtNavMeshQuery const* query, float const* point
     if (closestPointYZX[1] > pointYZX[1] + 3.0f)
         return 0;
     return polyRef;
+}
+
+// The walk map lies within about half a yard of the real floor; that real floor is taken when a ray from 1 yd above the walk map finds
+// it within 1 yd (a ray from higher up could hit the underside of a ramp or a platform first).
+static float OnRealFloor(Unit const* unit, float x, float y, float walkZ)
+{
+    float const ground = unit->GetMap()->GetHeight(x, y, walkZ - 1.0f, true, 3.0f); // GetHeight looks from 2 yd above the given z
+    return (ground > INVALID_HEIGHT && std::fabs(ground - walkZ) < 1.0f) ? ground : walkZ;
+}
+
+bool PathInfo::GetWalkHeight(Unit const* unit, float x, float y, float z, float maxDiff, float& outZ)
+{
+    if (unit->GetTransport())
+        return false;
+    dtNavMeshQuery const* query = MMAP::MMapFactory::createOrGetMMapManager()->GetNavMeshQuery(unit->GetMapId());
+    if (!query)
+        return false;
+    dtQueryFilter filter;
+    float const point[VERTEX_SIZE] = { y, z, x };
+    float const extents[VERTEX_SIZE] = { 1.0f, maxDiff, 1.0f };
+    float nearest[VERTEX_SIZE];
+    dtPolyRef ref = INVALID_POLYREF;
+    if (dtStatusFailed(query->findNearestPoly(point, extents, &filter, &ref, nearest)) || ref == INVALID_POLYREF)
+        return false;
+    float height = nearest[1];
+    float const above[VERTEX_SIZE] = { y, nearest[1], x };
+    if (dtStatusFailed(query->getPolyHeight(ref, above, &height))) // (x, y) itself may lie just outside the polygon's edge
+        height = nearest[1];
+    if (std::fabs(height - z) > maxDiff)
+        return false;
+    outZ = OnRealFloor(unit, x, y, height);
+    return true;
+}
+
+void PathInfo::DenseBotPath(uint32 pointCount, dtPolyRef const* refs, unsigned char const* flags)
+{
+    static uint32 const MAX_VISIT_POLY = 16;
+    PointsArray dense;
+    dense.reserve(m_pathPoints.size() * 4);
+    dense.push_back(m_pathPoints[0]);
+    for (uint32 i = 1; i < pointCount; ++i)
+    {
+        Vector3 const from = m_pathPoints[i - 1], to = m_pathPoints[i];
+        // off-mesh links (jumps between floors) stay one line
+        bool const offMesh = ((flags[i - 1] | flags[i]) & DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0;
+        float const length = std::sqrt((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y));
+        uint32 const parts = std::min(100u, uint32(length / 2.0f));
+        dtPolyRef ref = refs[i - 1];
+        float iter[VERTEX_SIZE] = { from.y, from.z, from.x };
+        for (uint32 k = 1; k < parts && !offMesh && ref != INVALID_POLYREF; ++k)
+        {
+            float const t = float(k) / float(parts);
+            float const target[VERTEX_SIZE] = { from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t, from.x + (to.x - from.x) * t };
+            float result[VERTEX_SIZE];
+            dtPolyRef visited[MAX_VISIT_POLY];
+            int nvisited = 0;
+            if (dtStatusFailed(m_navMeshQuery->moveAlongSurface(ref, iter, target, &m_filter, result, visited, &nvisited, MAX_VISIT_POLY)) ||
+                nvisited <= 0)
+                break;
+            // the surface does not reach the line's next point (wall, edge): the rest of this line stays as it was
+            if (dtVdist2DSqr(result, target) > 0.25f)
+                break;
+            ref = visited[nvisited - 1];
+            if (dtStatusFailed(m_navMeshQuery->getPolyHeight(ref, result, &result[1])))
+                break;
+            dtVcopy(iter, result);
+            dense.push_back(Vector3(result[2], result[0], OnRealFloor(m_sourceUnit, result[2], result[0], result[1])));
+        }
+        dense.push_back(to);
+    }
+    m_pathPoints.swap(dense);
 }
 
 dtPolyRef PathInfo::getPolyByLocation(float const* point, float *distance, uint32 allowedFlags)
@@ -401,6 +473,8 @@ void PathInfo::BuildPointPath(float const* startPoint, float const* endPoint, fl
     float pathPoints[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
     uint32 pointCount = 0;
     dtStatus dtResult = DT_FAILURE;
+    unsigned char pathFlags[MAX_POINT_PATH_LENGTH];
+    dtPolyRef pathRefs[MAX_POINT_PATH_LENGTH];
     if (m_useStraightPath)
     {
         dtResult = m_navMeshQuery->findStraightPath(
@@ -409,8 +483,8 @@ void PathInfo::BuildPointPath(float const* startPoint, float const* endPoint, fl
                        m_pathPolyRefs,     // current path
                        m_polyLength,       // lenth of current path
                        pathPoints,         // [out] path corner points
-                       nullptr,            // [out] flags
-                       nullptr,            // [out] shortened path
+                       pathFlags,          // [out] flags
+                       pathRefs,           // [out] polygon entered at each corner
                        (int*)&pointCount,
                        m_pointPathLimit);   // maximum number of points/polygons to use
     }
@@ -444,6 +518,13 @@ void PathInfo::BuildPointPath(float const* startPoint, float const* endPoint, fl
         m_sourceUnit->UpdateAllowedPositionZ(p.x, p.y, p.z);
         m_pathPoints[i] = p;
     }
+
+    // 38 (user 2026-11-25, Thaddius: "walking through the platforms"): the straight path has corners only where the walk turns left or
+    // right; from Stalagg's platform top (312) to the foot of his ramp (302.5) it is one line that runs up to 6 yd under the platform
+    // edge and the ramp (fight recording 17:43, Piba). Bot walks: a point every 2 yd along each line, moved along the walk map's
+    // connected surface (never onto a floor above or below) and put on its height.
+    if (m_useStraightPath && !m_transport && m_sourceUnit->IsPlayer() && static_cast<Player const*>(m_sourceUnit)->IsBot())
+        DenseBotPath(pointCount, pathRefs, pathFlags);
 
     // first point is always our current location - we need the next one
     setActualEndPosition(m_pathPoints[pointCount - 1]);

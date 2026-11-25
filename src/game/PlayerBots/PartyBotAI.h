@@ -48,6 +48,8 @@ enum PartyBotBlock : uint8
     PB_BLOCK_EAT_DRINK,
     PB_BLOCK_BUFFING,      // out of combat: buffs / a cast while the group fights
     PB_BLOCK_HIDE,         // 27: out of the boss's sight until its stacking debuff is gone (Firemaw)
+    PB_BLOCK_THAD_SLIDE,   // 38: Thaddius: Magnetic Pull / jump down (server slide)
+    PB_BLOCK_THAD_HOLD,    // 38: Thaddius: its add at the hold %, the other add not yet
     PB_BLOCK_COUNT
 };
 
@@ -344,6 +346,8 @@ struct PartyBotPlanExtras
     float ktNearYd = 20.0f;               //    ".. near <yd>": emergency / slow distance of soldiers and soul weavers (user 2026-11-22)
     bool fhm = false;                     // 36 "fourhorsemen": Four Horsemen rules (corners, mark rotation, pull to the corners)
     bool patch = false;                   // 37 "patchwerk": Patchwerk rules (Hateful Strike soakers, threat order, melee wait)
+    uint32 thadStalagg = 0, thadFeugen = 0; // 38 "thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]": Thaddius phase 1
+    uint8 thadHold = 4;                   //    sides by sideClasses (a = Stalagg, b = Feugen); damage stops at <pct> until both are there
 };
 
 struct PartyBotBossProfile
@@ -425,6 +429,7 @@ enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE
 enum PartyBotConsumeMode : uint8 { PB_CONSUMES_AUTO, PB_CONSUMES_FULL, PB_CONSUMES_NOFLASK, PB_CONSUMES_OFF };
 enum PartyBotHealJob : uint8 { PB_HEAL_JOB_NONE, PB_HEAL_JOB_RAID, PB_HEAL_JOB_TANK, PB_HEAL_JOB_BOMB };
 
+class Guild; // 38: the header is also read by boss_thaddius.cpp (scripts), where Guild.h is not included
 struct PlayerPremadeSpecTemplate;
 struct PartyBotFightRecord; // 26: one raid fight per leader (PartyBotAI.cpp)
 
@@ -1075,6 +1080,18 @@ public:
     uint32 GetPatchSoakers(Creature* pBoss, float& lowest, std::string& lowestName) const; // count; lowest threat of them
     void UpdatePatchMeleeWait(Creature* pBoss, float myThreat, float room, uint8 stopPct, bool& hold); // melee: spot meleeout
     void UpdatePatchHealerTop();                         // log: a healer is his top threat after the MT died
+    // 38 Thaddius (plan line thaddius, phase 1 tactic B approved 2026-11-25): Stalagg (side a) and Feugen (side b) on their tanks,
+    // Magnetic Pull swaps the tanks (bots slid by the server), damage stops at the hold % until both adds are there, the MT and
+    // every bot whose spot lies on his floor jumps down from its side's edge spot (drop_a / drop_b) to land_a / land_b.
+    bool IsThadPlan() const;
+    static void ThaddiusPull(Player* pBot, WorldObject const* pCaster); // boss_thaddius.cpp Magnetic Pull on a bot tank
+    static void StartThadPull(ObjectGuid leaderGuid);    // B-Go: the side tanks walk to their adds
+    static void ClearThadPull(ObjectGuid leaderGuid);    // plan on: no B-Go pending
+    bool UpdateThaddius();                               // spots, jump down, tank duty, hold, side heals, pets; true = tick used
+    bool UpdateThadSlide();                              // a server slide runs: the bot does nothing else (every world tick)
+    std::string GetThadSpotName() const;
+    bool IsThadForbidden(Unit const* pTarget) const;
+    Unit* GetThadTarget(char const*& reason) const;
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending
@@ -1383,6 +1400,28 @@ public:
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
     ObjectGuid m_patchJobTankGuid;                // 37 Patchwerk: tank a healjob healer took over after its tank died (log once)
+    // 38 Thaddius
+    Creature* GetThadAdd(int8 side) const;        // 0 Stalagg, 1 Feugen (alive, also in fake death)
+    bool IsThadKillWindow() const;                // both adds up and at or below the hold %
+    std::string GetThadCampName() const;          // phase 2: plus_/minus_ + melee/ranged by its charge ("" = no camp)
+    void UpdateThadPace();                        // each side's health % per s (kill window timing)
+    bool GetThadTimeToKill(int8 side, float& seconds) const;
+    uint32 GetThadData() const;                   // instance data TYPE_THADDIUS (naxxramas.h 12)
+    int8 GetThadDuty() const;                     // tank: side of the add it holds or must take, -1 none
+    void StartThadSlide(float x, float y, float z, float speed, float peak, char const* why); // arc: peak yd above the line
+    uint32 m_thadSlideEnd = 0;                    // a server slide runs until (ms)
+    float m_thadSlideX = 0.0f, m_thadSlideY = 0.0f, m_thadSlideZ = 0.0f;
+    uint8 m_thadHoldLogged = 0;                   // hold state logged: 0 none, 1 hold, 2 kill window sync wait
+    bool m_thadSunderLogged = false;              // holding tank's Sunder Armor logged (once per hold)
+    uint32 m_thadRouteLogMs = 0;                  // "walks to the edge" logged
+    uint32 m_thadGroundMs = 0;                    // last height-vs-ground check (floating bots)
+    uint32 m_thadCapLogMs = 0;                    // last "why it still holds" threat cap line
+    mutable bool m_thadPullGo = false;            // B-Go: this first tank started its walk in (no more pull sync waits)
+    uint32 m_thadLogMs = 0;                       // raid-wide summary line (one bot)
+    ObjectGuid m_thadVictim[2];                   // logger: last victim of each add (Magnetic Pull / take-over lines)
+    mutable ObjectGuid m_thadAddGuid[2];          // Stalagg / Feugen (cached 1 s)
+    mutable uint32 m_thadAddMs = 0;
+    uint32 m_thadChargeLogMs = 0;                 // logger: charge summary in phase 2 (polarity fix check)
     std::vector<uint32> m_consumeQueue;           // items still to use (flask)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);

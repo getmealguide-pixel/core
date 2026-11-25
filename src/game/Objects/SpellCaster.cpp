@@ -1292,6 +1292,18 @@ void SpellCaster::CalculateSpellDamage(SpellNonMeleeDamage* damageInfo, float da
     damageInfo->damage = rand_ditheru(damage);
 }
 
+// 38 Thaddius (user 2026-11-25: "restore the +10% damage per nearby same-charge player", logged as a retail fix): Positive /
+// Negative Charge 29659 / 29660 are dummy auras in the 1.12 DBC (base points 9 = 10, 99 stacks) with no core handler. The aura
+// scripts in boss_thaddius.cpp set the stack to the number of other players with the same charge within 13 yd.
+static float ThaddiusChargeAmp(Unit const* pUnit)
+{
+    float mod = 1.0f;
+    for (uint32 const id : { 29659u, 29660u })
+        if (SpellAuraHolder const* pHolder = pUnit->GetSpellAuraHolder(id))
+            mod *= 1.0f + 0.10f * pHolder->GetStackAmount();
+    return mod;
+}
+
 /**
  * Calculates caster part of melee damage bonuses,
  * also includes different bonuses dependent from target auras
@@ -1396,6 +1408,10 @@ float SpellCaster::MeleeDamageBonusDone(Unit const* pVictim, float pdamage, Weap
     // ..done pct (by creature type mask)
     if (pUnit)
         DonePercent *= pUnit->GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_DAMAGE_DONE_VERSUS, creatureTypeMask);
+
+    // 38 Thaddius: same-charge amp (white hits and weapon abilities too)
+    if (pUnit)
+        DonePercent *= ThaddiusChargeAmp(pUnit);
 
     // final calculation
     // =================
@@ -1623,6 +1639,10 @@ float SpellCaster::SpellDamageBonusDone(Unit const* pVictim, SpellEntry const* s
     // Add pct bonus from spell damage versus
     if (pUnit)
         DoneTotalMod *= pUnit->GetTotalAuraMultiplierByMiscMask(SPELL_AURA_MOD_DAMAGE_DONE_VERSUS, creatureTypeMask);
+
+    // 38 Thaddius: same-charge amp
+    if (pUnit)
+        DoneTotalMod *= ThaddiusChargeAmp(pUnit);
 
     // Add flat bonus from spell damage creature
     if (pUnit)

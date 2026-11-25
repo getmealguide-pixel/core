@@ -30,6 +30,7 @@ EndContentData */
 
 #include "scriptPCH.h"
 #include "naxxramas.h"
+#include "PartyBotAI.h" // 38: Magnetic Pull slides bot tanks (PartyBotAI::ThaddiusPull)
 #include <random>
 #include <algorithm>
 
@@ -361,14 +362,19 @@ struct boss_thaddiusAddsAI : public ScriptedAI
 
         float otherTankThreat = otherThreat.getThreat(otherVictim);
         float otherAddMyVictimThreat = otherThreat.getThreat(myVictim);
-        //todo: VERIFY NEGATIVE THREAT OK
-        // set the two entries in feugen's threat table to be equal to the ones in stalagg's
-        myThreat.addThreat(otherVictim, otherTankThreat - myOtherTankThreat);
-        myThreat.addThreat(myVictim, otherAddMyVictimThreat - myTankThreat);
-
-        // set the two entries in stalagg's threat table to be equal to the ones in feugen's
-        otherThreat.addThreat(myVictim, myTankThreat - otherAddMyVictimThreat);
-        otherThreat.addThreat(otherVictim, myOtherTankThreat - otherTankThreat);
+        // 38 (2026-11-25, tries 16:08-17:14: after a Pull the tank held its new add with 2-390 threat, the adds jumped to casters):
+        // addThreat runs the victim's threat modifiers (stance, Defiance) over the difference and cuts negative results at 0, so the
+        // "swap" did not copy the numbers. Set the four entries exactly (no modifiers): each tank keeps its threat, on the other add.
+        myThreat.addThreatDirectly(otherVictim, otherTankThreat - myOtherTankThreat);
+        myThreat.addThreatDirectly(myVictim, otherAddMyVictimThreat - myTankThreat);
+        otherThreat.addThreatDirectly(myVictim, myTankThreat - otherAddMyVictimThreat);
+        otherThreat.addThreatDirectly(otherVictim, myOtherTankThreat - otherTankThreat);
+        // 38 (try 17:25: tank Ke dealt 34.3k damage but had 485 threat on Stalagg): before / after of all four entries, every Pull.
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] Pull threat: %s on %s %.0f -> %.0f, %s on %s %.0f -> %.0f | %s on %s %.0f -> %.0f, "
+            "%s on %s %.0f -> %.0f", myVictim->GetName(), m_creature->GetName(), myTankThreat, myThreat.getThreat(myVictim),
+            otherVictim->GetName(), m_creature->GetName(), myOtherTankThreat, myThreat.getThreat(otherVictim),
+            myVictim->GetName(), otherAdd->GetName(), otherAddMyVictimThreat, otherThreat.getThreat(myVictim),
+            otherVictim->GetName(), otherAdd->GetName(), otherTankThreat, otherThreat.getThreat(otherVictim));
 
         m_creature->InterruptNonMeleeSpells(true);
         m_creature->CastSpell(otherVictim, SPELL_MAGNETIC_PULL, true);
@@ -861,19 +867,26 @@ struct boss_thaddiusAI : public ScriptedAI
             playerVec.push_back(p.getSource());
         }
         std::shuffle(playerVec.begin(), playerVec.end(), m_random);
-        size_t firstHalf = playerVec.size() / 2;
-        for (size_t i = 0; i < firstHalf; i++)
-        {
-            Player* pPlayer = playerVec[i];
-            RemoveDebuffsFromPlayer(pPlayer);
-            pPlayer->CastSpell(pPlayer, SPELL_POSITIVE_CHARGE_APPLY, true);
-        }
+        // 38 (user 2026-11-25, retail fix; the upstream 2nd loop started at 0 and gave EVERY player Negative Charge): a player
+        // without a charge (the first cast) gets Positive in the first half of the shuffled list, Negative in the second (half /
+        // half). Later casts: the first half of the shuffled list changes its charge, the rest keeps it (about half the raid
+        // moves). Every charge is cast fresh (60 s; the first damage tick comes 5 s after it: the time to move).
+        size_t const firstHalf = playerVec.size() / 2;
+        uint32 positive = 0, changed = 0;
         for (size_t i = 0; i < playerVec.size(); i++)
         {
             Player* pPlayer = playerVec[i];
+            bool const hadPositive = pPlayer->HasAura(SPELL_POSITIVE_CHARGE_APPLY);
+            bool const hadNegative = pPlayer->HasAura(SPELL_NEGATIVE_CHARGE_APPLY);
+            bool const toPositive = (!hadPositive && !hadNegative) ? i < firstHalf : (i < firstHalf ? !hadPositive : hadPositive);
+            if ((hadPositive || hadNegative) && toPositive != hadPositive)
+                ++changed;
+            positive += toPositive;
             RemoveDebuffsFromPlayer(pPlayer);
-            pPlayer->CastSpell(pPlayer, SPELL_NEGATIVE_CHARGE_APPLY, true);
+            pPlayer->CastSpell(pPlayer, toPositive ? SPELL_POSITIVE_CHARGE_APPLY : SPELL_NEGATIVE_CHARGE_APPLY, true);
         }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Thaddius] Polarity Shift: %u players, %u positive, %u negative, %u changed charge",
+            uint32(playerVec.size()), positive, uint32(playerVec.size()) - positive, changed);
     }
 
     void DoSpellChain()
@@ -1017,6 +1030,11 @@ struct boss_stalaggAI : public boss_thaddiusAddsAI
     void Aggro(Unit* pWho) override
     {
         DoScriptText(SAY_STAL_AGGRO, m_creature);
+        // 38 (2026-11-25, try 15:52: Magnetic Pull every 1-2 s from 15:54:24): Aggro runs again whenever the add loses every target and
+        // takes a new one; each run added one more timer of each kind. Restart them instead.
+        m_events.CancelEvent(EVENT_WARSTOMP);
+        m_events.CancelEvent(EVENT_POWERSURGE);
+        m_events.CancelEvent(EVENT_MAGNETIC_PULL);
         m_events.ScheduleEvent(EVENT_WARSTOMP, WarstompTimer());
         m_events.ScheduleEvent(EVENT_POWERSURGE, PowerSurgeTimer());
         m_events.ScheduleEvent(EVENT_MAGNETIC_PULL, MagneticPullTimer());
@@ -1046,6 +1064,8 @@ struct boss_feugenAI : public boss_thaddiusAddsAI
     void Aggro(Unit* pWho) override
     {
         DoScriptText(SAY_FEUG_AGGRO, m_creature);
+        m_events.CancelEvent(EVENT_WARSTOMP); // 38: no stacked timers (see Stalagg)
+        m_events.CancelEvent(EVENT_STATIC_FIELD);
 
         m_events.ScheduleEvent(EVENT_WARSTOMP, WarstompTimer());
         m_events.ScheduleEvent(EVENT_STATIC_FIELD, StaticFiledTimer());
@@ -1261,7 +1281,14 @@ struct ThaddiusMagneticPullScript : public SpellScript
         {
             float speedXY = float(spell->m_spellInfo->EffectMiscValue[effIdx]) * 0.1f;
             float speedZ = spell->GetUnitTarget()->GetDistance(spell->m_caster) / speedXY * 0.5f * 20.0f;
-            spell->GetUnitTarget()->KnockBackFrom(spell->m_caster, -speedXY, speedZ);
+            // 38 (2026-11-25): a knockback moves only a player with its own client (Unit::KnockBack, IsMovedByPlayer: never a bot).
+            // A bot tank is moved by the server instead (PartyBotAI::ThaddiusPull: onto the add's tank spot), else the adds would walk to their
+            // new tanks across the room and leave their coils (Shock).
+            Player* pBot = spell->GetUnitTarget()->ToPlayer();
+            if (pBot && pBot->IsBot())
+                PartyBotAI::ThaddiusPull(pBot, spell->m_caster);
+            else
+                spell->GetUnitTarget()->KnockBackFrom(spell->m_caster, -speedXY, speedZ);
             return false;
         }
         return true;
