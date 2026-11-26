@@ -50,6 +50,8 @@ enum PartyBotBlock : uint8
     PB_BLOCK_HIDE,         // 27: out of the boss's sight until its stacking debuff is gone (Firemaw)
     PB_BLOCK_THAD_SLIDE,   // 38: Thaddius: Magnetic Pull / jump down (server slide)
     PB_BLOCK_THAD_HOLD,    // 38: Thaddius: its add at the hold %, the other add not yet
+    PB_BLOCK_CTHUN_GLARE,  // 39: C'Thun: walks out of the Dark Glare's way
+    PB_BLOCK_CTHUN_RUSH,   // 39: C'Thun: waits its turn in the staggered rush
     PB_BLOCK_COUNT
 };
 
@@ -348,6 +350,9 @@ struct PartyBotPlanExtras
     bool patch = false;                   // 37 "patchwerk": Patchwerk rules (Hateful Strike soakers, threat order, melee wait)
     uint32 thadStalagg = 0, thadFeugen = 0; // 38 "thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]": Thaddius phase 1
     uint8 thadHold = 4;                   //    sides by sideClasses (a = Stalagg, b = Feugen); damage stops at <pct> until both are there
+    bool cthun = false;                   // 39 "cthun": C'Thun phase 1 rules (Dark Glare dodge; creature and spell ids fixed in code)
+    uint8 cthunRunS = 3;                  // 39 "cthun <run> <gap>": the raid rides in this many seconds after the Eye woke (panel)
+    uint8 cthunGapYd = 13;                // .. this many yards between riders of one side (0 = all at once)
 };
 
 struct PartyBotBossProfile
@@ -1092,6 +1097,17 @@ public:
     std::string GetThadSpotName() const;
     bool IsThadForbidden(Unit const* pTarget) const;
     Unit* GetThadTarget(char const*& reason) const;
+    // 39 C'Thun (plan line cthun, phase 1, user 2026-11-25 "whatever is easiest to code" = safe half): Dark Glare dodge. In the
+    // Eye's 3 s Rotate Trigger cast the bots near its facing walk in to its middle; once the turn direction is known, a bot in
+    // the rest of the sweep walks forward (ahead of the beam) to a saved point past the sweep end; after the glare: own spot.
+    bool IsCthunPlan() const;
+    bool UpdateCthun();                                  // the glare dodge; true = tick used (walking out of the beam's way)
+    void UpdateCthunCast();                              // every world tick: stops its own cast when it must walk now
+    bool UpdateCthunRush();                              // staggered rush wait (every world tick); true = waits its turn
+    void UpdateQirajiMount();                            // AQ40 (user 2026-11-25 "get them scarab mounts"): ride to its spot
+    bool IsCthunForbidden(Unit const* pTarget) const;    // in the glare: an enemy standing in the beam's way (not the Eye)
+    // Ring point of a spread spot by the angle of the bot's pre_cthun wait point (order = the group's bots by guid, index = its own).
+    uint32 GetCthunRingIndex(PartyBotSpot const& spot, std::vector<uint32> const& order, uint32 index) const;
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending
@@ -1422,6 +1438,31 @@ public:
     mutable ObjectGuid m_thadAddGuid[2];          // Stalagg / Feugen (cached 1 s)
     mutable uint32 m_thadAddMs = 0;
     uint32 m_thadChargeLogMs = 0;                 // logger: charge summary in phase 2 (polarity fix check)
+    // 39 C'Thun
+    struct CthunGlare
+    {
+        int8 dir = 0;             // +1 / -1 once the glare turns (0 = windup / none)
+        float facing = 0.0f;      // the Eye's facing now (= the last beam line; in the windup: the start line)
+        float reach = 0.0f;       // degrees ahead of the facing the beam still reaches (with the margin)
+    };
+    Creature* GetCthunEye() const;                // the Eye of C'Thun in combat, else nullptr
+    bool GetCthunGlare(Creature const* pEye, CthunGlare& glare) const;
+    bool IsCthunInSweep(CthunGlare const& glare, float angle) const; // angle (from the Eye) the beam still reaches
+    bool IsCthunMoveSafe(Creature const* pEye, CthunGlare const& glare, float x, float y) const; // straight walk from here
+    bool FindCthunDodge(Creature const* pEye, CthunGlare const& glare, float& x, float& y, float& z, std::string& where) const;
+    bool IsCthunClear(CthunGlare const& glare, float angle) const; // angle the beam never reaches again (past its end or behind it)
+    bool GetCthunHome(float& x, float& y, float& z) const;         // its own point of its role spot
+    bool IsOnCthunWait() const;                                    // holds the raid wait spot pre_cthun
+    uint8 m_cthunMode = 0;                        // 0 none, 2 dodge walk, 3 holds a safe place, 4 home via the
+                                                  // middle (first leg), 5 walks home (the beam has passed its spot)
+    float m_cthunX = 0.0f, m_cthunY = 0.0f, m_cthunZ = 0.0f; // its glare place (walk-in / dodge / hold)
+    bool m_cthunRushLogged = false;               // surge: it has ridden in this fight (or needed no ride)
+    bool m_cthunShortStopLogged = false;          // pre-pull: stopped short of C'Thun's sight (logged once per wait)
+    uint32 m_cthunRushSeen = 0;                   // when it first saw the Eye fighting (surge fallback timer)
+    bool m_cthunViaMode = false;                  // surge: riding its route in (side / round the tank)
+    bool m_cthunArrived = false;                  // reached its spot in this fight (no mounting in combat after that)
+    std::vector<PartyBotSpotPoint> m_cthunRoute;  // .. the points still ahead (then its own point)
+    bool m_cthunWasSpot = false;                  // it held a role spot when the glare took it (after it: back there, else follow)
     std::vector<uint32> m_consumeQueue;           // items still to use (flask)
     bool ShouldBandage(char const*& why) const;
     bool StartBandage(char const* why);

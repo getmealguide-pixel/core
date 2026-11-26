@@ -1599,8 +1599,15 @@ static bool SaveSpotHere(Player* pPlayer, std::string const& name, bool close, f
 
 // 2026-11-18 (user, Nefarian spot saving): a bot uses one of these spots in some phase of the plan (prepare: its pre_ spot).
 // A class spot (warlock, ..) counts for every non-tank bot of that class before it is saved (it beats the role spot once saved).
+// 39 C'Thun: when the leader's planner recording started (a repeat press in the grace time does not save it early).
+#define PB_PLAN_RUN_GRACE_MS 10000
+static std::map<ObjectGuid, uint32> s_planRunStartMs;
+
 static bool UsesAnySpot(PartyBotAI const* pAI, std::vector<std::string> const& names, bool prepare)
 {
+    // 39 C'Thun (21:11: "Raid wait not started: no bot stands on pre_cthun"): every bot of the plan waits on pre_cthun, whatever its role.
+    if (std::find(names.begin(), names.end(), "pre_cthun") != names.end() && pAI->GetPrepareSpotName() == "pre_cthun")
+        return true;
     std::vector<std::string> own = pAI->GetRoleSpotNames();
     std::string className = pAI->GetClassNumberName();
     className.erase(std::find_if(className.begin(), className.end(), ::isdigit), className.end());
@@ -4168,7 +4175,8 @@ static Creature* FindProfileBoss(Player* pLeader, uint32 entry, float range)
     if (!entry || range <= 0.0f)
         return nullptr;
     Creature* pBoss = pLeader->FindNearestCreature(entry, range, true);
-    if (pBoss && std::fabs(pBoss->GetPositionZ() - pLeader->GetPositionZ()) > PB_BOSS_FLOOR_HEIGHT)
+    // 39 C'Thun: the raid waits on the floor below his room (out of Eye Beam reach); the Eye is the plan's boss from there too.
+    if (pBoss && entry != 15589 && std::fabs(pBoss->GetPositionZ() - pLeader->GetPositionZ()) > PB_BOSS_FLOOR_HEIGHT)
         return nullptr;
     return pBoss;
 }
@@ -6147,6 +6155,26 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), text.c_str());
             return true;
         }
+        // 39 C'Thun (plan line cthun): the Eye has no spawn (C'Thun summons it). His script resets the whole fight 5 s after every
+        // player left combat (boss_cthun.cpp cthunAI: EnterEvadeMode, wipeRespawnEyeTimer -> CheckRespawnEye): nothing to do here,
+        // only not while he still fights (Ready waits then).
+        if (resetProfile.extras.cthun)
+        {
+            ObjectGuid const cthunGuid = sObjectMgr.GetOneCreatureByEntry(15727);
+            Creature* pCthun = cthunGuid.IsEmpty() ? nullptr : pMap->GetCreature(cthunGuid);
+            bool const fighting = pCthun && pCthun->IsAlive() && pCthun->IsInCombat();
+            std::string const text = fighting ? "C'Thun reset: he still fights - wait until everyone is out of combat (his script resets "
+                "the fight 5 s later), then press again." : std::string("C'Thun reset: nothing to do (his script resets the fight and the "
+                "Eye 5 s after a wipe); C'Thun ") + (!pCthun ? "not loaded" : pCthun->IsAlive() ? "waiting" : "dead") + ".";
+            SendSysMessage(text.c_str());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: %s", pPlayer->GetName(), text.c_str());
+            if (fighting)
+            {
+                SetSentErrorMessage(true); // a guided step / Ready sees the failure
+                return false;
+            }
+            return true;
+        }
         ObjectGuid const bossGuid = sObjectMgr.GetOneCreatureByEntry(resetProfile.entry);
         CreatureData const* pData = bossGuid.IsEmpty() ? nullptr : sObjectMgr.GetCreatureData(bossGuid.GetCounter());
         if (!pData || pData->position.mapId != pMap->GetId())
@@ -6649,6 +6677,16 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         flag("traps", ex.trapsOn, "Nef traps");
     if (ex.sidesOn && ex.phase2Entry)
         num("mthealers", int32(ex.mtHealers), 0, 10, "MT healers");
+    // 39 C'Thun (user 2026-11-26: "give me a timer i can play with to make them run in and yard spaced between").
+    if (ex.cthun)
+    {
+        num("cthunrun", int32(ex.cthunRunS), 0, 15, "Raid rides in after s (Eye awake)");
+        num("cthungap", int32(ex.cthunGapYd), 0, 30, "Yards between riders (0 = all at once)");
+        // User 2026-11-26 ("give me the setting so i can adjust it as well"): the raid spot's point spacing; Save raid spot uses it.
+        for (PartyBotPlanSpot const& planSpot : plan.planSpots)
+            if (planSpot.style == PB_SPOT_SPREAD && planSpot.name.compare(0, 3, "mt+") == 0)
+                num("cthunspread", int32(planSpot.yards + 0.5f), 8, 20, "Raid spot yards (then Save raid spot)");
+    }
     // 2026-11-18 (user round 2: "low HP cooldowns at a panel %, default 20"): plan line lowhp; 0 = off.
     if (ex.lowHpPct || !ex.hideCastSpells.empty())
         num("lowhp", int32(ex.lowHpPct), 0, 50, "Low HP cooldowns at %");
@@ -7760,6 +7798,14 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                         " is still recording. Press its button again to save it first.");
                     return true;
                 }
+                // 39 C'Thun (21:02 + 21:14: rings / raid wait saved with 1 point each, the button pressed again within 2-7 s): a press in
+                // the first PB_PLAN_RUN_GRACE_MS of a C'Thun recording does not save it early.
+                if (planName == "cthun" && s_planRunStartMs.count(leaderGuid) &&
+                    WorldTimer::getMSTimeDiffToNow(s_planRunStartMs[leaderGuid]) < PB_PLAN_RUN_GRACE_MS)
+                {
+                    PlanReply(pPlayer, label + ": still recording - keep walking, it stops by itself (a press after 10 s saves early).");
+                    return true;
+                }
                 std::string reply;
                 int32 const saved = PartyBotAI::StopSpotRunRecording(pPlayer, reply);
                 PlanReply(pPlayer, reply);
@@ -7783,7 +7829,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                     ++needed;
             // 2026-11-23 (user, 2nd time: "cant save spots cause i dont have raid and i cant add raid until i save spots"): with no
             // raid yet, the spread is saved at once as points for a full raid (40) around where you stand, nearest first.
-            if (!needed && GetLeaderBots(pPlayer).empty())
+            // 39 C'Thun (user 21:2x: "in room 1 save spot ... im gonna save 40 spots?!"): his spread spot is always saved at once around
+            // where he stands (on the Eye), raid or not.
+            if ((!needed && GetLeaderBots(pPlayer).empty()) || planName == "cthun")
             {
                 std::string skipped;
                 float const cx = pPlayer->GetPositionX(), cy = pPlayer->GetPositionY();
@@ -7809,6 +7857,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             Creature const* pBoss = pPlayer->FindNearestCreature(plan.entry, PB_BOSS_SPOT_SEARCH, true);
             PartyBotAI::StartSpotRunRecording(pPlayer, names, planSpot->yards, needed, pBoss, planName);
+            s_planRunStartMs[leaderGuid] = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
             char text[320];
             snprintf(text, sizeof(text), "%s: run now. A point drops every %.0f yd, %u points (one per bot); it stops by itself. "
                 "Press the button again to save early.", label.c_str(), planSpot->yards, needed);
@@ -7873,7 +7922,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 continue;
             if (command[0] != '.')
                 command = "." + command;
-            if (ToLowerText(command).compare(0, 14, ".partybot plan") == 0)
+            // 39 C'Thun (self-test 23:31: "Save raid spot / wait" buttons did nothing): a spot save is the one plan command a button may run.
+            if (ToLowerText(command).compare(0, 14, ".partybot plan") == 0 && ToLowerText(command).compare(0, 19, ".partybot plan save") != 0)
             {
                 PlanReply(pPlayer, title + ": skipped " + command + " (a plan button cannot run plan commands).");
                 continue;
@@ -7921,8 +7971,8 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                     continue;
                 if (command[0] == '.')
                     command.erase(0, 1);
-                if (ToLowerText(command).compare(0, 13, "partybot plan") == 0)
-                    continue; // as the action button: no plan commands
+                if (ToLowerText(command).compare(0, 13, "partybot plan") == 0 && ToLowerText(command).compare(0, 18, "partybot plan save") != 0)
+                    continue; // as the action button: no plan commands (39: a spot save is allowed)
                 commands.push_back(command);
             }
         }
@@ -8062,6 +8112,15 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 p.extras.mtHealers = uint8(number);
                 shown = value;
             }
+            else if (key == "cthunrun" && p.extras.cthun && range(0, 15)) { p.extras.cthunRunS = uint8(number); shown = value + " s"; }
+            else if (key == "cthunspread" && p.extras.cthun && range(8, 20))
+            {
+                for (PartyBotPlanSpot& planSpot : p.planSpots)
+                    if (planSpot.style == PB_SPOT_SPREAD && planSpot.name.compare(0, 3, "mt+") == 0)
+                        planSpot.yards = float(number);
+                shown = value + " yd: press Save raid spot";
+            }
+            else if (key == "cthungap" && p.extras.cthun && range(0, 30)) { p.extras.cthunGapYd = uint8(number); shown = number ? value + " yd" : std::string("all at once"); }
             else if (key == "lowhp" && range(0, 50)) { p.extras.lowHpPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
             else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
             {
@@ -9058,6 +9117,9 @@ static void SelfTestEnd(char const* result)
 // "40 players, 1 GM" in the leader's map (self-test step lines: who is in the raid copy).
 static std::string SelfTestMapCount(Player* pLeader)
 {
+    // 39 (C'Thun self-test 22:33:59 crash: GetMap assertion right after a far teleport, the leader was between maps).
+    if (!pLeader->FindMap() || pLeader->IsBeingTeleported())
+        return "between maps (teleport)";
     uint32 const all = pLeader->GetMap()->GetPlayers().getSize();
     uint32 const gms = all - pLeader->GetMap()->GetPlayersCountExceptGMs();
     return std::to_string(all) + " players, " + std::to_string(gms) + " GM" + (gms == 1 ? "" : "s");
@@ -9220,6 +9282,15 @@ static void UpdateSelfTest(uint32 diff)
             bool const ok = result != s_lastStepResult.end() && result->second.first;
             std::string const text = result != s_lastStepResult.end() ? result->second.second : "no answer";
             bool const last = st.step == profile.steps.size();
+            // 39 (C'Thun self-test 22:33:59): a step that teleports to another map runs its next command before the leader landed
+            // ("No single boss profile on this map"); the same step again once it is there (as the user's second press did).
+            if (!ok && (pLeader->IsBeingTeleported() || !pLeader->FindMap() || pLeader->GetMapId() != st.mapId) &&
+                WorldTimer::getMSTimeDiff(st.phaseStart, now) < 60000)
+            {
+                SelfTestLine("step " + std::to_string(st.step) + " " + label + ": NOT DONE while teleporting - again once landed");
+                st.nextAction = now + 3000;
+                return;
+            }
             if (!ok && last)
             {
                 // Boss Go: repeated while the boss has not come near (patrol).
