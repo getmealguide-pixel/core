@@ -249,6 +249,7 @@ enum PartyBotSpells
 #define PB_TWINS_MELEE_REAR (100.0f * M_PI_F / 180.0f) // 2026-11-21 Twins melee: this far off the target's facing = behind it
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
+#define PB_CTHUN_P2_MELEE_LEASH 24.0f // 39 C'Thun phase 2: melee reach the 30 yd ring of Eye Tentacles (no glare in phase 2)
 #define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
 #define PB_NEF_MT_FETCH_LEASH 140.0f // sides plan phase 1: a free side tank fetches a drake on the MT (spot mt) this far
 #define PB_NEF_FRONT_HALF (70.0f * M_PI_F / 180.0f)  // fearcast plans: his front (Cleave, Shadow Flame 120 deg + margin)
@@ -1558,6 +1559,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     {
         UpdateCthunCast();
         UpdateQirajiMount();
+        // 39 C'Thun phase 2: grabbed by the Mouth Tentacle, the stomach exit, thrown out (before any spot walk): every tick.
+        if (UpdateCthunStomach())
+        {
+            m_block = PB_BLOCK_CTHUN_STOMACH;
+            return;
+        }
         // 39 (self-test 22:42: 27 bots walked in as a bunch before their rush turn: the wait sat behind other walks): every tick.
         if (UpdateCthunRush())
         {
@@ -2110,6 +2117,16 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     }
 
+    // 39 C'Thun (user test 15:52: "a mage wand tentacle despite like 20% mana"; try 15:27: mages 39-63 s 'wand/gun running'): the
+    // wand starts below 5% mana and then held every spell until its target died; with 10%+ mana back the wand stops (C'Thun plan only:
+    // the frozen kills (Nefarian totems, Chromaggus school wands) keep the old rule).
+    if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL) && me->GetVictim() && me->GetClass() != CLASS_HUNTER &&
+        me->GetPowerType() == POWER_MANA && me->GetPowerPercent(POWER_MANA) >= 10.0f && IsCthunPlan())
+    {
+        me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: stops its wand (mana %.0f%%): casts again", me->GetName(),
+            me->GetPowerPercent(POWER_MANA));
+    }
     if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
     {
         // Stop auto shot if no target.
@@ -3024,13 +3041,14 @@ static std::mutex s_fightMutex;
 static std::map<ObjectGuid, PartyBotFightRecord> s_fights; // leader -> current / last fight
 static uint32 s_lastFightId = 0;
 
-static_assert(PB_BLOCK_COUNT == 26, "fight report: block names below");
+static_assert(PB_BLOCK_COUNT == 27, "fight report: block names below");
 static char const* GetFightBlockName(uint8 block)
 {
     static char const* const names[PB_BLOCK_COUNT] = { "", "orb job", "leader away", "potion/bandage", "consumables",
         "fire dodge", "kiting", "spot pull", "threat hold", "wand/gun running", "device job", "device camp",
         "stealth order", "ranged pull", "pull wait", "boss grab", "walk to spot", "off-tank wait", "off-tank threat hold",
-        "eat/drink", "buffing", "hiding from stacks", "Thaddius slide", "Thaddius hold", "Dark Glare dodge", "C'Thun rush wait" };
+        "eat/drink", "buffing", "hiding from stacks", "Thaddius slide", "Thaddius hold", "Dark Glare dodge", "C'Thun rush wait",
+        "C'Thun stomach" };
     return block < PB_BLOCK_COUNT ? names[block] : "?";
 }
 
@@ -3594,6 +3612,18 @@ void PartyBotAI::EvaluateFight(PartyBotFightRecord& rec, uint32 now)
                 rec.bossName = pBoss->GetName();
                 rec.bossStandIn = false;
             }
+    // 39 C'Thun: the Eye's death is phase 2: the recording follows C'Thun's body (try 15:27 had no phase 2 frames).
+    if (!rec.bossGuid.IsEmpty() && rec.bossGuid.GetEntry() == 15589)
+    {
+        Creature const* pEye = me->GetMap()->GetCreature(rec.bossGuid);
+        if (!pEye || !pEye->IsAlive())
+            if (Creature* pBody = me->FindNearestCreature(15727, 300.0f, true))
+                if (pBody->IsInCombat())
+                {
+                    rec.bossGuid = pBody->GetObjectGuid();
+                    rec.bossName = pBody->GetName();
+                }
+    }
     // 2026-11-18 15:4x (Nefarian try 3: phase 1 has no fightable boss, nothing was recorded): a plan's ignored creature in combat
     // (Nefarius) stands in as the recorded boss until a real one fights (Nefarian).
     if (rec.bossGuid.IsEmpty())
@@ -14434,6 +14464,11 @@ void PartyBotAI::ResetBossOrders(char const* why)
     m_nefFlameStartMs = m_nefFlameEndMs = 0;
     m_nefFlameCast = nullptr;
     m_nefHoldLogged = false;
+    // 39 C'Thun phase 2: claw job, claw step-out, stomach state of the last try.
+    m_cthunClawGuid.Clear();
+    m_cthunClawStep = false;
+    m_cthunStomach = 0;
+    m_cthunPhase2 = false;
     m_planCacheMs = 0;
     OrderFollow(); // pull waits, hostile pull, orb job, role spot, camp, hold, ordered target; follows now
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: boss orders reset (%s), follows", me->GetName(), why);
@@ -15433,6 +15468,10 @@ bool PartyBotAI::IsLeashTargetNear() const
     // stood beyond 24 yd: warrior A on boss_a 15 yd from the spot, his centre up to ~7 yd beyond it): 32 yd.
     else if (m_role == ROLE_MELEE_DPS && IsTwinsPlan())
         leash = 32.0f;
+    // 39 C'Thun phase 2 (user try 16:25: Eye Tentacle Mind Flay killed 36; their ring is 30 yd from his middle, melee spots 0-30 yd):
+    // melee step out PB_CTHUN_P2_MELEE_LEASH.
+    else if (m_role == ROLE_MELEE_DPS && m_cthunPhase2 && IsCthunPlan())
+        leash = PB_CTHUN_P2_MELEE_LEASH;
     // 35 Kel'Thuzad live 14:46 (user: "melee ignore the abomination"; Jar/Og/Oyerit stepped behind abomination #305140 at 17.9 yd,
     // then "16.7 yd from spot, moving there" back to kt_p1): the abomination held on the 11 yd circle stands 14-16 yd from the stack,
     // beyond the 15 yd leash. Phase 1 melee reach a held add up to PB_KT_P1_TANK_REACH from the stack (IsKtForbidden still keeps them
@@ -20338,8 +20377,9 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
     // the trap while feigned (out of combat), stand up after PB_THREAT_FEIGN_MS and shoot on; the whole fight.
     // 2026-11-18 17:2x: not a side trapper of plan line traps (its Feign Death + trap are for its trap spot).
     // 2026-11-19 (user: "Feign Death + traps only while the bow is off for the class call, not mindlessly"): not on bowoff plans.
+    // 39 C'Thun (user test 15:52: "hunters put slow trap which is from another boss"): not on the C'Thun plan (no adds to slow).
     if (m_spells.hunter.pFeignDeath && m_spells.hunter.pFrostTrap && HasActiveBossProfile(m_leaderGuid) && !(IsNefTrapper() && IsSidePhase()) &&
-        !GetBossExtras(m_leaderGuid).bowOffBeforeMs &&
+        !GetBossExtras(m_leaderGuid).bowOffBeforeMs && !GetBossExtras(m_leaderGuid).cthun &&
         !me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && !me->IsNonMeleeSpellCasted(false) &&
         me->IsSpellReady(m_spells.hunter.pFeignDeath) && me->IsSpellReady(m_spells.hunter.pFrostTrap) &&
         CanTryToCastSpell(me, m_spells.hunter.pFeignDeath) && DoCastSpell(me, m_spells.hunter.pFeignDeath) == SPELL_CAST_OK)
@@ -22761,6 +22801,10 @@ bool PartyBotAI::IsPlanIgnored(Unit const* pUnit) const
     if (!pUnit || pUnit->GetTypeId() != TYPEID_UNIT)
         return false;
     RefreshPlanCache();
+    // 39 C'Thun (user test 16:10: both Flesh Tentacles died at 16:17:31, 45 s weakened, 2 casts on him: the plan line 'ignore 15727'
+    // (his body, phase 1) also held him then): weakened (no Carapace of C'Thun 26156, selectable) he is no ignored creature.
+    if (m_planCache.cthun && pUnit->GetEntry() == 15727 && !pUnit->HasAura(26156) && !pUnit->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))
+        return false;
     std::vector<uint32> const& ignore = m_planCache.ignoreEntries;
     return !ignore.empty() && std::find(ignore.begin(), ignore.end(), pUnit->GetEntry()) != ignore.end();
 }
@@ -32757,8 +32801,13 @@ bool PartyBotAI::UpdateThaddius()
 // 39 C'Thun (plan line cthun, phase 1; user 2026-11-25 "whatever is easiest to code" = the safe half). Facts (PROJECT_STATE 2026-11-25:
 // boss_cthun.cpp eye_of_cthunAI, SpellEffects.cpp 26137, SpellAuras.cpp 26009/26136, spell_cone 26029 = 5 deg, Object.cpp HasInArc =
 // +/- half the arc): the Eye casts Rotate Trigger 26137 (3 s) facing a random attacker = the start line; then it has Rotate 360 26009
-// (+) or Rotate -360 26136 (-): every 1 s it turns pi/40 (4.5 deg) and casts Dark Glare 26029 (death) along its new facing, 38 times.
-// Beam centres 4.5..171 deg off the start line on ONE side, +/- 2.5 deg: the start line and everything behind it are never hit. A bot
+// (+) or Rotate -360 26136 (-): every 1 s it turns pi/40 (4.5 deg) and casts Dark Glare 26029 (death), 38 times.
+// ONE-TICK LAG (user test 15:09, 13 glare deaths, 11 of them at the first tick ON the start line): Unit::SetFacingTo only stores
+// the new facing in m_movementInfo; m_position.o (GetOrientation, which HasInArc uses) follows in UpdateSplineMovement, AFTER
+// _UpdateSpells in Unit::Update. So each Dark Glare hits the line the Eye faced before that tick's turn (= GetOrientation() between
+// ticks = the NEXT line hit), the first one the start line itself: beam centres 0..166.5 deg off the start line, +/- 2.5 deg.
+// In the windup the same lag hides the start line for ~0.25 s (SetFacingToObject on a random attacker); m_movementInfo has it at
+// once: bots within PB_CTHUN_WINDUP_DEG of it step off before the aura lands (3 s). A bot
 // walking from a swept place to a place past the sweep end the short way round (< 180 deg) only gets further ahead of the beam: its
 // angle from the Eye grows the whole walk. No Eye Beams while the glare runs (eye_of_cthunAI: green beam phase only).
 #define PB_CTHUN_MAP 531
@@ -32775,7 +32824,11 @@ bool PartyBotAI::UpdateThaddius()
 #define PB_CTHUN_POINT_MAX_YD 60.0f // saved points within this of the Eye are dodge points (the prepare spots lie outside)
 #define PB_CTHUN_CROWD_YD 25.0f     // a dodge point another bot already walks to counts this much farther (self-test 12: 8 let
                                     // 7 dodgers share 2 points)
-#define PB_CTHUN_MIDDLE_YD 2.0f     // walk checks skip this much round the Eye's middle (the home walk via the middle passes it)
+#define PB_CTHUN_VIA_YD 3.0f        // home via the middle: the turning point this far from the Eye, on the safe side of it
+#define PB_CTHUN_WINDUP_DEG 15.0f   // windup: a bot this near the start line steps off (test 15:09: 15 deg+ ahead escaped forward)
+#define PB_CTHUN_WINDUP_SAFE_DEG 20.0f // .. to a place at least this far round from it (either side; the turn is not known yet)
+#define PB_CTHUN_WINDUP_MAX_DEG 70.0f  // .. and at most this far round
+#define PB_CTHUN_CAST_YD 41.0f     // spot points within this of his middle are in casters' range of the Eye (kill 16:46: 40 yd cast, 45 yd not)
 #define PB_CTHUN_MELEE_YD 16.0f     // points this near the Eye's middle are in melee reach (combat_reach 15 + 1.5 + 4/3 = 17.8)
 #define PB_CTHUN_ACROSS_DEG 177.0f  // a dodge walk goes at most this far round (the short way round, < 180 deg)
 #define PB_CTHUN_X -8578.65f // C'Thun's spawn = the Eye's spot (creature 87559)
@@ -32796,7 +32849,30 @@ bool PartyBotAI::UpdateThaddius()
 #define PB_CTHUN_LANE_GAP_YD 13.0f  // .. riders on one arc lane at least this far apart
 #define PB_CTHUN_RUSH_MIN_YD 40.0f  // a bot this far from its spot when the fight starts takes part in the rush order
 #define PB_CTHUN_RANGED_YD 30.0f    // ranged keep a target in the beam's way that they hit from where they stand
+#define PB_CTHUN_ROUTE_STUCK_MS 8000 // ride in: a route point not reached in this time is skipped (test 15:52: pillar base)
+#define PB_CTHUN_P2_STEP_IN_YD 16.0f // phase 2 (no Dark Glare): melee / tanks take a tentacle this far (+ reaches) from their spot
 #define PB_CTHUN_STEP_IN_YD 8.0f    // melee: a tentacle is a target only within this step-in (+ reaches) of its own spot
+// Phase 2 (boss_cthun.cpp cthunAI + instance_temple_of_ahnqiraj.cpp; DB areatrigger_template 4033/4034/4036).
+#define PB_CTHUN_BODY 15727
+#define PB_CTHUN_GIANT_CLAW 15728
+#define PB_CTHUN_FLESH 15802
+#define PB_CTHUN_CARAPACE 26156     // C'Thun invulnerable (gone while weakened, 45 s after both Flesh Tentacles died)
+#define PB_CTHUN_MOUTH 26332        // Summon Mouth Tentacle: the grab (3.25 s), then the port to the stomach
+#define PB_CTHUN_ACID 26476         // Digestive Acid: a stack every 5 s in the stomach
+#define PB_CTHUN_ACID_TICK 150.0f   // Digestive Acid damage per stack per tick (log 15:5x: 1050/1200/1350 at 7/8/9 stacks)
+#define PB_CTHUN_STOMACH_HP 20.0f   // the stomach: out below this health % (or when the next two acid ticks would kill)
+#define PB_CTHUN_STOMACH_RANGED_YD 20.0f // stomach: ranged / healers stand this far from their Flesh Tentacle
+#define PB_CTHUN_STOMACH_Z -50.0f   // below this (near the stomach) = in the stomach (the server says z <= 0; Ouro's lair is far away)
+#define PB_CTHUN_STOMACH_X -8550.0f
+#define PB_CTHUN_STOMACH_Y 2005.0f
+#define PB_CTHUN_EXIT_X -8546.23f   // areatrigger 4033 "Stomach Ground" (radius 5): the punt spot
+#define PB_CTHUN_EXIT_Y 1987.65f
+#define PB_CTHUN_EXIT_Z -96.52f
+#define PB_CTHUN_AT_GROUND 4033
+#define PB_CTHUN_PUNT_MS 3300       // the punt creature knocks up after 3 s (StomachTimers::PUNT_CAST_TIME) + a server tick
+#define PB_CTHUN_OUT_X -8578.0f     // areatrigger 4036 (C'Thun Knockback): where the air trigger 4034 ports a player
+#define PB_CTHUN_OUT_Y 1986.8f
+#define PB_CTHUN_OUT_Z 100.22f
 
 struct CthunGlareTrack
 {
@@ -32864,12 +32940,11 @@ bool PartyBotAI::GetCthunGlare(Creature const* pEye, CthunGlare& glare) const
         if (!track.windupLogged)
         {
             track.windupLogged = true;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] Dark Glare windup (Rotate Trigger 3 s, facing %.0f deg): bots hold their places",
-                CthunDeg(facing));
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] Dark Glare windup (Rotate Trigger 3 s, shown facing %.0f deg, start line %.0f deg): "
+                "bots within %.0f deg of the start line step off", CthunDeg(facing), CthunDeg(CthunNorm(pEye->m_movementInfo.GetPos().o)),
+                PB_CTHUN_WINDUP_DEG);
         }
-        // User test 14:50 (11 Dark Glare deaths): the Eye's facing in the windup never was the start line (341 -> 180, 319 -> 41,
-        // 79 -> 60, 281 -> 150 deg); the walk-in bunched bots in the middle, where the real start line caught them at the first
-        // tick. The windup is no glare for the bots: they stay spread and dodge once the turn (and its real start) is known.
+        // The windup is no glare for the sweep rules (no turn yet): GetCthunWindup / UpdateCthun move the bots off the start line.
         return false;
     }
     if (track.dir != dir || !track.auraMs)
@@ -32904,31 +32979,111 @@ bool PartyBotAI::GetCthunGlare(Creature const* pEye, CthunGlare& glare) const
     return true;
 }
 
+// Windup (Rotate Trigger cast, no Rotate aura yet): the start line from m_movementInfo (set at once by SetFacingToObject; the
+// shown facing follows ~0.25 s later, see the ONE-TICK LAG note above).
+bool PartyBotAI::GetCthunWindup(Creature const* pEye, float& start) const
+{
+    if (pEye->HasAura(PB_CTHUN_ROTATE_PLUS) || pEye->HasAura(PB_CTHUN_ROTATE_MINUS))
+        return false;
+    Spell const* pCast = pEye->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    if (!pCast || pCast->m_spellInfo->Id != PB_CTHUN_ROTATE_TRIGGER)
+        return false;
+    start = CthunNorm(pEye->m_movementInfo.GetPos().o);
+    return true;
+}
+
+// Windup step: the nearest saved point (as FindCthunDodge) PB_CTHUN_WINDUP_SAFE_DEG .. PB_CTHUN_WINDUP_MAX_DEG round from the start
+// line on either side (one another bot steps to counts PB_CTHUN_CROWD_YD farther). None: the same distance from the Eye,
+// PB_CTHUN_WINDUP_SAFE_DEG round on its own side.
+void PartyBotAI::FindCthunWindupStep(Creature const* pEye, float start, float& x, float& y, float& z, std::string& where) const
+{
+    float const ex = pEye->GetPositionX(), ey = pEye->GetPositionY(), ez = pEye->GetPositionZ();
+    std::vector<std::pair<float, float>> taken;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pMember != me && pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_cthunMode == 6)
+                        taken.emplace_back(pAI->m_cthunX, pAI->m_cthunY);
+    float bestCost = 0.0f;
+    bool found = false;
+    std::string bestName;
+    for (PartyBotSpot const& spot : GetSpots(m_leaderGuid, me->GetMapId()))
+    {
+        if (spot.name.compare(0, 4, "pre_") == 0)
+            continue;
+        std::vector<PartyBotSpotPoint> points = spot.points;
+        if (spot.style != PB_SPOT_SPREAD || points.empty())
+        {
+            PartyBotSpotPoint point;
+            point.x = spot.x;
+            point.y = spot.y;
+            point.z = spot.z;
+            points.assign(1, point);
+        }
+        for (PartyBotSpotPoint const& point : points)
+        {
+            float const dx = point.x - ex, dy = point.y - ey;
+            if (dx * dx + dy * dy > PB_CTHUN_POINT_MAX_YD * PB_CTHUN_POINT_MAX_YD)
+                continue;
+            float off = CthunDeg(CthunNorm(pEye->GetAngle(point.x, point.y) - start));
+            if (off > 180.0f)
+                off = 360.0f - off;
+            if (off < PB_CTHUN_WINDUP_SAFE_DEG || off > PB_CTHUN_WINDUP_MAX_DEG)
+                continue;
+            float cost = me->GetDistance(point.x, point.y, point.z, SizeFactor::None);
+            for (auto const& other : taken)
+                if ((other.first - point.x) * (other.first - point.x) + (other.second - point.y) * (other.second - point.y) < 9.0f)
+                    cost += PB_CTHUN_CROWD_YD;
+            if (!found || cost < bestCost)
+            {
+                found = true;
+                bestCost = cost;
+                x = point.x;
+                y = point.y;
+                z = point.z;
+                bestName = spot.name;
+            }
+        }
+    }
+    if (found)
+    {
+        where = "saved point of spot " + bestName;
+        return;
+    }
+    float const side = CthunNorm(pEye->GetAngle(me) - start) <= M_PI_F ? 1.0f : -1.0f;
+    float const angle = start + side * PB_CTHUN_WINDUP_SAFE_DEG * M_PI_F / 180.0f;
+    float const dist = std::max(PB_CTHUN_FALLBACK_YD, me->GetDistance2d(ex, ey, SizeFactor::None));
+    x = ex + dist * std::cos(angle);
+    y = ey + dist * std::sin(angle);
+    z = me->GetMap()->GetHeight(x, y, ez + 3.0f);
+    if (z <= INVALID_HEIGHT)
+        z = ez;
+    where = "no saved point: same distance, 20 deg round";
+}
+
 bool PartyBotAI::IsCthunInSweep(CthunGlare const& glare, float angle) const
 {
     if (!glare.dir)
         return false;
     float const ahead = CthunDeg(CthunNorm(glare.dir * (angle - glare.facing)));
-    // The beam's line now is not hit again; its next line is 4.5 deg on (+/- 2.5).
-    return ahead >= PB_CTHUN_TICK_DEG - PB_CTHUN_HALF_CONE_DEG - 1.5f && ahead <= glare.reach;
+    // The facing now is the NEXT line hit (one-tick lag, note above), +/- 2.5 deg: a little behind it counts too.
+    return ahead <= glare.reach || ahead >= 360.0f - PB_CTHUN_HALF_CONE_DEG - 1.0f;
 }
 
+// A straight walk (not through the Eye's middle) sees its angle from the Eye change one way only, over the short arc between its
+// ends: safe when no angle of that arc is in the beam's way (1 deg steps). User test 15:09 (Inabedil 15:10:36): the old 1 yd samples
+// skipped 2 yd round the middle, where the walk swept 100 deg of angle in a few steps, through the beam.
 bool PartyBotAI::IsCthunMoveSafe(Creature const* pEye, CthunGlare const& glare, float x, float y) const
 {
-    float const sx = me->GetPositionX(), sy = me->GetPositionY();
-    float const len = std::sqrt((x - sx) * (x - sx) + (y - sy) * (y - sy));
-    uint32 const steps = std::max<uint32>(1, uint32(len));
-    float const ex = pEye->GetPositionX(), ey = pEye->GetPositionY();
+    float const from = pEye->GetAngle(me);
+    float arc = CthunNorm(pEye->GetAngle(x, y) - from);
+    if (arc > M_PI_F)
+        arc -= 2.0f * M_PI_F;
+    uint32 const steps = std::max<uint32>(1, uint32(std::fabs(CthunDeg(arc))));
     for (uint32 i = 0; i <= steps; ++i)
-    {
-        float const px = sx + (x - sx) * i / steps;
-        float const py = sy + (y - sy) * i / steps;
-        // Right at the middle the angle is noise (the beam's 5 deg there are a few inches wide).
-        if ((px - ex) * (px - ex) + (py - ey) * (py - ey) < PB_CTHUN_MIDDLE_YD * PB_CTHUN_MIDDLE_YD)
-            continue;
-        if (IsCthunInSweep(glare, pEye->GetAngle(px, py)))
+        if (IsCthunInSweep(glare, from + arc * i / steps))
             return false;
-    }
     return true;
 }
 
@@ -33031,9 +33186,23 @@ void PartyBotAI::UpdateCthunCast()
     if (!me->IsAlive() || !me->IsInCombat() || !me->IsNonMeleeSpellCasted(false, false, true) || !IsCthunPlan())
         return;
     Creature* pEye = GetCthunEye();
-    CthunGlare glare;
-    if (!pEye || !GetCthunGlare(pEye, glare) || !IsCthunInSweep(glare, pEye->GetAngle(me)))
+    if (!pEye)
         return;
+    float start;
+    if (GetCthunWindup(pEye, start))
+    {
+        float off = CthunDeg(CthunNorm(pEye->GetAngle(me) - start));
+        if (off > 180.0f)
+            off = 360.0f - off;
+        if (off >= PB_CTHUN_WINDUP_DEG)
+            return;
+    }
+    else
+    {
+        CthunGlare glare;
+        if (!GetCthunGlare(pEye, glare) || !IsCthunInSweep(glare, pEye->GetAngle(me)))
+            return;
+    }
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: stops its cast (Dark Glare in the beam's way: it must walk)", me->GetName());
     me->InterruptNonMeleeSpells(false);
 }
@@ -33133,9 +33302,14 @@ bool PartyBotAI::UpdateCthunRush()
     // battle position around C'Thun"): one point at a time (held there, mounted), then on to its own point.
     if (m_cthunViaMode)
     {
+        // A route point not reached in PB_CTHUN_ROUTE_STUCK_MS (blocked) is skipped: on to the next one / its spot.
+        bool const stuck = !m_cthunRoute.empty() && m_cthunRouteMs && WorldTimer::getMSTimeDiff(m_cthunRouteMs, now) > PB_CTHUN_ROUTE_STUCK_MS;
+        if (stuck)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: route point not reached in %u s (%.1f yd away): skips it", me->GetName(),
+                PB_CTHUN_ROUTE_STUCK_MS / 1000, me->GetDistance2d(m_cthunRoute.front().x, m_cthunRoute.front().y, SizeFactor::None));
         if (m_cthunRoute.empty())
             m_cthunViaMode = false;
-        else if (me->GetDistance2d(m_cthunRoute.front().x, m_cthunRoute.front().y, SizeFactor::None) <= 3.0f)
+        else if (stuck || me->GetDistance2d(m_cthunRoute.front().x, m_cthunRoute.front().y, SizeFactor::None) <= 3.0f)
         {
             m_cthunRoute.erase(m_cthunRoute.begin());
             if (m_cthunRoute.empty())
@@ -33145,7 +33319,10 @@ bool PartyBotAI::UpdateCthunRush()
                 GoToRoleSpot();
             }
             else
+            {
+                m_cthunRouteMs = now ? now : 1;
                 OrderHoldSpot(me->GetMapId(), m_cthunRoute.front().x, m_cthunRoute.front().y, m_cthunRoute.front().z);
+            }
         }
         return false;
     }
@@ -33239,15 +33416,25 @@ bool PartyBotAI::UpdateCthunRush()
     m_cthunRushLogged = true;
     float const sx = me->GetPositionX(), sy = me->GetPositionY();
     float const qx = m_holdX, qy = m_holdY;
+    // User test 15:52 (Uw stood 40 s on a pillar base, z 102.3, 'cannot reach spot'): a route point must lie on C'Thun's floor and
+    // in his sight (no pillar between); else it moves in towards him, 3 yd at a time (up to 12 yd), else it is left out.
     auto const pointAt = [this](float x, float y, float zHint, PartyBotSpotPoint& point)
     {
-        float const z = me->GetMap()->GetHeight(x, y, zHint + 10.0f);
-        if (z <= INVALID_HEIGHT)
-            return false;
-        point.x = x;
-        point.y = y;
-        point.z = z;
-        return true;
+        float const dx = PB_CTHUN_X - x, dy = PB_CTHUN_Y - y;
+        float const len = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+        for (float in = 0.0f; in <= 12.0f && in < len; in += 3.0f)
+        {
+            float const px = x + dx / len * in, py = y + dy / len * in;
+            float const z = me->GetMap()->GetHeight(px, py, zHint + 10.0f);
+            if (z <= INVALID_HEIGHT || std::fabs(z - PB_CTHUN_Z) > 1.2f ||
+                !me->GetMap()->isInLineOfSight(px, py, z + 2.0f, PB_CTHUN_X, PB_CTHUN_Y, PB_CTHUN_Z + 2.0f))
+                continue;
+            point.x = px;
+            point.y = py;
+            point.z = z;
+            return true;
+        }
+        return false;
     };
     m_cthunRoute.clear();
     // Its side: left or right of the line from where it waits to C'Thun, by its own point. User 2026-11-26 ("they run through cthun,
@@ -33312,6 +33499,7 @@ bool PartyBotAI::UpdateCthunRush()
         return false;
     }
     m_cthunViaMode = true;
+    m_cthunRouteMs = now ? now : 1;
     OrderHoldSpot(me->GetMapId(), m_cthunRoute.front().x, m_cthunRoute.front().y, m_cthunRoute.front().z);
     return false;
 }
@@ -33331,6 +33519,54 @@ bool PartyBotAI::UpdateCthun()
         return true;
     }
     Creature* pEye = GetCthunEye();
+    auto const walk = [this](float x, float y, float z)
+    {
+        if (me->IsNonMeleeSpellCasted(false, false, true))
+            me->InterruptNonMeleeSpells(false);
+        if (me->GetStandState() != UNIT_STAND_STATE_STAND)
+            me->SetStandState(UNIT_STAND_STATE_STAND);
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+    };
+    // Windup (user test 15:09: every glare killed the 1-3 bots on its start line at the first tick): a bot within
+    // PB_CTHUN_WINDUP_DEG of the start line steps off it (either side; the turn is not known yet). Once the aura lands the sweep
+    // rules below take over (dodge forward if the beam turns its way, else it fights from there until the beam passed its spot).
+    float windupStart;
+    if (pEye && GetCthunWindup(pEye, windupStart))
+    {
+        if (m_cthunMode == 6)
+        {
+            if (me->movespline->Finalized() && me->GetDistance2d(m_cthunX, m_cthunY, SizeFactor::None) > 1.5f)
+                walk(m_cthunX, m_cthunY, m_cthunZ);
+            return true;
+        }
+        float off = CthunDeg(CthunNorm(pEye->GetAngle(me) - windupStart));
+        if (off > 180.0f)
+            off = 360.0f - off;
+        if (m_cthunMode || off >= PB_CTHUN_WINDUP_DEG)
+            return false;
+        m_cthunWasSpot = !GetRoleSpotName().empty() || (m_holdPosition && !m_roleSpotName.empty());
+        m_cthunViaMode = false;
+        m_cthunRoute.clear();
+        float x, y, z;
+        std::string where;
+        FindCthunWindupStep(pEye, windupStart, x, y, z, where);
+        m_cthunMode = 6;
+        m_cthunX = x;
+        m_cthunY = y;
+        m_cthunZ = z;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: ON THE START LINE (%.0f deg off it, %.1f yd from the Eye): steps off to %s "
+            "(%.1f yd)", me->GetName(), off, me->GetDistance2d(pEye->GetPositionX(), pEye->GetPositionY(), SizeFactor::None),
+            where.c_str(), me->GetDistance(x, y, z, SizeFactor::None));
+        OrderHoldSpot(me->GetMapId(), x, y, z);
+        walk(x, y, z);
+        return true;
+    }
+    if (pEye)
+    {
+        m_cthunClawGuid.Clear(); // phase 1: no phase 2 jobs left from an earlier try
+        m_cthunClawStep = false;
+        m_cthunPhase2 = false;
+    }
     CthunGlare glare;
     if (!pEye || !GetCthunGlare(pEye, glare))
     {
@@ -33344,32 +33580,36 @@ bool PartyBotAI::UpdateCthun()
             else
                 SetHoldPosition(false);
         }
+        // Phase 2 (the Eye is dead): the Giant Claw Tentacle jobs.
+        Creature* pBody = GetCthunBody();
+        m_cthunPhase2 = pBody != nullptr;
+        if (pBody)
+            return UpdateCthunClaw(pBody);
         return false;
     }
 
     float const ex = pEye->GetPositionX(), ey = pEye->GetPositionY(), ez = pEye->GetPositionZ();
     float const myAngle = pEye->GetAngle(me);
     bool const inSweep = IsCthunInSweep(glare, myAngle);
+    // User test 15:52 (Uw, on a ride-in route point when the glare came: 'Dark Glare over: follows again', it followed the leader):
+    // a bot with a role spot always goes back to it; the ride-in route ends (its spot is the next place).
     auto const takeOver = [this]()
     {
         if (!m_cthunMode)
-            m_cthunWasSpot = m_holdPosition && !m_roleSpotName.empty();
+        {
+            m_cthunWasSpot = !GetRoleSpotName().empty() || (m_holdPosition && !m_roleSpotName.empty());
+            m_cthunViaMode = false;
+            m_cthunRoute.clear();
+        }
     };
-    auto const walk = [this](float x, float y, float z)
-    {
-        if (me->IsNonMeleeSpellCasted(false, false, true))
-            me->InterruptNonMeleeSpells(false);
-        if (me->GetStandState() != UNIT_STAND_STATE_STAND)
-            me->SetStandState(UNIT_STAND_STATE_STAND);
-        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
-    };
-
 
     // Self-test 12 (23:59:43-46: ~20 bots walked home at the glare's end, straight across, met in the middle, 6 died to the first
     // beam 3 s later): a bot away from its spot goes home as soon as the beam has passed that spot (one by one over the 38 s).
-    // Straight when that walk stays out of the beam's way, else in through the middle and out: the first leg runs along its own line
-    // from the Eye (clear), the second along its spot's line (behind the beam): neither is swept again.
-    if (m_cthunMode == 4)
+    // Straight when that walk stays out of the beam's way, else via a turning point PB_CTHUN_VIA_YD from the Eye in the middle of
+    // the clear arc between its own angle and its spot's (user test 15:09: a turning point ON its spot's line let the first leg
+    // sweep the short way round the middle, through the beam). Each leg sweeps less than 180 deg, all of it clear.
+    // A walk home that finds itself in the beam's way anyway drops to the dodge below (test 15:09, Iqonamegar 15:14:54).
+    if (m_cthunMode == 4 && !inSweep)
     {
         if (me->GetDistance2d(m_cthunX, m_cthunY, SizeFactor::None) <= 1.5f)
         {
@@ -33382,7 +33622,7 @@ bool PartyBotAI::UpdateCthun()
             walk(m_cthunX, m_cthunY, m_cthunZ);
         return true;
     }
-    if (m_cthunMode == 5)
+    if (m_cthunMode == 5 && !inSweep)
         return false; // walks home on a line the beam never reaches again
     if (m_cthunMode >= 2 && m_cthunWasSpot)
     {
@@ -33403,8 +33643,11 @@ bool PartyBotAI::UpdateCthun()
                 if (IsCthunClear(glare, myAngle))
                 {
                     m_cthunMode = 4;
-                    m_cthunX = ex + std::cos(homeAngle);
-                    m_cthunY = ey + std::sin(homeAngle);
+                    float const myAhead = CthunDeg(CthunNorm(glare.dir * (myAngle - glare.facing)));
+                    float const homeAhead = CthunDeg(CthunNorm(glare.dir * (homeAngle - glare.facing)));
+                    float const viaAngle = glare.facing + glare.dir * (myAhead + homeAhead) * 0.5f * M_PI_F / 180.0f;
+                    m_cthunX = ex + PB_CTHUN_VIA_YD * std::cos(viaAngle);
+                    m_cthunY = ey + PB_CTHUN_VIA_YD * std::sin(viaAngle);
                     m_cthunZ = me->GetMap()->GetHeight(m_cthunX, m_cthunY, ez + 3.0f);
                     if (m_cthunZ <= INVALID_HEIGHT)
                         m_cthunZ = ez;
@@ -33465,6 +33708,19 @@ bool PartyBotAI::IsCthunForbidden(Unit const* pTarget) const
 {
     if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() == PB_CTHUN_EYE || m_role == ROLE_HEALER || !IsCthunPlan())
         return false;
+    // Phase 2: in the stomach only the Flesh Tentacles; up there never them.
+    bool const inStomach = IsInCthunStomach();
+    if (pTarget->GetEntry() == PB_CTHUN_FLESH)
+        return !inStomach;
+    if (inStomach)
+        return true;
+    // C'Thun's body: no target in phase 1 (not selectable until the Eye is gone) or under his Carapace (immune); weakened
+    // everyone's, from where it stands (no step-in limit).
+    if (pTarget->GetEntry() == PB_CTHUN_BODY)
+        return pTarget->HasAura(PB_CTHUN_CARAPACE) || pTarget->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+    // A claw tank: only its Giant Claw Tentacle (it stands in its reach, wherever it came up).
+    if (!m_cthunClawGuid.IsEmpty())
+        return pTarget->GetObjectGuid() != m_cthunClawGuid;
     // User 2026-11-26 ("very weird dps pauses"; fight 13:06: melee switched Eye -> Claw Tentacle -> Eye every few seconds and could
     // not reach it from their spot; hunters picked tentacles inside their 8 yd dead zone): a tentacle a melee bot or tank cannot
     // reach from its spot (step-in PB_CTHUN_STEP_IN_YD + both reaches), or one inside a hunter's dead zone, is not its target: it
@@ -33472,7 +33728,8 @@ bool PartyBotAI::IsCthunForbidden(Unit const* pTarget) const
     if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && m_holdPosition)
     {
         float const dx = pTarget->GetPositionX() - m_holdX, dy = pTarget->GetPositionY() - m_holdY;
-        if (std::sqrt(dx * dx + dy * dy) > PB_CTHUN_STEP_IN_YD + pTarget->GetCombatReach() + me->GetCombatReach() + 4.0f / 3.0f)
+        float const stepIn = m_cthunPhase2 ? PB_CTHUN_P2_STEP_IN_YD : PB_CTHUN_STEP_IN_YD;
+        if (std::sqrt(dx * dx + dy * dy) > stepIn + pTarget->GetCombatReach() + me->GetCombatReach() + 4.0f / 3.0f)
             return true;
     }
     if (me->GetClass() == CLASS_HUNTER && me->GetCombatDistance(pTarget) <= 8.0f)
@@ -33485,6 +33742,375 @@ bool PartyBotAI::IsCthunForbidden(Unit const* pTarget) const
     if (m_role == ROLE_RANGE_DPS && me->IsWithinDist(pTarget, PB_CTHUN_RANGED_YD))
         return false;
     return IsCthunInSweep(glare, pEye->GetAngle(pTarget));
+}
+
+// =====================================================================================================================================
+// 39 C'Thun phase 2 (user 2026-11-26 "p2 reached script it now"; try 15:27: at the Eye's death the plan ended ("boss orders reset
+// (Eye of C'Thun is dead), follows"), 39 bots ran to the leader in one bunch, a Giant Eye Tentacle's Eye Beam chained 13 in 4 s, an
+// untanked Giant Claw Tentacle killed 6). Facts (boss_cthun.cpp, instance_temple_of_ahnqiraj.cpp): the Eye's death hands the plan to
+// C'Thun's body (PlayerBotMgr); the body never melees and is immune under Carapace 26156 until both Flesh Tentacles in the stomach
+// are dead (then 45 s weakened). Giant Claw 15728 (first +8 s, every 60 s): comes up on a random player, hits a random player in its
+// melee reach, with nobody there for 5 s it sinks and comes up under another random player. Giant Eye 15334 (first +38 s, every 60 s):
+// Eye Beam every 2.5 s on a random player (chains 10 yd: the raid keeps its 15 yd spots). 8 Eye Tentacles (+38 s, every 30 s) on a
+// fixed 30 yd ring. Every 10 s (first +14.75 s) a random player is grabbed (3.25 s) and ported to the stomach (-8562 2037 -96):
+// Digestive Acid every 5 s; out = stand on areatrigger 4033, 3 s later the punt throws the player up into 4034, which ports him to
+// C'Thun's middle. Bots ignore knockbacks (plan line knockback off) and send no client area triggers on their own: a bot on the exit
+// sends 4033 itself and, when the punt fires, is ported where 4034 ports a player (TeleportPlayerToCThun).
+Creature* PartyBotAI::GetCthunBody() const
+{
+    if (me->GetMapId() != PB_CTHUN_MAP)
+        return nullptr;
+    Creature* pBody = me->FindNearestCreature(PB_CTHUN_BODY, PB_CTHUN_SEARCH, true);
+    if (!pBody || !pBody->IsInCombat() || me->FindNearestCreature(PB_CTHUN_EYE, PB_CTHUN_SEARCH, true))
+        return nullptr;
+    return pBody;
+}
+
+bool PartyBotAI::IsInCthunStomach() const
+{
+    if (me->GetMapId() != PB_CTHUN_MAP || me->GetPositionZ() > PB_CTHUN_STOMACH_Z)
+        return false;
+    float const dx = me->GetPositionX() - PB_CTHUN_STOMACH_X, dy = me->GetPositionY() - PB_CTHUN_STOMACH_Y;
+    return dx * dx + dy * dy < 80.0f * 80.0f;
+}
+
+bool PartyBotAI::UpdateCthunStomach()
+{
+    if (me->GetMapId() != PB_CTHUN_MAP || !me->IsAlive())
+    {
+        m_cthunStomach = 0;
+        return false;
+    }
+    // User 2026-11-26 ("Yes, fix it"; kill 2 at 17:36:37: 4 bots were in the stomach when he died, his death turned the plan off, they
+    // never got out and 'followed' the leader from the stomach into AQ trash: 3 died): a bot in the stomach (or on its way up) always
+    // finishes the exit, plan or not; without the plan (he is dead) it walks straight to the exit and follows the leader once up.
+    bool const plan = IsCthunPlan();
+    if (!plan && !m_cthunStomach && !IsInCthunStomach())
+        return false;
+    // Grabbed: the Mouth Tentacle holds it until the port.
+    if (me->HasAura(PB_CTHUN_MOUTH))
+        return true;
+    uint32 const now = WorldTimer::getMSTime();
+    if (!IsInCthunStomach())
+    {
+        if (m_cthunStomach == 4 && me->GetPositionZ() < 0.0f && WorldTimer::getMSTimeDiff(m_cthunStomachMs, now) < 5000)
+            return true; // the port out is on its way
+        if (m_cthunStomach)
+        {
+            m_cthunStomach = 0;
+            if (plan)
+                GoToCthunReturnPoint("out of the stomach");
+            else
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: out of the stomach (no plan: C'Thun is dead): follows again", me->GetName());
+                OrderFollow();
+            }
+        }
+        return false;
+    }
+    if (m_cthunStomach == 4)
+    {
+        // Still down there 5 s after the port: once more.
+        if (WorldTimer::getMSTimeDiff(m_cthunStomachMs, now) < 5000)
+            return true;
+        m_cthunStomach = 3;
+        m_cthunStomachMs = now - PB_CTHUN_PUNT_MS;
+    }
+    if (!m_cthunStomach)
+    {
+        m_cthunStomach = 1;
+        m_cthunClawGuid.Clear(); // a claw tank grabbed: another tank takes its claw
+        m_cthunClawStep = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: in C'Thun's stomach: fights the Flesh Tentacles", me->GetName());
+    }
+    Creature* pFlesh = me->FindNearestCreature(PB_CTHUN_FLESH, 100.0f, true);
+    SpellAuraHolder const* pAcid = me->GetSpellAuraHolder(PB_CTHUN_ACID);
+    uint32 const acid = pAcid ? pAcid->GetStackAmount() : 0;
+    // User test 15:52 (no Flesh Tentacle died; bots left at 10 stacks with 78-81% health): Digestive Acid hits 150 x stacks every
+    // 5 s and gains a stack each time (log: 1050, 1200, 1350); the walk out + punt take ~2 ticks. Out once its health no longer
+    // covers the next two ticks (+30%), or below PB_CTHUN_STOMACH_HP %, or both Flesh Tentacles dead.
+    float const nextTwo = PB_CTHUN_ACID_TICK * float(2 * acid + 3) * 1.3f;
+    if (m_cthunStomach == 1 && (!plan || !pFlesh || float(me->GetHealth()) < nextTwo || me->GetHealthPercent() < PB_CTHUN_STOMACH_HP))
+    {
+        m_cthunStomach = 2;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: leaves the stomach (%s, %u acid stacks, health %u = %.0f%%): walks to the exit",
+            me->GetName(), !plan ? "no plan: C'Thun is dead" : !pFlesh ? "both Flesh Tentacles dead" :
+            float(me->GetHealth()) < nextTwo ? "acid: next two ticks" : "low health", acid, me->GetHealth(), me->GetHealthPercent());
+    }
+    if (m_cthunStomach == 1)
+    {
+        // Melee and tanks in the tentacle's reach, the others PB_CTHUN_STOMACH_RANGED_YD from it, on the line towards themselves.
+        bool const melee = m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK;
+        // (test 15:52: ranged 20 yd from its middle were inside the hunters' dead zone of its body: 20 yd from its edge)
+        float const want = melee ? std::max(1.0f, pFlesh->GetCombatReach() + me->GetCombatReach()) :
+            pFlesh->GetCombatReach() + me->GetCombatReach() + PB_CTHUN_STOMACH_RANGED_YD;
+        float dx = me->GetPositionX() - pFlesh->GetPositionX(), dy = me->GetPositionY() - pFlesh->GetPositionY();
+        float const len = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+        float const hx = m_holdX - pFlesh->GetPositionX(), hy = m_holdY - pFlesh->GetPositionY();
+        float const holdDist = std::sqrt(hx * hx + hy * hy);
+        if (!m_holdPosition || m_holdZ > PB_CTHUN_STOMACH_Z || std::fabs(holdDist - want) > 2.0f)
+        {
+            float const x = pFlesh->GetPositionX() + dx / len * want, y = pFlesh->GetPositionY() + dy / len * want;
+            float z = me->GetMap()->GetHeight(x, y, me->GetPositionZ() + 3.0f);
+            if (z <= INVALID_HEIGHT)
+                z = me->GetPositionZ();
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        }
+        if (m_role != ROLE_HEALER && me->GetVictim() != pFlesh && IsValidHostileTarget(pFlesh))
+            AttackStart(pFlesh);
+        return false; // fights as usual (targets: the Flesh Tentacles only, IsCthunForbidden)
+    }
+    if (m_cthunStomach == 2)
+    {
+        if (me->GetDistance2d(PB_CTHUN_EXIT_X, PB_CTHUN_EXIT_Y, SizeFactor::None) <= 3.0f)
+        {
+            me->StopMoving();
+            SendAreaTriggerPacket(PB_CTHUN_AT_GROUND);
+            m_cthunStomach = 3;
+            m_cthunStomachMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: on the stomach exit: the punt comes in 3 s", me->GetName());
+            return true;
+        }
+        if (!m_holdPosition || std::fabs(m_holdX - PB_CTHUN_EXIT_X) > 0.5f || std::fabs(m_holdY - PB_CTHUN_EXIT_Y) > 0.5f)
+            OrderHoldSpot(me->GetMapId(), PB_CTHUN_EXIT_X, PB_CTHUN_EXIT_Y, PB_CTHUN_EXIT_Z);
+        if (me->movespline->Finalized())
+        {
+            if (me->IsNonMeleeSpellCasted(false, false, true))
+                me->InterruptNonMeleeSpells(false);
+            me->GetMotionMaster()->MovePoint(0, PB_CTHUN_EXIT_X, PB_CTHUN_EXIT_Y, PB_CTHUN_EXIT_Z,
+                PathMoveFlags(PB_CTHUN_EXIT_X, PB_CTHUN_EXIT_Y, PB_CTHUN_EXIT_Z));
+        }
+        return true;
+    }
+    if (m_cthunStomach == 3)
+    {
+        if (WorldTimer::getMSTimeDiff(m_cthunStomachMs, now) >= PB_CTHUN_PUNT_MS)
+        {
+            float const a = frand(0.0f, 2.0f * M_PI_F);
+            m_cthunStomach = 4;
+            m_cthunStomachMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: thrown out of the stomach: up into C'Thun's middle", me->GetName());
+            me->NearTeleportTo(PB_CTHUN_OUT_X + std::cos(a) * 0.1f, PB_CTHUN_OUT_Y + std::sin(a) * 0.1f, PB_CTHUN_OUT_Z, me->GetOrientation());
+        }
+        return true;
+    }
+    return true;
+}
+
+// Phase 2 walk back (user 2026-11-26 after the kill, "fix both"; kill 16:46 at 13:34: two bots walking back to their own points, one
+// thrown out of the stomach into his middle, passed 2-5 yd from others and one Giant Eye beam chained 4): the nearest free saved point
+// of its role's band round his middle (its own point too), not its own point across the raid. Free = no other living bot within
+// 4 yd of it and none holding it. Melee: the middle and ring 1 (his melee reach); healers up to 46 yd; casters up to
+// PB_CTHUN_CAST_YD, hunters 20 yd to it (in range, out of the dead zone); tanks any.
+void PartyBotAI::GoToCthunReturnPoint(char const* why)
+{
+    float minR = 0.0f, maxR = PB_CTHUN_CAST_YD;
+    if (m_role == ROLE_MELEE_DPS)
+        maxR = PB_CTHUN_MELEE_YD;
+    else if (m_role == ROLE_HEALER)
+        maxR = 46.0f;
+    else if (m_role == ROLE_TANK)
+        maxR = PB_CTHUN_POINT_MAX_YD + 1.0f;
+    else if (me->GetClass() == CLASS_HUNTER)
+        minR = 20.0f;
+    float hx = 0.0f, hy = 0.0f, hz = 0.0f;
+    bool const hasHome = GetCthunHome(hx, hy, hz);
+    std::vector<std::pair<float, float>> taken;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember != me && pMember->IsAlive() && pMember->IsInMap(me))
+                {
+                    taken.emplace_back(pMember->GetPositionX(), pMember->GetPositionY());
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pAI->m_holdPosition)
+                            taken.emplace_back(pAI->m_holdX, pAI->m_holdY);
+                }
+    bool found = false;
+    float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f, bestDist = 0.0f;
+    for (PartyBotSpot const& spot : GetSpots(m_leaderGuid, me->GetMapId()))
+    {
+        if (spot.name.compare(0, 4, "pre_") == 0 || spot.style != PB_SPOT_SPREAD)
+            continue;
+        for (PartyBotSpotPoint const& point : spot.points)
+        {
+            bool const home = hasHome && std::fabs(point.x - hx) < 0.5f && std::fabs(point.y - hy) < 0.5f;
+            float const r = std::sqrt((point.x - PB_CTHUN_X) * (point.x - PB_CTHUN_X) + (point.y - PB_CTHUN_Y) * (point.y - PB_CTHUN_Y));
+            if (!home && (r < minR || r > maxR))
+                continue;
+            bool isTaken = false;
+            for (auto const& other : taken)
+                if ((other.first - point.x) * (other.first - point.x) + (other.second - point.y) * (other.second - point.y) < 16.0f)
+                    isTaken = true;
+            if (isTaken)
+                continue;
+            float const dist = me->GetDistance(point.x, point.y, point.z, SizeFactor::None);
+            if (!found || dist < bestDist)
+            {
+                found = true;
+                bestDist = dist;
+                bestX = point.x;
+                bestY = point.y;
+                bestZ = point.z;
+            }
+        }
+    }
+    if (!found || (hasHome && std::fabs(bestX - hx) < 0.5f && std::fabs(bestY - hy) < 0.5f))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: %s: back to its own spot%s", me->GetName(), why, found ? "" : " (no free point)");
+        GoToRoleSpot();
+        return;
+    }
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: %s: to the nearest free saved point (%.1f yd, %.0f yd from his middle)",
+        me->GetName(), why, bestDist, std::sqrt((bestX - PB_CTHUN_X) * (bestX - PB_CTHUN_X) + (bestY - PB_CTHUN_Y) * (bestY - PB_CTHUN_Y)));
+    OrderHoldSpot(me->GetMapId(), bestX, bestY, bestZ);
+    me->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, PathMoveFlags(bestX, bestY, bestZ));
+}
+
+Unit* PartyBotAI::GetCthunClawFor(Creature const* pBody) const
+{
+    std::list<Creature*> found;
+    pBody->GetCreatureListWithEntryInGrid(found, PB_CTHUN_GIANT_CLAW, 200.0f);
+    std::vector<Creature*> claws;
+    for (Creature* pClaw : found)
+        if (pClaw->IsAlive() && pClaw->GetPositionZ() > PB_CTHUN_STOMACH_Z)
+            claws.push_back(pClaw);
+    if (claws.empty())
+        return nullptr;
+    std::sort(claws.begin(), claws.end(), [](Creature const* a, Creature const* b) { return a->GetObjectGuid() < b->GetObjectGuid(); });
+    // Tanks by spot: mt, ot1 .. ot4 (others last, by guid); the n-th living tank up there takes the n-th claw.
+    static char const* const order[] = { "mt", "ot1", "ot2", "ot3", "ot4" };
+    std::vector<std::pair<uint32, ObjectGuid>> tanks;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    if (pMember->IsAlive() && pAI->m_role == ROLE_TANK && pAI->GetLeaderGuid() == m_leaderGuid && !pAI->IsInCthunStomach())
+                    {
+                        std::string const name = pAI->GetRoleSpotName();
+                        uint32 rank = 5;
+                        for (uint32 i = 0; i < 5; ++i)
+                            if (name == order[i])
+                                rank = i;
+                        tanks.emplace_back(rank, pMember->GetObjectGuid());
+                    }
+    std::sort(tanks.begin(), tanks.end());
+    for (size_t i = 0; i < tanks.size() && i < claws.size(); ++i)
+        if (tanks[i].second == me->GetObjectGuid())
+            return claws[i];
+    return nullptr;
+}
+
+bool PartyBotAI::UpdateCthunClaw(Creature* pBody)
+{
+    if (IsInCthunStomach() || m_cthunStomach)
+        return false;
+    if (m_role == ROLE_TANK)
+    {
+        Unit* pClaw = GetCthunClawFor(pBody);
+        if (!pClaw)
+        {
+            if (!m_cthunClawGuid.IsEmpty())
+            {
+                m_cthunClawGuid.Clear();
+                GoToCthunReturnPoint("its Giant Claw Tentacle is gone");
+            }
+            return false;
+        }
+        // In its reach on the line towards the tank (the claw is rooted; it only moves by sinking and coming up elsewhere).
+        float const want = std::max(1.0f, pClaw->GetCombatReach() + me->GetCombatReach() - 1.0f);
+        float const hx = m_holdX - pClaw->GetPositionX(), hy = m_holdY - pClaw->GetPositionY();
+        if (m_cthunClawGuid != pClaw->GetObjectGuid() || !m_holdPosition || std::sqrt(hx * hx + hy * hy) > want + 2.0f)
+        {
+            float dx = me->GetPositionX() - pClaw->GetPositionX(), dy = me->GetPositionY() - pClaw->GetPositionY();
+            float const len = std::max(0.1f, std::sqrt(dx * dx + dy * dy));
+            float const x = pClaw->GetPositionX() + dx / len * want, y = pClaw->GetPositionY() + dy / len * want;
+            float z = me->GetMap()->GetHeight(x, y, pClaw->GetPositionZ() + 3.0f);
+            if (z <= INVALID_HEIGHT)
+                z = pClaw->GetPositionZ();
+            if (m_cthunClawGuid != pClaw->GetObjectGuid())
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: tanks %s (%.1f yd away)", me->GetName(), GetLogName(pClaw).c_str(),
+                    me->GetDistance(pClaw, SizeFactor::None));
+            m_cthunClawGuid = pClaw->GetObjectGuid();
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        }
+        if (me->GetVictim() != pClaw && IsValidHostileTarget(pClaw))
+            AttackStart(pClaw);
+        return false;
+    }
+    // Anyone else in a tanked claw's melee reach (it came up under it) steps to the nearest free saved point out of that reach: the
+    // claw hits a random player in its reach. Back to its own spot once no tanked claw reaches its spot.
+    Creature* pNear = nullptr;
+    {
+        std::set<ObjectGuid> tanked; // claws a claw tank holds
+        if (Group* pGroup = me->GetGroup())
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        if (pMember->IsAlive() && !pAI->m_cthunClawGuid.IsEmpty())
+                            tanked.insert(pAI->m_cthunClawGuid);
+        std::list<Creature*> found;
+        me->GetCreatureListWithEntryInGrid(found, PB_CTHUN_GIANT_CLAW, 40.0f);
+        for (Creature* pClaw : found)
+            if (pClaw->IsAlive() && tanked.count(pClaw->GetObjectGuid()) &&
+                me->GetDistance(pClaw, SizeFactor::None) <= pClaw->GetCombatReach() + me->GetCombatReach() + 4.0f)
+                pNear = pClaw;
+    }
+    // User test 15:52 (Adoxahiz stepped out and back ~20 times in 7 s: its walk home passed the claw's reach): back only once the claw
+    // it stepped away from is dead or gone.
+    if (m_cthunClawStep)
+    {
+        Creature const* pFrom = m_cthunClawStepGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(m_cthunClawStepGuid);
+        if (pFrom && pFrom->IsAlive())
+            return false;
+        m_cthunClawStep = false;
+        m_cthunClawStepGuid.Clear();
+        GoToCthunReturnPoint("the Giant Claw Tentacle it stepped away from is gone");
+        return false;
+    }
+    if (!pNear)
+        return false;
+    float const reach = pNear->GetCombatReach() + me->GetCombatReach() + 4.0f;
+    float bestX = 0.0f, bestY = 0.0f, bestZ = 0.0f, bestDist = 0.0f;
+    bool found = false;
+    for (PartyBotSpot const& spot : GetSpots(m_leaderGuid, me->GetMapId()))
+    {
+        if (spot.name.compare(0, 4, "pre_") == 0 || spot.style != PB_SPOT_SPREAD)
+            continue;
+        for (PartyBotSpotPoint const& point : spot.points)
+        {
+            if (pNear->GetDistance(point.x, point.y, point.z, SizeFactor::None) <= reach + 3.0f)
+                continue;
+            bool taken = false;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !taken; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (pMember != me && pMember->IsAlive() && pMember->GetDistance(point.x, point.y, point.z, SizeFactor::None) < 5.0f)
+                            taken = true;
+            if (taken)
+                continue;
+            float const dist = me->GetDistance(point.x, point.y, point.z, SizeFactor::None);
+            if (!found || dist < bestDist)
+            {
+                found = true;
+                bestDist = dist;
+                bestX = point.x;
+                bestY = point.y;
+                bestZ = point.z;
+            }
+        }
+    }
+    if (!found)
+        return false;
+    m_cthunClawStep = true;
+    m_cthunClawStepGuid = pNear->GetObjectGuid();
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: in reach of tanked %s: steps to a free saved point (%.1f yd)", me->GetName(),
+        GetLogName(pNear).c_str(), bestDist);
+    OrderHoldSpot(me->GetMapId(), bestX, bestY, bestZ);
+    me->GetMotionMaster()->MovePoint(0, bestX, bestY, bestZ, PathMoveFlags(bestX, bestY, bestZ));
+    return false;
 }
 
 // AQ40 (user 2026-11-25 21:1x: "get them scarab mounts", "now"): in Ahn'Qiraj a bot that walks to its spot (a held place
@@ -33565,22 +34191,65 @@ uint32 PartyBotAI::GetCthunRingIndex(PartyBotSpot const& spot, std::vector<uint3
     // inner points, ranged the next, healers the outer ones (each by guid).
     if (!pWait || pWait->style != PB_SPOT_SPREAD || pWait->points.empty())
     {
-        std::vector<std::pair<uint32, uint32>> ranked; // role rank, guid
+        // History: hunters out of the Eye's dead zone (13:1x), melee first in his melee reach (13:2x), hunters in range (15:52).
+        // User 2026-11-26 after the kill ("fix both"; kill 16:46: melee on ring 1 hurt 77 s with the nearest healer 45 yd away, healers
+        // stood on rings 3-4; casters on the 45 yd points cast 0 spells at the Eye, 40 yd ones 75): points by role band, each group by
+        // guid: melee nearest (middle, ring 1), casters the farthest points within PB_CTHUN_CAST_YD (the 40 yd ring), hunters the next
+        // farthest within it (30 yd), healers nearest of the rest (ring 2 + 3 outer: every point 2+ healers within 38 yd, tanks' 1),
+        // tanks the rest (the Eye is untankable; the main tank first).
+        std::vector<std::pair<uint32, uint32>> groups[5]; // melee, casters, hunters, healers, tanks: (sort key, guid)
         if (Group* pGroup = me->GetGroup())
             for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
                 if (Player* pMember = itr->getSource())
                     if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
                         if (std::find(order.begin(), order.end(), pMember->GetGUIDLow()) != order.end())
-                            // User 2026-11-26 (hunters 19 yd from the Eye's middle = inside their dead zone of his huge body):
-                            // hunters take the outer points with the healers.
-                            // User 2026-11-26 13:2x ("so many bots just idling"; fight 13:19: the 7 points in the Eye's melee reach
-                            // went to tanks by guid, 4 melee stood 19-22 yd out and hit nothing): melee damage dealers first, then tanks.
-                            ranked.emplace_back(pAI->GetRole() == ROLE_MELEE_DPS ? 0u : pAI->GetRole() == ROLE_TANK ? 1u :
-                                pAI->GetRole() == ROLE_RANGE_DPS && pMember->GetClass() != CLASS_HUNTER ? 2u : 3u, pMember->GetGUIDLow());
-        std::sort(ranked.begin(), ranked.end());
-        for (uint32 rank = 0; rank < ranked.size(); ++rank)
-            if (ranked[rank].second == order[index])
-                return rank < spot.points.size() ? rank : index;
+                        {
+                            uint32 const g = pAI->GetRole() == ROLE_MELEE_DPS ? 0 : pAI->GetRole() == ROLE_HEALER ? 3 :
+                                pAI->GetRole() == ROLE_TANK ? 4 : pMember->GetClass() == CLASS_HUNTER ? 2 : 1;
+                            groups[g].emplace_back(g == 4 && pAI->GetRoleSpotName() == "mt" ? 0u : 1u, pMember->GetGUIDLow());
+                        }
+        std::vector<bool> used(spot.points.size(), false);
+        auto const radius = [&spot](size_t i)
+        {
+            float const dx = spot.points[i].x - PB_CTHUN_X, dy = spot.points[i].y - PB_CTHUN_Y;
+            return std::sqrt(dx * dx + dy * dy);
+        };
+        // n points: within maxR (farthest first when farFirst) as long as there are any, then the nearest left.
+        auto const take = [&](size_t n, float maxR, bool farFirst)
+        {
+            std::vector<size_t> picked;
+            for (int pass = 0; pass < 2 && picked.size() < n; ++pass)
+            {
+                std::vector<size_t> cand;
+                for (size_t i = 0; i < spot.points.size(); ++i)
+                    if (!used[i] && (pass == 1 || radius(i) <= maxR))
+                        cand.push_back(i);
+                bool const farNow = farFirst && pass == 0;
+                std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b)
+                {
+                    float const ra = radius(a), rb = radius(b);
+                    return ra != rb ? (farNow ? ra > rb : ra < rb) : a < b;
+                });
+                for (size_t i : cand)
+                {
+                    if (picked.size() >= n)
+                        break;
+                    used[i] = true;
+                    picked.push_back(i);
+                }
+            }
+            return picked;
+        };
+        float const bandR[5] = { 1000.0f, PB_CTHUN_CAST_YD, PB_CTHUN_CAST_YD, 1000.0f, 1000.0f };
+        bool const bandFar[5] = { false, true, true, false, false };
+        for (uint32 g = 0; g < 5; ++g)
+        {
+            std::sort(groups[g].begin(), groups[g].end());
+            std::vector<size_t> const picked = take(groups[g].size(), bandR[g], bandFar[g]);
+            for (size_t k = 0; k < picked.size(); ++k)
+                if (groups[g][k].second == order[index])
+                    return uint32(picked[k]);
+        }
         return index;
     }
     // The wait order is GetOwnSpotPoint's own for the prepare spot: every bot of the leader waiting there, by guid.

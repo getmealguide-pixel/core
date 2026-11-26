@@ -5333,6 +5333,16 @@ static void UpdateBossProfiles(uint32 diff)
                         break;
                     }
                 }
+            // 39 C'Thun (user 2026-11-26 "p2 reached script it now"; try 15:27: the Eye's death ended the plan, every bot followed the
+            // leader in one bunch): the Eye's death is phase 2, not the kill: the plan follows C'Thun's body (the fight ends with him).
+            if (!state.bossGuid.IsEmpty() && pBoss && !pBoss->IsAlive() && pBoss->GetEntry() == 15589 && PartyBotAI::GetBossExtras(leaderGuid).cthun)
+                if (Creature* pBody = pBoss->FindNearestCreature(15727, 300.0f, true))
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: %s is dead: phase 2, the plan follows %s", pLeader->GetName(),
+                        pBoss->GetName(), pBody->GetName());
+                    state.bossGuid = pBody->GetObjectGuid();
+                    pBoss = pBody;
+                }
             // 2026-11-24 Ready: its boss reset despawned the boss (Four Horsemen: all 4) for a respawn on his spawn spot in 1 s; that
             // is no kill and no "boss gone": the plan stays on.
             if (s_readyResetMs.count(leaderGuid))
@@ -5400,6 +5410,9 @@ static void UpdateBossProfiles(uint32 diff)
                     }
                     BossMessage(pLeader, std::string(pBoss->GetName()) + " reset (wipe): boss orders and fight switches cleared, " +
                         std::to_string(count) + " bot(s) follow you. Plan " + state.name + " stays on (phase Prepare) for the next try.");
+                    // 39 C'Thun: a phase 2 wipe: the next try starts with the Eye again (taken by its entry once it is back).
+                    if (pBoss->GetEntry() == 15727 && PartyBotAI::GetBossExtras(leaderGuid).cthun)
+                        state.bossGuid.Clear();
                 }
             }
             if (pBoss && state.fought)

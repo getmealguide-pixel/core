@@ -52,6 +52,7 @@ enum PartyBotBlock : uint8
     PB_BLOCK_THAD_HOLD,    // 38: Thaddius: its add at the hold %, the other add not yet
     PB_BLOCK_CTHUN_GLARE,  // 39: C'Thun: walks out of the Dark Glare's way
     PB_BLOCK_CTHUN_RUSH,   // 39: C'Thun: waits its turn in the staggered rush
+    PB_BLOCK_CTHUN_STOMACH, // 39: C'Thun phase 2: grabbed by the Mouth Tentacle / walks to the stomach exit / thrown out
     PB_BLOCK_COUNT
 };
 
@@ -1447,14 +1448,32 @@ public:
     };
     Creature* GetCthunEye() const;                // the Eye of C'Thun in combat, else nullptr
     bool GetCthunGlare(Creature const* pEye, CthunGlare& glare) const;
+    bool GetCthunWindup(Creature const* pEye, float& start) const;   // Rotate Trigger windup: true + the real start line
+    void FindCthunWindupStep(Creature const* pEye, float start, float& x, float& y, float& z, std::string& where) const;
     bool IsCthunInSweep(CthunGlare const& glare, float angle) const; // angle (from the Eye) the beam still reaches
     bool IsCthunMoveSafe(Creature const* pEye, CthunGlare const& glare, float x, float y) const; // straight walk from here
     bool FindCthunDodge(Creature const* pEye, CthunGlare const& glare, float& x, float& y, float& z, std::string& where) const;
     bool IsCthunClear(CthunGlare const& glare, float angle) const; // angle the beam never reaches again (past its end or behind it)
     bool GetCthunHome(float& x, float& y, float& z) const;         // its own point of its role spot
     bool IsOnCthunWait() const;                                    // holds the raid wait spot pre_cthun
+    // 39 C'Thun phase 2 (user 2026-11-26 "p2 reached, script it"): the Eye is dead, C'Thun's body fights.
+    Creature* GetCthunBody() const;               // phase 2: C'Thun's body in combat with the Eye dead or gone, else nullptr
+    bool IsInCthunStomach() const;                // in C'Thun's stomach (map 531, below z -50)
+    bool UpdateCthunStomach();                    // every tick: grabbed / in the stomach / thrown out; true = tick used
+    bool UpdateCthunClaw(Creature* pBody);        // phase 2: claw tank job, step out of a tanked claw's reach; true = tick used
+    Unit* GetCthunClawFor(Creature const* pBody) const; // the Giant Claw Tentacle this tank holds (tanks by spot mt, ot1..ot4)
+    void GoToCthunReturnPoint(char const* why);   // phase 2 walk back: nearest free saved point of its role's band
+    uint8 m_cthunStomach = 0;                     // 0 none, 1 fights in the stomach, 2 walks to the exit, 3 on the exit (punt),
+                                                  // 4 thrown out (waits to land up there)
+    uint32 m_cthunStomachMs = 0;                  // when the punt was triggered / the bot was thrown out
+    ObjectGuid m_cthunClawGuid;                   // the Giant Claw Tentacle it tanks (phase 2 claw job)
+    bool m_cthunClawStep = false;                 // stepped out of a tanked claw's reach (back to its spot once it is gone)
+    ObjectGuid m_cthunClawStepGuid;               // .. the claw it stepped away from
+    uint32 m_cthunRouteMs = 0;                    // ride in: when its current route point was ordered (stuck guard)
+    bool m_cthunPhase2 = false;                   // C'Thun's body fights, the Eye is dead (set by UpdateCthun)
     uint8 m_cthunMode = 0;                        // 0 none, 2 dodge walk, 3 holds a safe place, 4 home via the
-                                                  // middle (first leg), 5 walks home (the beam has passed its spot)
+                                                  // middle (first leg), 5 walks home (the beam has passed its spot),
+                                                  // 6 windup: steps off the start line
     float m_cthunX = 0.0f, m_cthunY = 0.0f, m_cthunZ = 0.0f; // its glare place (walk-in / dodge / hold)
     bool m_cthunRushLogged = false;               // surge: it has ridden in this fight (or needed no ride)
     bool m_cthunShortStopLogged = false;          // pre-pull: stopped short of C'Thun's sight (logged once per wait)
