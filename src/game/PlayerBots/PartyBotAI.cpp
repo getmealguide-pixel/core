@@ -250,6 +250,16 @@ enum PartyBotSpells
 #define PB_MELEE_STEP_IN_MARGIN 1.5f // 23a: a melee stepping in from its spot stops this far inside its reach
 #define PB_MELEE_LEASH 15.0f         // 20b: melee on its role spot steps out for a target this close to the spot
 #define PB_CTHUN_P2_MELEE_LEASH 24.0f // 39 C'Thun phase 2: melee reach the 30 yd ring of Eye Tentacles (no glare in phase 2)
+// 40 Noth (boss_noth.cpp, DB 2026-11-26): creature, auras and adds; his room is ~85 x 80 yd (add points 2642-2727, -3534..-3456).
+#define PB_NOTH_ENTRY 15954
+#define PB_NOTH_IMMUNE_ALL 29230          // on the balcony (with 0 damage taken in the script)
+#define PB_NOTH_CURSE 29213               // Curse of the Plaguebringer: 10 s, then Wrath 29214 on the carrier (35 yd)
+#define PB_NOTH_WRATH 29214
+#define PB_NOTH_CRIPPLE 29212             // blink: everyone within 20 yd of where he stood (magic)
+#define PB_NOTH_SEARCH 120.0f             // his leash (HandleEvadeOutOfHome)
+#define PB_NOTH_BALCONY_MELEE_LEASH 60.0f // he is on the balcony: melee reach the adds anywhere in the room from their spot
+#define PB_MAEX_WEB_WRAP 16486            // 41 Maexxna: the wrap a stunned player sits in (passive: never in combat)
+#define PB_NOTH_TANK_LEASH 45.0f          // tanks fetch adds this far from their spot (bone pile -> room centre ~38 yd)
 #define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
 #define PB_NEF_MT_FETCH_LEASH 140.0f // sides plan phase 1: a free side tank fetches a drake on the MT (spot mt) this far
 #define PB_NEF_FRONT_HALF (70.0f * M_PI_F / 180.0f)  // fearcast plans: his front (Cleave, Shadow Flame 120 deg + margin)
@@ -2044,6 +2054,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_block = PB_BLOCK_CTHUN_GLARE;
         return;
     }
+    // 40 Noth plan (line noth): curse removal first, also while holding back for threat.
+    if (UpdateNoth())
+        return;
+    // 41 Maexxna plan (line maexxna): Necrotic Poison on a tank cured first (before the healers' emergency heals); [Maex] log lines.
+    if (UpdateMaex())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2829,6 +2845,20 @@ void PartyBotAI::StartPullWait(uint32 duration, bool toRoleSpot, ObjectGuid arme
 void PartyBotAI::StartOnSpotPullWait()
 {
     StartPullWait(PB_ONSPOT_PULL_WAIT_MS, false, ObjectGuid());
+    // 40 Noth (user test 18:55: "raid got into position on go and only raid aggro triggered him"; hunter Xi walked from pre_ranged
+    // to spot ranged at B-Go, inside his ~23 yd patrol aggro, and pulled him 4.6 s later): a non-tank with a prepare spot waits there
+    // like on a hide spot and walks to its fight spot once he is on the MT on spot mt.
+    // 41 Maexxna: the same (everyone but the MT waits on pre_raid).
+    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan()) && !GetPrepareSpotName().empty())
+    {
+        std::string const name = GoToPrepareSpot(); // a move order keeps the wait
+        m_pullWaitOnHide = true;
+        m_pullWaitWalked = true;
+        m_pullWaitUntilMtSpot = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: waits on prepare spot %s until the boss is on the MT on spot mt", me->GetName(),
+            name.c_str());
+        return;
+    }
     bool const healerHides = m_role == ROLE_HEALER && GetBossExtras(m_leaderGuid).leverEntry;
     if (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS || healerHides)
     {
@@ -8011,6 +8041,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 39 C'Thun: in the Dark Glare an enemy in the beam's way (walking to it = into the beam); the Eye itself never.
     if (IsCthunForbidden(pTarget))
         return true;
+    // 41 Maexxna: at <= 34% damage dealers leave her alone until the next Web Spray landed (enrage right after a Spray, not before).
+    if (IsMaexHold(pTarget))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -8449,7 +8482,7 @@ bool PartyBotAI::UpdateTankDuty()
     // 100% of OT3's threat, druid Behot + mage Aluqoho got him and died; user spec 2026-11-22 20:3x: the front tank is the only tank
     // that hits him): Kel'Thuzad phase 2, only the front tank (UpdateKtFrontTank) builds threat on him.
     bool const ktNotFront = IsKtHoldOffBoss();
-    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || !IsKtAddFighting()) && !ktNotFront)
+    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) && !ktNotFront)
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -9004,7 +9037,10 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
     switch (me->GetClass())
     {
         case CLASS_PALADIN: spells = { m_spells.paladin.pCleanse }; break;
-        case CLASS_SHAMAN: spells = { m_spells.shaman.pCureDisease, m_spells.shaman.pCurePoison }; break;
+        case CLASS_SHAMAN: // 41: Cure Disease / Cure Poison exist since 2026-11-26; used on the Maexxna plan only (MayShamanCure)
+            if (MayShamanCure())
+                spells = { m_spells.shaman.pCureDisease, m_spells.shaman.pCurePoison };
+            break;
         case CLASS_MAGE: spells = { m_spells.mage.pRemoveLesserCurse }; break;
         case CLASS_PRIEST: spells = { m_spells.priest.pDispelMagic, m_spells.priest.pAbolishDisease }; break;
         case CLASS_DRUID: spells = { m_spells.druid.pRemoveCurse,
@@ -9036,8 +9072,8 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             // nodispel: a member whose only removable harmful auras are listed there is skipped.
             if (!extras.noDispelAuras.empty() && !HasDispellableAuraBesides(pMember, mask, extras.noDispelAuras))
                 continue;
-            if (extras.sapph && IsSapphDispelClaimed(pMember->GetObjectGuid(), me->GetObjectGuid()))
-                continue; // 34: another decurser has it
+            if ((extras.sapph || extras.noth) && IsSapphDispelClaimed(pMember->GetObjectGuid(), me->GetObjectGuid()))
+                continue; // 34: another decurser has it (40 Noth: same claim, up to 20 curses at once)
             // 34 (brief C11.1 "the nearest"): among equal scores the nearer member wins (score below + closeness bonus).
             int32 count = 0, removable = -1;
             for (size_t i = 0; i < extras.dispelOrder.size(); ++i)
@@ -9060,7 +9096,7 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             uint8 const tankSlot = GetSlotOf(GetTankSlots(), pMember);
             int32 const tankBonus = removable >= 0 && tankSlot != PB_TANK_SLOT_NONE ? 10000000 - int32(tankSlot) * 100000 : 0;
             int32 const score = tankBonus + (strictHere ? (strict - removable) * 100000 : 0) + count * 1000 + (removable >= 0 ? 100 - removable : 1) +
-                (extras.sapph ? int32(50.0f - std::min(50.0f, me->GetDistance(pMember))) * 10 : 0);
+                (extras.sapph || extras.noth ? int32(50.0f - std::min(50.0f, me->GetDistance(pMember))) * 10 : 0);
             if (score > bestScore && CanTryToCastSpell(pMember, pSpell))
             {
                 bestScore = score;
@@ -9126,7 +9162,7 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
     }
     if (!pBest || DoCastSpell(pBest, pBestSpell) != SPELL_CAST_OK)
         return false;
-    if (extras.sapph)
+    if (extras.sapph || extras.noth)
         ClaimSapphDispel(pBest->GetObjectGuid(), me->GetObjectGuid());
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Dispel] %s: %s on %s (%s)", me->GetName(), pBestSpell->SpellName[0].c_str(), pBest->GetName(),
         bestWhy.c_str());
@@ -9351,6 +9387,9 @@ bool PartyBotAI::CheckForDispelTargets()
         }
         case CLASS_SHAMAN:
         {
+            // 41: shaman cures (filled since 2026-11-26) only on the Maexxna plan; the finished bosses keep the old behaviour.
+            if (!MayShamanCure())
+                break;
             if (m_spells.shaman.pCureDisease)
             {
                 if (Unit* pFriend = SelectDispelTarget(m_spells.shaman.pCureDisease))
@@ -10282,14 +10321,25 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             if (profile.burstSpells.empty())
                 problem("burst needs the boss spell, e.g. burst 22539");
             // 2026-11-17 (Chromaggus): optional "hot": the pre-heal healers also put a heal over time on the tank.
+            // 41 Maexxna (Web Spray is instant: no cast start to react to): optional "every <first> <every>": the first spell's timer.
             in.clear();
             std::string word;
-            if (in >> word)
+            while (in >> word)
             {
+                uint32 first = 0, every = 0;
                 if (ToLower(word) == "hot")
                     profile.extras.burstHot = true;
+                else if (ToLower(word) == "every" && (in >> first >> every) && every && !profile.burstSpells.empty())
+                {
+                    profile.extras.burstTimerSpell = profile.burstSpells.front();
+                    profile.extras.burstFirst = first;
+                    profile.extras.burstEvery = every;
+                }
                 else
-                    problem("burst: after the spells only hot, e.g. burst 23308 hot");
+                {
+                    problem("burst: after the spells only hot and every <first s> <every s>, e.g. burst 29484 hot every 40 40");
+                    break;
+                }
             }
         }
         else if (key == "hidecast")
@@ -10738,6 +10788,10 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             profile.extras.fhm = true; // 36: Four Horsemen rules (creature, mark and spot names are fixed in the code)
         else if (key == "patchwerk")
             profile.extras.patch = true; // 37: Patchwerk rules (soakers, threat order, spot meleeout; no arguments)
+        else if (key == "noth")
+            profile.extras.noth = true; // 40: Noth rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "maexxna")
+            profile.extras.maex = true; // 41: Maexxna rules (creature, aura and spot names are fixed in the code; no arguments)
         else if (key == "cthun") // 39: C'Thun phase 1 rules; cthun [<run s> <gap yd>] (user 2026-11-26: "a timer i can play with")
         {
             profile.extras.cthun = true;
@@ -11250,6 +11304,13 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   the spot of a dead tank, spot mt too). Off-tanks stay below the MT, melee below the lowest soaker, ranged below the\n"
             "#   tank he attacks. Fewer than 3 soakers or a melee above one: melee wait on spot meleeout until 3 soakers are above them.\n"
             "#   A healjob healer heals the tank on its tank's spot (the backup after a death) and helps the lowest tank above 80%.\n"
+            "# noth: Noth. On the balcony (Immune All) he is ignored: everyone fights the adds, melee reach them in the whole room.\n"
+            "#   Mages + druids remove his curse first (also while holding back). While the MT lives only it builds threat on him\n"
+            "#   (his blinks wipe threat): off-tanks keep to the adds. [Noth] log lines (balcony, blinks, curses, Wrath, Cripple, adds).\n"
+            "# maexxna: Maexxna. Everyone but the MT waits on spot pre_raid (off-tanks too) until she is on the MT on spot mt.\n"
+            "#   Web Wraps (they never fight) are in the kill line: ranged in reach, melee only near their spot. [Maex] log lines.\n"
+            "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
+            "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
             "#   their side, every other class split in half). Before the pull everyone waits on wait_a / wait_b (tanks, melee) or its\n"
             "#   ranged_x / heal_x spot; B-Go: OT1 walks to tank_b, OT2 to tank_a, each taunts its add; OT3 b / OT4 a wait on backup_x and\n"
@@ -11328,6 +11389,8 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             file << ' ' << spell;
         if (profile.extras.burstHot)
             file << " hot";
+        if (profile.extras.burstEvery)
+            file << " every " << profile.extras.burstFirst << ' ' << profile.extras.burstEvery;
         file << '\n';
     }
     // 2026-11-17 Chromaggus lines.
@@ -11509,6 +11572,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "fourhorsemen\n";
     if (ex.patch)
         file << "patchwerk\n";
+    if (ex.noth)
+        file << "noth\n";
+    if (ex.maex)
+        file << "maexxna\n";
     if (ex.cthun)
         file << "cthun " << uint32(ex.cthunRunS) << " " << uint32(ex.cthunGapYd) << "\n";
     if (ex.thadStalagg)
@@ -11831,7 +11898,13 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     bool bestNear = false;
     for (Unit* pUnit : units)
     {
-        if (pUnit->GetTypeId() != TYPEID_UNIT || !pUnit->IsAlive() || !pUnit->IsInCombat())
+        // 41 Maexxna: a Web Wrap 16486 (passive, never fights) counts; melee take only one near their spot (it sits where the
+        // wrapped player stood; a far one would make them stand and shoot).
+        bool const maexWrap = pUnit->GetTypeId() == TYPEID_UNIT && pUnit->GetEntry() == PB_MAEX_WEB_WRAP && IsMaexPlan();
+        if (pUnit->GetTypeId() != TYPEID_UNIT || !pUnit->IsAlive() || (!pUnit->IsInCombat() && !maexWrap))
+            continue;
+        if (maexWrap && m_role == ROLE_MELEE_DPS && m_holdPosition &&
+            pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_MELEE_LEASH)
             continue;
         size_t const rank = std::find(order.begin(), order.end(), pUnit->GetEntry()) - order.begin();
         if (rank >= order.size())
@@ -14908,6 +14981,9 @@ std::string PartyBotAI::GetPrepareSpotName() const
     // it to spot pull).
     if (IsCthunPlan() && FindSpot(spots, "pre_cthun"))
         return "pre_cthun";
+    // 41 Maexxna (aggro 40 yd + sight, script MoveInLineOfSight): everyone but the MT (its pull spot pre_mt) waits on pre_raid.
+    if (IsMaexPlan() && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+        return "pre_raid";
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
         candidates.push_back("pre_" + GetNumberName()); // 28: own prepare spot by role number
@@ -14977,7 +15053,8 @@ void PartyBotAI::LeavePrepareHold(char const* why)
         return;
     // 2026-11-17 (user Chromaggus: "when Chromaggus attacks the MT on spot mt, OT1 walks to the OT1 spot"): on a lever plan an
     // off-tank stays on its prepare (hide) spot; its off-tank wait walks it to its spot then (UpdateOffTankDelay).
-    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && GetBossExtras(m_leaderGuid).leverEntry)
+    // 41 Maexxna: off-tanks wait on pre_raid the same way (her 40 yd aggro covers their spots next to the MT).
+    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan()))
     {
         m_prepareHold = true;
         return;
@@ -15472,6 +15549,13 @@ bool PartyBotAI::IsLeashTargetNear() const
     // melee step out PB_CTHUN_P2_MELEE_LEASH.
     else if (m_role == ROLE_MELEE_DPS && m_cthunPhase2 && IsCthunPlan())
         leash = PB_CTHUN_P2_MELEE_LEASH;
+    // 40 Noth (NOTH_BRIEF: "melee help kill adds"): while he is on the balcony (ignored) melee reach the adds anywhere in the room.
+    else if (m_role == ROLE_MELEE_DPS && IsNothPlan())
+    {
+        Creature const* pNoth = me->FindNearestCreature(PB_NOTH_ENTRY, PB_NOTH_SEARCH, true);
+        if (pNoth && pNoth->HasAura(PB_NOTH_IMMUNE_ALL))
+            leash = PB_NOTH_BALCONY_MELEE_LEASH;
+    }
     // 35 Kel'Thuzad live 14:46 (user: "melee ignore the abomination"; Jar/Og/Oyerit stepped behind abomination #305140 at 17.9 yd,
     // then "16.7 yd from spot, moving there" back to kt_p1): the abomination held on the 11 yd circle stands 14-16 yd from the stack,
     // beyond the 15 yd leash. Phase 1 melee reach a held add up to PB_KT_P1_TANK_REACH from the stack (IsKtForbidden still keeps them
@@ -15479,6 +15563,11 @@ bool PartyBotAI::IsLeashTargetNear() const
     // User 18:1x (weaver pickup after the yell): melee reach a soul weaver an off-tank holds out to 45 yd (= PB_KT_P2_ADD_RADIUS).
     else if (m_role == ROLE_MELEE_DPS && m_ktPhase == 1 && m_ktMidValid && IsKtPlan())
         leash = IsKtPostYell() && pVictim && pVictim->GetEntry() == 16429 ? 45.0f : 24.0f; // 24 = PB_KT_P1_TANK_REACH (KT block below; fix46: back from fix43's 27)
+    // 40 Noth (user test 18:55: "the OT does not grab his skele if it is attacking the raid, he just shoots at it from his spot"):
+    // a Plagued Warrior on the healers in the room centre is ~38 yd from its bone pile, beyond the 20 yd tank leash. Tanks fetch an
+    // enemy up to PB_NOTH_TANK_LEASH from their spot (it follows the tank back to its spot: tank rule above).
+    else if (m_role == ROLE_TANK && IsNothPlan())
+        leash = PB_NOTH_TANK_LEASH;
     // 2026-11-18 15:3x (Nefarian try 3: drakes on the side's raid 20-35 yd from the side tank spot were only shot at, Taunt
     // needs melee reach): phase 1 of a sides plan, a side tank nothing hits fetches its side's add up to PB_NEF_SIDE_TANK_LEASH
     // from its spot (the add then follows it back to the spot). A tank with enemies on it stays (they would follow it).
@@ -15555,7 +15644,7 @@ bool PartyBotAI::UpdateSpotGrab()
         // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
         // ranged). Not while an off-tank still waits its attack delay.
         if (m_otDelayBossGuid.IsEmpty() || m_otAttackFree)
-            if (Unit* pImmune = IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || !IsKtAddFighting()) ? FindTauntImmuneBossFighting() : nullptr)
+            if (Unit* pImmune = IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) ? FindTauntImmuneBossFighting() : nullptr)
                 if (!me->CanReachWithMeleeAutoAttack(pImmune) && !IsNefSpotInReach(pImmune))
                 {
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): runs after taunt-immune %s (on %s, %.1f yd away)",
@@ -18096,7 +18185,9 @@ bool PartyBotAI::UpdateBurstPrep()
     if (!pBoss || !pBoss->IsInCombat())
         return false;
     Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
-    if (!pCast || !IsBossBurstSpell(m_leaderGuid, pCast->m_spellInfo->Id))
+    // 41 Maexxna (burst .. every): an instant burst has no cast start; its timer starts the prep PB_BURST_PREP_MS before it.
+    SpellEntry const* pBurst = pCast && IsBossBurstSpell(m_leaderGuid, pCast->m_spellInfo->Id) ? pCast->m_spellInfo : GetTimedBurstDue(pBoss);
+    if (!pBurst)
         return false;
     Unit* pTank = pBoss->GetVictim();
     if (!pTank || !pTank->IsAlive())
@@ -18110,7 +18201,6 @@ bool PartyBotAI::UpdateBurstPrep()
         m_burstPrepMs = WorldTimer::getMSTime();
         m_burstPotionDone = m_burstCooldownDone = false;
     }
-    SpellEntry const* pBurst = pCast->m_spellInfo;
     // Self-test 15:26: Shadow Flame is SHADOW in the 1.12 spell data (fire only in older builds): the potion follows the school.
     uint32 const schoolMask = pBurst->GetSpellSchoolMask();
     uint32 const potion = (schoolMask & SPELL_SCHOOL_MASK_FIRE) ? PB_ITEM_FIRE_PROTECTION :
@@ -22805,6 +22895,10 @@ bool PartyBotAI::IsPlanIgnored(Unit const* pUnit) const
     // (his body, phase 1) also held him then): weakened (no Carapace of C'Thun 26156, selectable) he is no ignored creature.
     if (m_planCache.cthun && pUnit->GetEntry() == 15727 && !pUnit->HasAura(26156) && !pUnit->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))
         return false;
+    // 40 Noth (boss_noth.cpp TeleportToBalc): on the balcony he has Immune All 29230 and takes no damage: no boss, never attacked
+    // (the MT drops him and takes adds; he is a boss again once the aura is gone, 2 s after he is back down).
+    if (m_planCache.noth && pUnit->GetEntry() == PB_NOTH_ENTRY && pUnit->HasAura(PB_NOTH_IMMUNE_ALL))
+        return true;
     std::vector<uint32> const& ignore = m_planCache.ignoreEntries;
     return !ignore.empty() && std::find(ignore.begin(), ignore.end(), pUnit->GetEntry()) != ignore.end();
 }
@@ -34314,4 +34408,586 @@ uint32 PartyBotAI::GetCthunRingIndex(PartyBotSpot const& spot, std::vector<uint3
         if (outerBots[rank].second == own)
             return rank < outer.size() ? outer[rank].second : index;
     return index;
+}
+
+// ==========================================================================================================================
+// 40 Noth the Plaguebringer (plan line noth; user 2026-11-26, NOTH_BRIEF.md; facts boss_noth.cpp + DB, NAXX_REST_CHECKLIST.md 4).
+// Script: zone combat; curse 29213 (first 8-12 s, then 50-60 s) on the 20 players nearest him, 10 s, not removed -> Wrath 29214
+// (35 yd); blink (first 30-40 s, then 30-40 s): Cripple 29212 within 20 yd, leap, THREAT WIPE, random target; 3 Plagued Warriors
+// 16984 at 10 s then every 30 s; balcony at 90 s (then 110 s, 180 s on the ground) for 70 / 95 / 120 s with Immune All 29230 and
+// Champions 16983, Guardians 16981, Constructs 16982; back down: threat wipe, random target. Taunt immune (immunity_flags 0x2).
+// Bot rules: the balcony is handled by IsPlanIgnored (no boss while Immune All); the MT takes him back after every wipe with the
+// generic boss-owner grab and walks him back to spot mt (tanks walk their enemies back to their spot); damage dealers hold while
+// he is off the MT (threat cap "boss loose"); off-tanks never build threat on him while the MT lives (IsNothMtOnly).
+// ==========================================================================================================================
+#define PB_NOTH_MAP 533
+#define PB_NOTH_BLINK_YD 12.0f        // he moved this far between two log samples (run speed ~12 yd/s, samples <= 1 s): a blink
+#define PB_NOTH_MT_LATE_MS 15000      // the MT still has not got him back this long after a wipe: logged once
+#define PB_NOTH_CURSE_MS 10000        // the curse's duration (spell_template 29213)
+static uint32 const s_nothAdds[4] = { 16984, 16983, 16981, 16982 }; // Plagued Warrior, Champion, Guardian, Construct
+
+bool PartyBotAI::IsNothPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid) || me->GetMapId() != PB_NOTH_MAP)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.noth;
+}
+
+// The MT lives (in the map): only the MT builds threat on Noth. His blinks and his return from the balcony wipe all threat, so
+// backup threat of the off-tanks is gone every 30-40 s anyway; they keep to the adds and their spots. A dead MT: the generic rule.
+bool PartyBotAI::IsNothMtOnly() const
+{
+    if (!IsNothPlan())
+        return false;
+    for (auto const& tank : GetTankSlots())
+        if (tank.second == PB_TANK_SLOT_MT)
+            if (Player const* pMt = ObjectAccessor::FindPlayer(tank.first))
+                return pMt->IsAlive() && pMt->IsInMap(me);
+    return false;
+}
+
+bool PartyBotAI::UpdateNoth()
+{
+    if (!me->IsAlive() || !IsNothPlan())
+        return false;
+    Creature* pNoth = me->FindNearestCreature(PB_NOTH_ENTRY, PB_NOTH_SEARCH, true);
+    if (IsKtLogger()) // the raid's first living bot (lowest guid) writes the raid-wide lines
+        LogNoth(pNoth);
+    if (!pNoth || !pNoth->IsInCombat() || !me->IsInCombat())
+        return false;
+    // Curse of the Plaguebringer: 10 s, then Wrath of the Plaguebringer on the carrier and everyone within 35 yd. Mages and druids
+    // remove it first, also while they hold back for threat (after a blink everyone holds until the MT has him; the threat hold
+    // returns before the class code and its dispels). Druids not while the MT is below 35% (their heal first; as Sapphiron).
+    if ((me->GetClass() != CLASS_MAGE && me->GetClass() != CLASS_DRUID) || me->IsNonMeleeSpellCasted(false, false, true) ||
+        me->GetShapeshiftForm() != FORM_NONE)
+        return false;
+    bool cursed = false, mtLow = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !cursed; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                cursed = pMember->IsAlive() && pMember->IsInMap(me) && pMember->HasAura(PB_NOTH_CURSE) && me->IsWithinDist(pMember, 40.0f);
+    if (!cursed)
+        return false;
+    for (auto const& slot : GetTankSlots())
+        if (slot.second == PB_TANK_SLOT_MT)
+            if (Player const* pMt = ObjectAccessor::FindPlayer(slot.first))
+                mtLow = pMt->IsAlive() && pMt->GetHealthPercent() < 35.0f;
+    if (me->GetClass() == CLASS_DRUID && mtLow)
+        return false;
+    RefreshPlanCache();
+    return CastPlanDispel(m_planCache);
+}
+
+// Raid-wide [Noth] lines for the fight report (brief acceptance: every mechanic visible in the log). One state per Noth; the first
+// living bot writes them (another bot takes over the same state when it dies).
+struct PartyBotNothLog
+{
+    uint32 fightStartMs = 0, phaseStartMs = 0, sampleMs = 0, wipeMs = 0;
+    bool balcony = false, waitMt = false, mtLateLogged = false;
+    uint8 balconies = 0;
+    uint32 blinks = 0, curses = 0, cursesRemoved = 0, wraths = 0, cripples = 0;
+    float x = 0.0f, y = 0.0f;
+    std::string wipeWhy;
+    std::map<ObjectGuid, uint32> cursed;            // member -> when its curse was first seen
+    uint32 roundCount = 0, roundRemoved = 0, roundRanOut = 0, roundMaxMs = 0, roundSumMs = 0;
+    std::set<ObjectGuid> crippled, wrathed;
+    std::map<ObjectGuid, std::pair<uint32, uint32>> adds; // add -> (entry, first seen fighting)
+};
+static std::mutex s_nothLogMutex;
+static std::map<ObjectGuid, PartyBotNothLog> s_nothLog;
+
+void PartyBotAI::LogNoth(Creature* pNoth)
+{
+    uint32 const now = WorldTimer::getMSTime();
+    std::lock_guard<std::mutex> lock(s_nothLogMutex);
+    // Fight over: he died (no living Noth near, the state still open) or he is out of combat (wipe / evade).
+    for (auto itr = s_nothLog.begin(); itr != s_nothLog.end();)
+    {
+        if (pNoth && itr->first == pNoth->GetObjectGuid() && pNoth->IsInCombat())
+        {
+            ++itr;
+            continue;
+        }
+        PartyBotNothLog const& st = itr->second;
+        Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] fight over after %u s: %s. Balconies %u, blinks %u, curses %u (removed %u, ran out "
+            "%u, Wrath on %u), Cripple %u, adds seen %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+            !pOld || !pOld->IsAlive() ? "Noth is dead" : "Noth reset (wipe / evade)", uint32(st.balconies), st.blinks, st.curses,
+            st.cursesRemoved, st.curses - st.cursesRemoved, st.wraths, st.cripples, uint32(st.adds.size()));
+        itr = s_nothLog.erase(itr);
+    }
+    if (!pNoth || !pNoth->IsInCombat())
+        return;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return;
+    PartyBotNothLog& st = s_nothLog[pNoth->GetObjectGuid()];
+    uint32 const fightS = st.fightStartMs ? WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS : 0;
+    Unit const* pVictim = pNoth->GetVictim();
+    char const* const victimName = pVictim ? pVictim->GetName() : "nobody";
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = st.phaseStartMs = now ? now : 1;
+        st.x = pNoth->GetPositionX();
+        st.y = pNoth->GetPositionY();
+        st.sampleMs = st.fightStartMs;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] fight starts, he attacks %s", victimName);
+    }
+
+    // Balcony (Immune All) and back down (both wipe his threat in the script).
+    bool const balcony = pNoth->HasAura(PB_NOTH_IMMUNE_ALL);
+    bool backDown = false;
+    if (balcony != st.balcony)
+    {
+        uint32 const phaseS = WorldTimer::getMSTimeDiff(st.phaseStartMs, now) / IN_MILLISECONDS;
+        st.balcony = balcony;
+        st.phaseStartMs = now ? now : 1;
+        if (balcony)
+        {
+            ++st.balconies;
+            st.waitMt = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: to the balcony (%u), after %u s on the ground; health %.0f%%", fightS,
+                uint32(st.balconies), phaseS, pNoth->GetHealthPercent());
+        }
+        else
+        {
+            backDown = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: back down after %u s on the balcony", fightS, phaseS);
+        }
+    }
+    // Back down = Immune All gone (2 s after the teleport): his threat was wiped, he attacks a random player.
+    // Blink = a jump of PB_NOTH_BLINK_YD+ between two samples on the ground.
+    float const moved = std::sqrt((pNoth->GetPositionX() - st.x) * (pNoth->GetPositionX() - st.x) +
+        (pNoth->GetPositionY() - st.y) * (pNoth->GetPositionY() - st.y));
+    bool const shortSample = WorldTimer::getMSTimeDiff(st.sampleMs, now) <= 1000;
+    if (backDown)
+    {
+        st.waitMt = true;
+        st.mtLateLogged = false;
+        st.wipeMs = now ? now : 1;
+        st.wipeWhy = "back down";
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: threat wiped (back down), he attacks %s", fightS, victimName);
+    }
+    else if (!balcony && shortSample && moved >= PB_NOTH_BLINK_YD && WorldTimer::getMSTimeDiff(st.phaseStartMs, now) > 3000)
+    {
+        ++st.blinks;
+        st.waitMt = true;
+        st.mtLateLogged = false;
+        st.wipeMs = now ? now : 1;
+        st.wipeWhy = "blink";
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: blink %u (%.1f yd), threat wiped, he attacks %s", fightS, st.blinks, moved,
+            victimName);
+    }
+    st.x = pNoth->GetPositionX();
+    st.y = pNoth->GetPositionY();
+    st.sampleMs = now ? now : 1;
+    // The MT has him back (he attacks it in its melee reach).
+    if (st.waitMt && !balcony && pVictim)
+    {
+        bool mtHas = false;
+        for (auto const& slot : GetTankSlots())
+            mtHas = mtHas || (slot.second == PB_TANK_SLOT_MT && slot.first == pVictim->GetObjectGuid());
+        uint32 const since = WorldTimer::getMSTimeDiff(st.wipeMs, now);
+        if (mtHas && pNoth->CanReachWithMeleeAutoAttack(pVictim))
+        {
+            st.waitMt = false;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: the MT %s has him back %.1f s after the %s", fightS, victimName,
+                since / 1000.0f, st.wipeWhy.c_str());
+        }
+        else if (since >= PB_NOTH_MT_LATE_MS && !st.mtLateLogged)
+        {
+            st.mtLateLogged = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: the MT still has not got him %u s after the %s (he attacks %s)", fightS,
+                since / IN_MILLISECONDS, st.wipeWhy.c_str(), victimName);
+        }
+    }
+
+    // Curse round: new carriers, removed in time, ran out (Wrath), died cursed; a summary once no curse is left.
+    uint32 newCurses = 0, newCripples = 0;
+    std::set<ObjectGuid> cursedNow, crippledNow;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || !pMember->IsInMap(me))
+            continue;
+        ObjectGuid const guid = pMember->GetObjectGuid();
+        if (pMember->IsAlive() && pMember->HasAura(PB_NOTH_CURSE))
+        {
+            cursedNow.insert(guid);
+            if (st.cursed.emplace(guid, now).second)
+                ++newCurses;
+        }
+        if (pMember->IsAlive() && pMember->HasAura(PB_NOTH_CRIPPLE))
+        {
+            crippledNow.insert(guid);
+            if (!st.crippled.count(guid))
+                ++newCripples;
+        }
+        if (pMember->HasAura(PB_NOTH_WRATH) && st.wrathed.insert(guid).second)
+        {
+            ++st.wraths;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: Wrath of the Plaguebringer on %s (%.0f%% health)", fightS,
+                pMember->GetName(), pMember->GetHealthPercent());
+        }
+        else if (!pMember->HasAura(PB_NOTH_WRATH))
+            st.wrathed.erase(guid);
+    }
+    if (newCurses)
+    {
+        st.curses += newCurses;
+        st.roundCount += newCurses;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: Curse of the Plaguebringer on %u (%u cursed now)", fightS, newCurses,
+            uint32(cursedNow.size()));
+    }
+    for (auto itr = st.cursed.begin(); itr != st.cursed.end();)
+    {
+        if (cursedNow.count(itr->first))
+        {
+            ++itr;
+            continue;
+        }
+        uint32 const ms = WorldTimer::getMSTimeDiff(itr->second, now);
+        Player const* pMember = ObjectAccessor::FindPlayer(itr->first);
+        char const* const name = pMember ? pMember->GetName() : "?";
+        if (pMember && !pMember->IsAlive())
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: %s died cursed (%.1f s)", fightS, name, ms / 1000.0f);
+        else if (ms >= PB_NOTH_CURSE_MS - 300 || (pMember && pMember->HasAura(PB_NOTH_WRATH)))
+        {
+            ++st.roundRanOut;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: curse RAN OUT on %s (%.1f s, not removed)", fightS, name, ms / 1000.0f);
+        }
+        else
+        {
+            ++st.cursesRemoved;
+            ++st.roundRemoved;
+            st.roundSumMs += ms;
+            st.roundMaxMs = std::max(st.roundMaxMs, ms);
+        }
+        itr = st.cursed.erase(itr);
+    }
+    if (st.cursed.empty() && st.roundCount)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: curse round over: %u cursed, %u removed in time (average %.1f s, slowest %.1f s), "
+            "%u ran out", fightS, st.roundCount, st.roundRemoved, st.roundRemoved ? st.roundSumMs / 1000.0f / st.roundRemoved : 0.0f,
+            st.roundMaxMs / 1000.0f, st.roundRanOut);
+        st.roundCount = st.roundRemoved = st.roundRanOut = st.roundMaxMs = st.roundSumMs = 0;
+    }
+    if (newCripples)
+    {
+        st.cripples += newCripples;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: Cripple on %u (%u crippled now)", fightS, newCripples, uint32(crippledNow.size()));
+    }
+    st.crippled = crippledNow;
+
+    // Adds: each new one fighting (wave lines by kind), each death with its time alive.
+    std::map<uint32, uint32> newByEntry;
+    std::set<ObjectGuid> seenNow;
+    for (uint32 entry : s_nothAdds)
+    {
+        std::list<Creature*> found;
+        me->GetCreatureListWithEntryInGrid(found, entry, PB_NOTH_SEARCH);
+        for (Creature const* pAdd : found)
+            if (pAdd->IsAlive() && pAdd->IsInCombat())
+            {
+                seenNow.insert(pAdd->GetObjectGuid());
+                if (st.adds.emplace(pAdd->GetObjectGuid(), std::make_pair(entry, now)).second)
+                    ++newByEntry[entry];
+            }
+    }
+    for (auto const& wave : newByEntry)
+    {
+        CreatureInfo const* pInfo = sObjectMgr.GetCreatureTemplate(wave.first);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: %u new %s (%s)", fightS, wave.second, pInfo ? pInfo->name.c_str() : "add",
+            balcony ? "he is on the balcony" : "he is on the ground");
+    }
+    for (auto& add : st.adds)
+        if (add.second.second && !seenNow.count(add.first))
+        {
+            CreatureInfo const* pInfo = sObjectMgr.GetCreatureTemplate(add.second.first);
+            Creature const* pAdd = me->GetMap()->GetCreature(add.first);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Noth] +%u s: %s %s after %.0f s", fightS, pInfo ? pInfo->name.c_str() : "add",
+                pAdd && pAdd->IsAlive() ? "left the fight" : "died", WorldTimer::getMSTimeDiff(add.second.second, now) / 1000.0f);
+            add.second.second = 0; // logged (the guid stays: counted once)
+        }
+}
+
+// ==========================================================================================================================
+// 41 Maexxna (plan line maexxna; user 2026-11-26, MAEXXNA_BRIEF.md; facts boss_maexxna.cpp + DB, NAXX_REST_CHECKLIST.md 3).
+// Script: aggro 40 yd + sight; Web Wrap first 20 s then 40 s: 3 players (not the first on her threat list, in her sight) are knocked
+// toward the wall (a bot is not moved), 2 s later Web Wrap 28622 (stun 60 s + 657-843 nature / 2 s), 3 s later a Web Wrap 16486
+// (6,104 hp, passive) on them: killing it frees them. Web Spray 29484 first 40 s then 40 s: everyone within 200 yd stunned 10 s +
+// 1750-2250 nature (not wrapped / petrified players). Poison Shock 28741 every 9-11 s: 120 deg cone 30 yd, 1750-2250 nature.
+// Necrotic Poison 28776 on her target first 15 s then 5-10 s: -90% healing 30 s (poison). Spiderlings first 30 s then 40 s: 10
+// Maexxna Spiderlings 17055 (3,815 hp, Random Aggro every 2 s, Necrotic Poison too). Enrage 28747 below 30%: +100% damage,
+// +50% attack speed. Taunt immune. Bot rules: pre_raid wait (GetPrepareSpotName), Web Wraps in the kill line (GetKillOrderTarget),
+// Web Spray pre-heal by the burst timer (burst 29484 hot every 40 40), pausecall 31 29484 (burn below 30% right after a Spray).
+// ==========================================================================================================================
+#define PB_MAEX_MAP 533
+#define PB_MAEX_ENTRY 15952
+#define PB_MAEX_SEARCH 120.0f
+#define PB_MAEX_WRAP_AURA 28622
+#define PB_MAEX_SPRAY 29484
+#define PB_MAEX_NECROTIC 28776
+#define PB_MAEX_ENRAGE 28747
+#define PB_MAEX_SPIDERLING 17055
+#define PB_BURST_TIMER_GAP_MS 5000       // no bot looked at the boss this long: the next look is a new fight (timer from 0)
+
+bool PartyBotAI::IsMaexPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid) || me->GetMapId() != PB_MAEX_MAP)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.maex;
+}
+
+// Plan line burst <spell> .. every <first> <every> (41 Maexxna Web Spray: instant, no cast start). Per boss: his fight start (first
+// look of any bot after PB_BURST_TIMER_GAP_MS without one) and when the spell last landed (its aura on a group member). Due =
+// the next one within PB_BURST_PREP_MS (or up to 2 s late).
+struct PartyBotBurstTimer
+{
+    uint32 startMs = 0, landedMs = 0, seenMs = 0, loggedDueMs = 0;
+};
+static std::mutex s_burstTimerMutex;
+static std::map<ObjectGuid, PartyBotBurstTimer> s_burstTimer;
+
+SpellEntry const* PartyBotAI::GetTimedBurstDue(Creature* pBoss) const
+{
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    if (!ex.burstEvery || !ex.burstTimerSpell || !pBoss || !pBoss->IsInCombat())
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    bool landedNow = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !landedNow; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                landedNow = pMember->IsInMap(me) && pMember->HasAura(ex.burstTimerSpell);
+    std::lock_guard<std::mutex> lock(s_burstTimerMutex);
+    PartyBotBurstTimer& t = s_burstTimer[pBoss->GetObjectGuid()];
+    if (!t.seenMs || WorldTimer::getMSTimeDiff(t.seenMs, now) > PB_BURST_TIMER_GAP_MS)
+        t = PartyBotBurstTimer{ now, 0, now, 0 };
+    t.seenMs = now;
+    if (landedNow && (!t.landedMs || WorldTimer::getMSTimeDiff(t.landedMs, now) > ex.burstEvery * IN_MILLISECONDS / 2))
+        t.landedMs = now;
+    uint32 const anchor = t.landedMs ? t.landedMs : t.startMs;
+    int32 const untilNext = int32((t.landedMs ? ex.burstEvery : ex.burstFirst) * IN_MILLISECONDS) - int32(WorldTimer::getMSTimeDiff(anchor, now));
+    if (untilNext > int32(PB_BURST_PREP_MS) || untilNext < -2000)
+        return nullptr;
+    SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(ex.burstTimerSpell);
+    if (pSpell && (!t.loggedDueMs || WorldTimer::getMSTimeDiff(t.loggedDueMs, now) > ex.burstEvery * IN_MILLISECONDS / 2))
+    {
+        t.loggedDueMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Burst] %s: %s due in %.1f s (timer): tank cooldowns and pre-heals now", GetLogName(pBoss).c_str(),
+            pSpell->SpellName[0].c_str(), untilNext / 1000.0f);
+    }
+    return pSpell;
+}
+
+// Try 19:43 (kill, all 5 tanks dead): Necrotic Poison stayed 37 s on the MT and 37 s on the next tank: the healers' emergency rule
+// (anyone below 35%: heal first, CheckForDispelTargets) kept the druids healing a tank that takes 10% of every heal, and shamans had
+// no Cure Poison. Druids and shamans now cure it first while a slotted tank in reach has it.
+bool PartyBotAI::UpdateMaex()
+{
+    if (!me->IsAlive() || !IsMaexPlan())
+        return false;
+    Creature* pMaex = me->FindNearestCreature(PB_MAEX_ENTRY, PB_MAEX_SEARCH, true);
+    if (IsKtLogger()) // the raid's first living bot (lowest guid) writes the raid-wide lines
+        LogMaex(pMaex);
+    if (!pMaex || !pMaex->IsInCombat() || !me->IsInCombat() || (me->GetClass() != CLASS_DRUID && me->GetClass() != CLASS_SHAMAN) ||
+        me->IsNonMeleeSpellCasted(false, false, true) || me->GetShapeshiftForm() != FORM_NONE)
+        return false;
+    bool tankPoisoned = false;
+    for (auto const& slot : GetTankSlots())
+        if (Player const* pTank = ObjectAccessor::FindPlayer(slot.first))
+            tankPoisoned = tankPoisoned || (pTank->IsAlive() && pTank->IsInMap(me) && pTank->HasAura(PB_MAEX_NECROTIC) &&
+                me->IsWithinDist(pTank, 40.0f));
+    if (!tankPoisoned)
+        return false;
+    RefreshPlanCache();
+    return CastPlanDispel(m_planCache);
+}
+
+// Try 19:43: pausecall 31 stopped every damage dealer at 31% (10 spiderlings stayed alive into the Spray) and she still enraged 4 s
+// before it (30%: damage over time, tanks). Now only she is left alone, from PB_MAEX_HOLD_PCT, until a Web Spray is on a member
+// (also when one already is: right after a Spray they burn at once), at most PB_MAEX_HOLD_MAX_MS.
+#define PB_MAEX_HOLD_PCT 34.0f
+#define PB_MAEX_HOLD_MAX_MS 45000
+struct PartyBotMaexHold
+{
+    uint32 startMs = 0;
+    bool released = false;
+};
+static std::mutex s_maexLogMutex; // s_maexHold + s_maexLog (LogMaex below)
+static std::map<ObjectGuid, PartyBotMaexHold> s_maexHold; // guarded by s_maexLogMutex (cleared at the fight-over line)
+
+bool PartyBotAI::IsMaexHold(Unit const* pTarget) const
+{
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS) || pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() != PB_MAEX_ENTRY ||
+        !IsMaexPlan() || pTarget->HasAura(PB_MAEX_ENRAGE) || pTarget->GetHealthPercent() > PB_MAEX_HOLD_PCT)
+        return false;
+    bool sprayNow = false;
+    if (Group* pGroup = me->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !sprayNow; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                sprayNow = pMember->IsInMap(me) && pMember->HasAura(PB_MAEX_SPRAY);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    std::lock_guard<std::mutex> lock(s_maexLogMutex);
+    PartyBotMaexHold& hold = s_maexHold[pTarget->GetObjectGuid()];
+    if (hold.released)
+        return false;
+    if (!hold.startMs)
+    {
+        hold.startMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] damage dealers leave her alone at %.0f%% until the next Web Spray (adds still fought)",
+            pTarget->GetHealthPercent());
+    }
+    bool const timeout = WorldTimer::getMSTimeDiff(hold.startMs, now) >= PB_MAEX_HOLD_MAX_MS;
+    if (sprayNow || timeout)
+    {
+        hold.released = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] damage dealers burn her from %.0f%% (%s, held %.1f s)", pTarget->GetHealthPercent(),
+            sprayNow ? "Web Spray landed" : "no Spray in 45 s", WorldTimer::getMSTimeDiff(hold.startMs, now) / 1000.0f);
+        return false;
+    }
+    return true;
+}
+
+// Raid-wide [Maex] lines (brief acceptance: every mechanic visible in the log); Poison Shock hits per player: the fight report.
+struct PartyBotMaexLog
+{
+    uint32 fightStartMs = 0, lastSprayMs = 0, necroticMs = 0;
+    uint32 sprays = 0, wraps = 0, wrapsFreed = 0, wrapDeaths = 0, spiderlings = 0, necroticMaxMs = 0;
+    bool enraged = false;
+    ObjectGuid necroticOn;
+    std::map<ObjectGuid, uint32> wrapped;   // member -> when its wrap was first seen
+    std::set<ObjectGuid> spiders;
+};
+static std::map<ObjectGuid, PartyBotMaexLog> s_maexLog; // guarded by s_maexLogMutex (above IsMaexHold)
+
+void PartyBotAI::LogMaex(Creature* pMaex)
+{
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    std::lock_guard<std::mutex> lock(s_maexLogMutex);
+    for (auto itr = s_maexLog.begin(); itr != s_maexLog.end();)
+    {
+        if (pMaex && itr->first == pMaex->GetObjectGuid() && pMaex->IsInCombat())
+        {
+            ++itr;
+            continue;
+        }
+        PartyBotMaexLog const& st = itr->second;
+        Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] fight over after %u s: %s. Web Sprays %u, Web Wraps %u (freed %u, died wrapped %u), "
+            "spiderlings %u, Necrotic Poison on the MT longest %.1f s, enraged %s", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+            !pOld || !pOld->IsAlive() ? "Maexxna is dead" : "Maexxna reset (wipe / evade)", st.sprays, st.wraps, st.wrapsFreed, st.wrapDeaths,
+            st.spiderlings, st.necroticMaxMs / 1000.0f, st.enraged ? "yes" : "no");
+        s_maexHold.erase(itr->first);
+        itr = s_maexLog.erase(itr);
+    }
+    if (!pMaex || !pMaex->IsInCombat())
+        return;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return;
+    PartyBotMaexLog& st = s_maexLog[pMaex->GetObjectGuid()];
+    Unit const* pVictim = pMaex->GetVictim();
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] fight starts, she attacks %s", pVictim ? pVictim->GetName() : "nobody");
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+
+    // Spiderlings: new ones fighting (one line per wave), how many are alive (for the Spray line).
+    uint32 newSpiders = 0, spidersAlive = 0;
+    std::list<Creature*> spiders;
+    me->GetCreatureListWithEntryInGrid(spiders, PB_MAEX_SPIDERLING, PB_MAEX_SEARCH);
+    for (Creature const* pSpider : spiders)
+        if (pSpider->IsAlive() && pSpider->IsInCombat())
+        {
+            ++spidersAlive;
+            if (st.spiders.insert(pSpider->GetObjectGuid()).second)
+                ++newSpiders;
+        }
+    if (newSpiders)
+    {
+        st.spiderlings += newSpiders;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: %u new spiderlings (%u alive)", fightS, newSpiders, spidersAlive);
+    }
+
+    // Web Spray (stun aura on members), Web Wraps (aura per member), Necrotic Poison on the tank she hits.
+    uint32 stunned = 0;
+    std::set<ObjectGuid> wrappedNow;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+    {
+        Player* pMember = itr->getSource();
+        if (!pMember || !pMember->IsInMap(me))
+            continue;
+        if (pMember->IsAlive() && pMember->HasAura(PB_MAEX_SPRAY))
+            ++stunned;
+        if (pMember->IsAlive() && pMember->HasAura(PB_MAEX_WRAP_AURA))
+        {
+            wrappedNow.insert(pMember->GetObjectGuid());
+            if (st.wrapped.emplace(pMember->GetObjectGuid(), now).second)
+            {
+                ++st.wraps;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: Web Wrap on %s (%.0f%% health)", fightS, pMember->GetName(),
+                    pMember->GetHealthPercent());
+            }
+        }
+    }
+    if (stunned && (!st.lastSprayMs || WorldTimer::getMSTimeDiff(st.lastSprayMs, now) > 20000))
+    {
+        uint32 const expectedS = st.lastSprayMs ? WorldTimer::getMSTimeDiff(st.fightStartMs, st.lastSprayMs) / IN_MILLISECONDS + 40 : 40;
+        st.lastSprayMs = now;
+        ++st.sprays;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: Web Spray %u (script timer: +%u s), %u stunned, %s at %.0f%%, %u spiderlings alive, "
+            "she is at %.0f%%", fightS, st.sprays, expectedS, stunned, pVictim ? pVictim->GetName() : "nobody",
+            pVictim ? pVictim->GetHealthPercent() : 0.0f, spidersAlive, pMaex->GetHealthPercent());
+    }
+    for (auto itr = st.wrapped.begin(); itr != st.wrapped.end();)
+    {
+        if (wrappedNow.count(itr->first))
+        {
+            ++itr;
+            continue;
+        }
+        Player const* pMember = ObjectAccessor::FindPlayer(itr->first);
+        float const s = WorldTimer::getMSTimeDiff(itr->second, now) / 1000.0f;
+        if (pMember && !pMember->IsAlive())
+        {
+            ++st.wrapDeaths;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: %s DIED in the Web Wrap (%.1f s)", fightS, pMember->GetName(), s);
+        }
+        else
+        {
+            ++st.wrapsFreed;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: %s freed from the Web Wrap after %.1f s (%.0f%% health)", fightS,
+                pMember ? pMember->GetName() : "?", s, pMember ? pMember->GetHealthPercent() : 0.0f);
+        }
+        itr = st.wrapped.erase(itr);
+    }
+    bool const necrotic = pVictim && pVictim->IsAlive() && pVictim->HasAura(PB_MAEX_NECROTIC);
+    if (necrotic && (!st.necroticMs || st.necroticOn != pVictim->GetObjectGuid()))
+    {
+        st.necroticMs = now;
+        st.necroticOn = pVictim->GetObjectGuid();
+    }
+    else if (!necrotic && st.necroticMs)
+    {
+        uint32 const ms = WorldTimer::getMSTimeDiff(st.necroticMs, now);
+        st.necroticMaxMs = std::max(st.necroticMaxMs, ms);
+        Player const* pOn = ObjectAccessor::FindPlayer(st.necroticOn);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: Necrotic Poison off %s after %.1f s%s", fightS, pOn ? pOn->GetName() : "?",
+            ms / 1000.0f, ms >= 29500 ? " (RAN ITS 30 s, not removed)" : "");
+        st.necroticMs = 0;
+    }
+    if (!st.enraged && pMaex->HasAura(PB_MAEX_ENRAGE))
+    {
+        st.enraged = true;
+        uint32 const sinceSpray = st.lastSprayMs ? WorldTimer::getMSTimeDiff(st.lastSprayMs, now) / IN_MILLISECONDS : fightS;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: ENRAGED at %.0f%%, %u s after the last Web Spray (next in ~%d s)", fightS,
+            pMaex->GetHealthPercent(), sinceSpray, 40 - int32(sinceSpray));
+    }
 }

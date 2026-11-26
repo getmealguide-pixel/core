@@ -354,6 +354,10 @@ struct PartyBotPlanExtras
     bool cthun = false;                   // 39 "cthun": C'Thun phase 1 rules (Dark Glare dodge; creature and spell ids fixed in code)
     uint8 cthunRunS = 3;                  // 39 "cthun <run> <gap>": the raid rides in this many seconds after the Eye woke (panel)
     uint8 cthunGapYd = 13;                // .. this many yards between riders of one side (0 = all at once)
+    bool noth = false;                    // 40 "noth": Noth rules (balcony ignore, decurse first, off-tanks on adds, [Noth] log)
+    bool maex = false;                    // 41 "maexxna": Maexxna rules (pre_raid wait, Web Wraps in the kill line, [Maex] log)
+    uint32 burstTimerSpell = 0;           // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
+    uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
 
 struct PartyBotBossProfile
@@ -1109,6 +1113,20 @@ public:
     bool IsCthunForbidden(Unit const* pTarget) const;    // in the glare: an enemy standing in the beam's way (not the Eye)
     // Ring point of a spread spot by the angle of the bot's pre_cthun wait point (order = the group's bots by guid, index = its own).
     uint32 GetCthunRingIndex(PartyBotSpot const& spot, std::vector<uint32> const& order, uint32 index) const;
+    // 40 Noth (plan line noth, user 2026-11-26 NOTH_BRIEF.md): balcony = ignored (IsPlanIgnored), decursers remove the curse
+    // first (also while holding back), off-tanks never build threat on him while the MT lives (his blinks wipe it).
+    bool IsNothPlan() const;
+    bool UpdateNoth();                                   // true = tick used (a curse removed)
+    bool IsNothMtOnly() const;                           // the MT lives: only it builds threat on Noth (blinks wipe threat)
+    void LogNoth(Creature* pNoth);                       // raid-wide [Noth] lines (first living bot)
+    // 41 Maexxna (plan line maexxna, user 2026-11-26 MAEXXNA_BRIEF.md): everyone but the MT waits on pre_raid, Web Wraps are in
+    // the kill line although they never fight, [Maex] log lines; Web Spray pre-heal by the burst timer (burst .. every).
+    bool IsMaexPlan() const;
+    bool UpdateMaex();                                   // Necrotic Poison on a tank cured first; the [Maex] log (first living bot)
+    bool MayShamanCure() const { return IsMaexPlan(); }  // shaman Cure Poison / Cure Disease (new 2026-11-26): Maexxna plan only
+    bool IsMaexHold(Unit const* pTarget) const;          // damage dealers leave her alone at <= 34% until the next Web Spray
+    void LogMaex(Creature* pMaex);
+    SpellEntry const* GetTimedBurstDue(Creature* pBoss) const; // burst .. every: the timed burst due within PB_BURST_PREP_MS
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending

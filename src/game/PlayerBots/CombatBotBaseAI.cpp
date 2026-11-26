@@ -416,6 +416,18 @@ void CombatBotBaseAI::PopulateSpellData()
                     if (IsHigherRankSpell(m_spells.shaman.pLightningBolt))
                         m_spells.shaman.pLightningBolt = pSpellEntry;
                 }
+                // 2026-11-26 (Maexxna try 19:43: 6 shamans never cured Necrotic Poison): Cure Poison / Cure Disease were never
+                // filled for shamans (pointers declared, no branch). Used on the Maexxna plan only (PartyBotAI::MayShamanCure).
+                else if (pSpellEntry->SpellName[0].find("Cure Poison") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.shaman.pCurePoison))
+                        m_spells.shaman.pCurePoison = pSpellEntry;
+                }
+                else if (pSpellEntry->SpellName[0].find("Cure Disease") != std::string::npos)
+                {
+                    if (IsHigherRankSpell(m_spells.shaman.pCureDisease))
+                        m_spells.shaman.pCureDisease = pSpellEntry;
+                }
                 else if (pSpellEntry->SpellName[0].find("Chain Lightning") != std::string::npos)
                 {
                     if (IsHigherRankSpell(m_spells.shaman.pChainLightning))

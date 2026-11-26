@@ -2547,7 +2547,8 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
         healerDuration = uint32(profile.healWaitSeconds) * IN_MILLISECONDS;
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
-        tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot, leverPull);
+        tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
+        leverPull || (hasProfile && profile.extras.maex)); // 41 Maexxna: off-tanks wait on pre_raid until she is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
