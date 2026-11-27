@@ -299,6 +299,8 @@ struct PartyBotPlanExtras
     uint32 mutationAura = 0;              // "mutation <aura>": never attacked; the fight report lists it as a dispel failure
     std::vector<PartyBotItemCure> cures;  // "cure <item> <aura> .."
     uint8 lowHpPct = 0;                   // "lowhp <pct>": below it every healer heals the boss's target first
+    bool threatTimer = false;             // "threatmode timer" (user 2026-11-27): no threat cap; damage dealers stop dpsStopS s at a mechanic
+    uint8 dpsStopS = 3;                   // "dpsstop <s>": the stop length in threat timer mode
     uint32 dpsDelaySeconds = 0;           // "dpsdelay <s>": damage dealers start <s> after the boss is on the MT (onspot pull)
     std::vector<std::pair<uint32, uint32>> shimmer; // "shimmer <aura> <school> ..": boss aura -> school he is weak to
     bool shimmerOn = true;                // "shimmer off" / panel: damage dealers keep their normal spells
@@ -356,6 +358,8 @@ struct PartyBotPlanExtras
     uint8 cthunGapYd = 13;                // .. this many yards between riders of one side (0 = all at once)
     bool noth = false;                    // 40 "noth": Noth rules (balcony ignore, decurse first, off-tanks on adds, [Noth] log)
     bool maex = false;                    // 41 "maexxna": Maexxna rules (pre_raid wait, Web Wraps in the kill line, [Maex] log)
+    bool gluth = false;                   // 42 "gluth": Gluth rules (chow tanks, Mortal Wound swap, Roar cover, Decimate AoE, [Gluth] log)
+    bool feignTrapOff = false;            // 42 "feigntrap off": hunters' automatic Feign Death + Frost Trap off (user 2026-11-26)
     uint32 burstTimerSpell = 0;           // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -442,6 +446,8 @@ enum PartyBotHealJob : uint8 { PB_HEAL_JOB_NONE, PB_HEAL_JOB_RAID, PB_HEAL_JOB_T
 class Guild; // 38: the header is also read by boss_thaddius.cpp (scripts), where Guild.h is not included
 struct PlayerPremadeSpecTemplate;
 struct PartyBotFightRecord; // 26: one raid fight per leader (PartyBotAI.cpp)
+
+struct PartyBotGluthState; // 42 Gluth raid-wide state (PartyBotAI.cpp)
 
 class PartyBotAI : public CombatBotBaseAI
 {
@@ -1127,6 +1133,23 @@ public:
     bool IsMaexHold(Unit const* pTarget) const;          // damage dealers leave her alone at <= 34% until the next Web Spray
     void LogMaex(Creature* pMaex);
     SpellEntry const* GetTimedBurstDue(Creature* pBoss) const; // burst .. every: the timed burst due within PB_BURST_PREP_MS
+    // 42 Gluth (plan line gluth, user 2026-11-26 GLUTH_BRIEF.md): MT/OT1/OT2 tank him (Mortal Wound swap by threat, he is taunt
+    // immune), OT3+OT4 hold the Zombie Chows on their spots away from him (he eats every chow within 15 yd), only decimated chows
+    // (5%) are killed (ranged kill line, mages Arcane Explosion as they walk past), Berserker Rage + Tremor against his Roar.
+    bool IsGluthPlan() const;
+    bool UpdateGluth();                                  // true = tick used (Berserker Rage, Arcane Explosion / Frost Nova)
+    uint8 GetGluthJob(Unit const* pUnit) const;          // 0 none, 1 Gluth tank (MT/OT1/OT2), 2 chow tank (OT3/OT4; OT2 once both died)
+    bool IsGluthForbidden(Unit const* pTarget) const;    // chows: only chow tanks (decimated: damage dealers); Gluth: not chow tanks
+    bool IsGluthSwapFrom() const;                        // this tank hands him over (Mortal Wound stacks): it stops attacking
+    bool IsGluthSwapTo() const;                          // this tank takes him over: no threat cap
+    Unit* GetGluthHolder() const;                        // the Gluth tank he attacks now (healjob mt)
+    static float GetGluthChowUrgency(Unit const* pUnit, Creature const* pGluth); // decimated chow: walking first, then nearest to him; -1 = not one
+    Creature* FindGluthForKillLine() const;              // Gluth while the gluth plan is on, else nullptr
+    bool HasGluthDecimatedChowNear() const;
+    char const* GetDpsStopReason(Creature const* pBoss) const; // threat timer mode: why damage dealers stop now (nullptr = no stop)
+    bool HoldOffBoss(Creature* pBoss);                   // the threat hold itself: no attacks / casts on him (adds are fought)              // a decimated chow within 40 yd (damage dealers do not bandage)
+    bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
+    void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
     static void StartFhmPull(ObjectGuid leaderGuid);     // B-Go: the 4 corner tanks walk to spot pull, the rest waits
     static void ClearFhmPull(ObjectGuid leaderGuid);     // plan on / Get in position: no B-Go pending
@@ -1431,6 +1454,9 @@ public:
     uint8 m_healJob = PB_HEAL_JOB_NONE;
     ObjectGuid m_healJobBossGuid;
     bool m_aggroRunToMt = false;                  // 23: melee with the boss's aggro runs to spot mt
+    bool m_gluthAeCast = false;                   // 42 Gluth: the mage's own Arcane Explosion on decimated chows (aoe off lets it through)
+    uint8 m_gluthTankSpot = 0;                    // 42 Gluth chow tank: 0 its pile spot (ot3/ot4), 1 spot chowwait
+    ObjectGuid m_gluthFetchGuid;                   // 42 Gluth: the walking chow this chow tank runs to (fetch log once per chow)
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line

@@ -260,6 +260,7 @@ enum PartyBotSpells
 #define PB_NOTH_BALCONY_MELEE_LEASH 60.0f // he is on the balcony: melee reach the adds anywhere in the room from their spot
 #define PB_MAEX_WEB_WRAP 16486            // 41 Maexxna: the wrap a stunned player sits in (passive: never in combat)
 #define PB_NOTH_TANK_LEASH 45.0f          // tanks fetch adds this far from their spot (bone pile -> room centre ~38 yd)
+#define PB_GLUTH_CHOW_TANK_LEASH 70.0f    // 42 Gluth: chow tanks fetch a chow this far from their spot (grates up to ~60 yd away)
 #define PB_TANK_LEASH 20.0f          // 25: a tank on a home spot fights enemies this close to the spot
 #define PB_NEF_MT_FETCH_LEASH 140.0f // sides plan phase 1: a free side tank fetches a drake on the MT (spot mt) this far
 #define PB_NEF_FRONT_HALF (70.0f * M_PI_F / 180.0f)  // fearcast plans: his front (Cleave, Shadow Flame 120 deg + margin)
@@ -751,7 +752,8 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
         // (forced AoE of damage dealers excepted), never pull enemies that are not fighting yet
         // (weak ones excepted). Damage dealers with aoe off cast no damaging area spells.
         bool const dps = m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS;
-        if (dps && GetEffectiveAoEMode() == PB_AOE_OFF && IsDamageAreaSpell(pSpellEntry))
+        // 42 Gluth (try 22:09: 0 Arcane Explosions on 15 decimated chows, this line blocked them): its own call passes.
+        if (dps && GetEffectiveAoEMode() == PB_AOE_OFF && IsDamageAreaSpell(pSpellEntry) && !m_gluthAeCast)
             return false;
         bool const forced = dps && m_aoeMode == PB_AOE_FORCED;
 
@@ -1850,7 +1852,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         if (HasActiveBossProfile(m_leaderGuid))
         {
             RefreshPlanCache();
-            if (m_planCache.fearSpell && me->HasUnitState(UNIT_STATE_FLEEING))
+            // 42 Gluth (user 2026-11-27: "why aren't undeads using their anti fear"; try 11:09: 0 casts, his Roar is instant, no
+            // fearcast line): Undead break his Roar the same way.
+            bool const gluthWill = m_planCache.gluth && me->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN);
+            if ((m_planCache.fearSpell || gluthWill) && me->HasUnitState(UNIT_STATE_FLEEING))
             {
                 if (SpellEntry const* pWill = me->HasSpell(PB_SPELL_WILL_OF_THE_FORSAKEN) ?
                     sSpellMgr.GetSpellEntry(PB_SPELL_WILL_OF_THE_FORSAKEN) : nullptr)
@@ -2059,6 +2064,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     // 41 Maexxna plan (line maexxna): Necrotic Poison on a tank cured first (before the healers' emergency heals); [Maex] log lines.
     if (UpdateMaex())
+        return;
+    // 42 Gluth plan (line gluth): Roar cover (Berserker Rage), mages' Arcane Explosion on decimated chows; [Gluth] log lines.
+    if (UpdateGluth())
         return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
@@ -2849,7 +2857,7 @@ void PartyBotAI::StartOnSpotPullWait()
     // to spot ranged at B-Go, inside his ~23 yd patrol aggro, and pulled him 4.6 s later): a non-tank with a prepare spot waits there
     // like on a hide spot and walks to its fight spot once he is on the MT on spot mt.
     // 41 Maexxna: the same (everyone but the MT waits on pre_raid).
-    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan()) && !GetPrepareSpotName().empty())
+    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan()) && !GetPrepareSpotName().empty())
     {
         std::string const name = GoToPrepareSpot(); // a move order keeps the wait
         m_pullWaitOnHide = true;
@@ -5794,6 +5802,9 @@ bool PartyBotAI::ShouldBandage(char const*& why) const
         default:
             if (healthPct >= PB_BANDAGE_HEALTH_PCT)
                 return false;
+            // 42 Gluth (try 10:23): damage dealers kill the decimated chows first (Arcane Explosion, kill line), bandage afterwards.
+            if ((m_role == ROLE_RANGE_DPS || m_role == ROLE_MELEE_DPS) && HasGluthDecimatedChowNear())
+                return false;
             why = "low health, not attacked";
             return true;
     }
@@ -8044,6 +8055,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 41 Maexxna: at <= 34% damage dealers leave her alone until the next Web Spray landed (enrage right after a Spray, not before).
     if (IsMaexHold(pTarget))
         return true;
+    // 42 Gluth: a chow is the chow tanks' (decimated: the damage dealers'); Gluth is not the chow tanks'.
+    if (IsGluthForbidden(pTarget))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -8114,6 +8128,9 @@ bool PartyBotAI::IsHoldingTank(PartyBotTankSlotMap const& slots, Unit const* pUn
         if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pPlayer->AI()))
             if (GetSlotOf(slots, pUnit) == PB_TANK_SLOT_MT && m_planCache.sidesOn && IsSidePhase() && pAI->m_planSide < 0)
                 return false; // 18:2x: the MT (no side, on spot mt) holds no drakes: side tanks take them off it
+    // 42 Gluth: his tanks hold no chows (a chow near him is eaten): a chow on them is loose for the chow tanks.
+    if (pUnit != me && GetGluthJob(pUnit) == 1)
+        return false;
     return true;
 }
 
@@ -8482,7 +8499,9 @@ bool PartyBotAI::UpdateTankDuty()
     // 100% of OT3's threat, druid Behot + mage Aluqoho got him and died; user spec 2026-11-22 20:3x: the front tank is the only tank
     // that hits him): Kel'Thuzad phase 2, only the front tank (UpdateKtFrontTank) builds threat on him.
     bool const ktNotFront = IsKtHoldOffBoss();
-    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) && !ktNotFront)
+    // 42 Gluth: the chow tanks never build threat on him (their chows would follow them into his 15 yd eating range).
+    if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) && !ktNotFront &&
+        GetGluthJob(me) != 2)
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -10792,6 +10811,32 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             profile.extras.noth = true; // 40: Noth rules (creature, aura and spot names are fixed in the code; no arguments)
         else if (key == "maexxna")
             profile.extras.maex = true; // 41: Maexxna rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "threatmode")
+        {
+            std::string mode;
+            in >> mode;
+            mode = ToLower(mode);
+            if (mode == "timer" || mode == "auto")
+                profile.extras.threatTimer = mode == "timer";
+            else
+                problem("threatmode needs auto or timer");
+        }
+        else if (key == "dpsstop")
+        {
+            int seconds = 0;
+            if (in >> seconds && seconds >= 1 && seconds <= 10)
+                profile.extras.dpsStopS = uint8(seconds);
+            else
+                problem("dpsstop needs 1 to 10 seconds");
+        }
+        else if (key == "gluth")
+            profile.extras.gluth = true; // 42: Gluth rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "feigntrap") // 42: feigntrap off = no automatic Feign Death + Frost Trap of hunters (no line: on)
+        {
+            bool on = true;
+            onOff(in, on, "feigntrap");
+            profile.extras.feignTrapOff = !on;
+        }
         else if (key == "cthun") // 39: C'Thun phase 1 rules; cthun [<run s> <gap yd>] (user 2026-11-26: "a timer i can play with")
         {
             profile.extras.cthun = true;
@@ -11309,6 +11354,14 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   (his blinks wipe threat): off-tanks keep to the adds. [Noth] log lines (balcony, blinks, curses, Wrath, Cripple, adds).\n"
             "# maexxna: Maexxna. Everyone but the MT waits on spot pre_raid (off-tanks too) until she is on the MT on spot mt.\n"
             "#   Web Wraps (they never fight) are in the kill line: ranged in reach, melee only near their spot. [Maex] log lines.\n"
+            "# gluth: Gluth. Everyone but the MT waits on spot pre_raid until he is on the MT on spot mt. MT, OT1, OT2 tank him: his tank\n"
+            "#   hands him over at 3 Mortal Wound stacks (stops attacking until he turns to the Gluth tank with the fewest stacks; the\n"
+            "#   others stay below 90/80% of his tank). OT3 + OT4 hold the Zombie Chows on their spots (he eats chows within 15 yd); only\n"
+            "#   decimated chows (5%) are fought: ranged kill line, mages Arcane Explosion + one Frost Nova as they walk past. One Gluth\n"
+            "#   tank Berserker Rage before each Roar; the MT party's shaman Tremor Totem on spot tremor. [Gluth] log lines.\n"
+            "# threatmode auto|timer: auto = the threat cap line; timer = no threat cap at all: damage dealers only stop dpsstop <s> (1-10,\n"
+            "#   default 3) when a mechanic needs it (Gluth: his tank stops for the Mortal Wound swap; a Roar leaves him off his tanks).\n"
+            "# feigntrap off: hunters do not Feign Death + Frost Trap on their own in this fight (no line: they do, every boss plan).\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -11464,6 +11517,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
     }
     if (ex.lowHpPct)
         file << "lowhp " << uint32(ex.lowHpPct) << '\n';
+    if (ex.threatTimer)
+        file << "threatmode timer\n";
+    if (ex.dpsStopS != 3)
+        file << "dpsstop " << uint32(ex.dpsStopS) << '\n';
     if (!ex.shimmer.empty())
     {
         static char const* const schoolNames[] = { "physical", "holy", "fire", "nature", "frost", "shadow", "arcane" };
@@ -11576,6 +11633,10 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "noth\n";
     if (ex.maex)
         file << "maexxna\n";
+    if (ex.gluth)
+        file << "gluth\n";
+    if (ex.feignTrapOff)
+        file << "feigntrap off\n";
     if (ex.cthun)
         file << "cthun " << uint32(ex.cthunRunS) << " " << uint32(ex.cthunGapYd) << "\n";
     if (ex.thadStalagg)
@@ -11896,6 +11957,7 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
     float bestDist = 0.0f;
     bool bestDone = true;
     bool bestNear = false;
+    Creature const* const pGluthKill = FindGluthForKillLine(); // 42 Gluth: decimated chow urgency (nullptr on other plans)
     for (Unit* pUnit : units)
     {
         // 41 Maexxna: a Web Wrap 16486 (passive, never fights) counts; melee take only one near their spot (it sits where the
@@ -11919,6 +11981,9 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
         // 26 (kill 22:49: melee ran 127-157 s of 344 across the room): melee take kill-order enemies within
         // PB_KILL_MELEE_RANGE before farther ones of any kind; then kind, not yet done, least health, nearest.
         bool const nearUnit = m_role != ROLE_MELEE_DPS || dist <= PB_KILL_MELEE_RANGE;
+        // 42 Gluth (try 23:16, Decimate 2: 11 chows eaten): decimated chows by urgency (walking, nearest to him) before health.
+        float const urgency = GetGluthChowUrgency(pUnit, pGluthKill);
+        float const bestUrgency = pBest ? GetGluthChowUrgency(pBest, pGluthKill) : -1.0f;
         bool better;
         if (!pBest)
             better = true;
@@ -11928,6 +11993,8 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
             better = rank < bestRank;
         else if (done != bestDone)
             better = !done;
+        else if (urgency >= 0.0f && bestUrgency >= 0.0f && std::abs(urgency - bestUrgency) > 2.0f)
+            better = urgency < bestUrgency;
         else if (pUnit->GetHealth() != pBest->GetHealth())
             better = pUnit->GetHealth() < pBest->GetHealth();
         else
@@ -11945,8 +12012,12 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
         return nullptr;
     // Keep the current target when it is of the same kind (no switching between two mages), and (26) any kill-order
     // enemy under PB_KILL_FINISH_PCT health is finished before a higher kind is taken.
+    // 42 Gluth: not on decimated chows - a walking chow nearer to him beats the one it shoots now (a rooted one, or a farther one).
+    float const bestChowUrgency = GetGluthChowUrgency(pBest, pGluthKill);
+    float const victimChowUrgency = GetGluthChowUrgency(me->GetVictim(), pGluthKill);
+    bool const gluthSwitch = bestChowUrgency >= 0.0f && victimChowUrgency >= 0.0f && victimChowUrgency > bestChowUrgency + 5.0f;
     if (Unit* pVictim = me->GetVictim())
-        if (pVictim != pBest && pVictim->IsAlive() && IsValidHostileTarget(pVictim) && !IsForbiddenTarget(pVictim) &&
+        if (pVictim != pBest && !gluthSwitch && pVictim->IsAlive() && IsValidHostileTarget(pVictim) && !IsForbiddenTarget(pVictim) &&
            (pVictim->GetEntry() == pBest->GetEntry() ||
            (pVictim->GetHealthPercent() < PB_KILL_FINISH_PCT &&
             std::find(order.begin(), order.end(), pVictim->GetEntry()) != order.end())))
@@ -14982,7 +15053,12 @@ std::string PartyBotAI::GetPrepareSpotName() const
     if (IsCthunPlan() && FindSpot(spots, "pre_cthun"))
         return "pre_cthun";
     // 41 Maexxna (aggro 40 yd + sight, script MoveInLineOfSight): everyone but the MT (its pull spot pre_mt) waits on pre_raid.
-    if (IsMaexPlan() && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+    // 42 Gluth (tries 21:57, 22:09, 22:41: Get in position pulled him every time: the saved pre_mt lies inside his 49 yd aggro): the
+    // MT waits on its fight spot mt (65 yd from him); B-Go pulls from spot pull.
+    if (IsGluthPlan() && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && FindSpot(spots, "mt"))
+        return "mt";
+    // 42 Gluth (aggro 49 yd, no sight check): the same.
+    if ((IsMaexPlan() || IsGluthPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
@@ -15054,7 +15130,7 @@ void PartyBotAI::LeavePrepareHold(char const* why)
     // 2026-11-17 (user Chromaggus: "when Chromaggus attacks the MT on spot mt, OT1 walks to the OT1 spot"): on a lever plan an
     // off-tank stays on its prepare (hide) spot; its off-tank wait walks it to its spot then (UpdateOffTankDelay).
     // 41 Maexxna: off-tanks wait on pre_raid the same way (her 40 yd aggro covers their spots next to the MT).
-    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan()))
+    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan()))
     {
         m_prepareHold = true;
         return;
@@ -15568,6 +15644,9 @@ bool PartyBotAI::IsLeashTargetNear() const
     // enemy up to PB_NOTH_TANK_LEASH from their spot (it follows the tank back to its spot: tank rule above).
     else if (m_role == ROLE_TANK && IsNothPlan())
         leash = PB_NOTH_TANK_LEASH;
+    // 42 Gluth: a chow tank fetches a chow anywhere in the room (it spawns at one of 3 grates and attacks a random player).
+    else if (m_role == ROLE_TANK && GetGluthJob(me) == 2)
+        leash = PB_GLUTH_CHOW_TANK_LEASH;
     // 2026-11-18 15:3x (Nefarian try 3: drakes on the side's raid 20-35 yd from the side tank spot were only shot at, Taunt
     // needs melee reach): phase 1 of a sides plan, a side tank nothing hits fetches its side's add up to PB_NEF_SIDE_TANK_LEASH
     // from its spot (the add then follows it back to the spot). A tank with enemies on it stays (they would follow it).
@@ -15644,7 +15723,9 @@ bool PartyBotAI::UpdateSpotGrab()
         // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
         // ranged). Not while an off-tank still waits its attack delay.
         if (m_otDelayBossGuid.IsEmpty() || m_otAttackFree)
-            if (Unit* pImmune = IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) ? FindTauntImmuneBossFighting() : nullptr)
+            // 42 Gluth (try 21:57: OT3/OT4 ran after him ~900x each and never took a chow: he is forbidden for them): not the chow tanks.
+            if (Unit* pImmune = IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) &&
+                GetGluthJob(me) != 2 ? FindTauntImmuneBossFighting() : nullptr)
                 if (!me->CanReachWithMeleeAutoAttack(pImmune) && !IsNefSpotInReach(pImmune))
                 {
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): runs after taunt-immune %s (on %s, %.1f yd away)",
@@ -15923,6 +16004,9 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
             FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), m_planSide ? "earthbindb" : "earthbinda");
         if (bindSpot && IsNefEarthbindShaman()) // phase 1 only
             pEarth = nullptr;
+        // 42 Gluth: the Tremor shaman of the MT's party and of each melee party (spot tremor) keeps Tremor Totem against his Roar.
+        else if (m_planCache.gluth && IsNefTremorShaman())
+            pEarth = sSpellMgr.GetSpellEntry(PB_SPELL_TREMOR_TOTEM);
         else if (m_planCache.fearSpell && m_planCache.tremorOn && IsPartyEarthShaman() && !(bindSpot && !m_nefLandMs))
             pEarth = !m_nefLandMs && me->HasSpell(PB_SPELL_EARTHBIND_TOTEM) ? sSpellMgr.GetSpellEntry(PB_SPELL_EARTHBIND_TOTEM) :
                 sSpellMgr.GetSpellEntry(PB_SPELL_TREMOR_TOTEM);
@@ -16038,6 +16122,16 @@ float PartyBotAI::GetBossThreatReference(Creature* pBoss, std::string& refName) 
 {
     PartyBotTankSlotMap const& slots = GetTankSlots();
     Unit const* pHolder = pBoss->GetVictim();
+    // 42 Gluth: his tanks measure against the Gluth tank he hits (they stay below it; the Mortal Wound swap lifts the cap of the
+    // tank that takes over, UpdateThreatCap).
+    if (GetGluthJob(me) == 1 && pHolder && GetGluthJob(pHolder) == 1)
+    {
+        refName = pHolder->GetName();
+        return std::max(1.0f, pBoss->GetThreatManager().getThreat(const_cast<Unit*>(pHolder)));
+    }
+    // 42 Gluth: the "below the Gluth tank with the least threat" reference for damage dealers is REMOVED (try 12:41, user: "stop
+    // using threat logic if it can't be held properly"; a Gluth tank back with 154 threat held every damage dealer at "12182% of
+    // Ucutiyakev (lowest Gluth tank)"; try 11:58: a held tank froze them 2 min). They use the plan's normal cap (toptank) below.
     float backup = 0.0f, anyTank = 0.0f;
     std::string backupName, anyName;
     for (auto const* pRef : pBoss->GetThreatManager().getThreatList())
@@ -16204,8 +16298,10 @@ bool PartyBotAI::UpdateThreatCap()
     uint8 const mySlot = m_role == ROLE_TANK ? GetSlotOf(GetTankSlots(), me) : uint8(PB_TANK_SLOT_NONE);
     // 19:31 (OT1 had 167% of the MT's threat, he stayed on OT1, OT1 never hid and was Time Lapsed): OT1 stays below the MT.
     // 37 Patchwerk (plan approved 2026-11-25): the off-tanks (soakers and the backup) stay below the MT too.
-    bool const cappedTank = m_role == ROLE_TANK && mySlot >= PB_TANK_SLOT_OT1 &&
-        (!GetBossExtras(m_leaderGuid).hideCastSpells.empty() || IsPatchPlan());
+    // 42 Gluth: every Gluth tank (MT too) is capped below the Gluth tank he hits; that tank itself only while it hands him over.
+    bool const gluthTank = m_role == ROLE_TANK && GetGluthJob(me) == 1;
+    bool const cappedTank = m_role == ROLE_TANK && ((mySlot >= PB_TANK_SLOT_OT1 &&
+        (!GetBossExtras(m_leaderGuid).hideCastSpells.empty() || IsPatchPlan())) || gluthTank);
     if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_RANGE_DPS && !cappedTank) || !me->IsInCombat() || mode == PB_THREAT_OFF)
     {
         EndThreatCap("cap off or not fighting");
@@ -16247,15 +16343,47 @@ bool PartyBotAI::UpdateThreatCap()
         EndThreatCap("attack order on the boss");
         return false;
     }
+    // User 2026-11-27 ("stop handling threat, give me a button: threat auto, and threat stop timer whenever a mechanic requires dps to
+    // stop for a moment, in seconds"): plan line threatmode timer = no threat cap for anyone; only the mechanic stops hold.
+    if (GetBossExtras(m_leaderGuid).threatTimer)
+    {
+        char const* why = nullptr;
+        if (m_role == ROLE_TANK && GetGluthJob(me) == 1 && IsGluthSwapFrom())
+            why = "Mortal Wound swap: hands him over";
+        else if (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS)
+            why = GetDpsStopReason(pBoss);
+        if (!why)
+        {
+            EndThreatCap("threat timer mode");
+            return false;
+        }
+        if (!m_threatCapped)
+        {
+            m_threatCapped = true;
+            m_threatCapSince = WorldTimer::getMSTime();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: stops attacking %s (timer mode): %s", me->GetName(), GetLogName(pBoss).c_str(), why);
+        }
+        return HoldOffBoss(pBoss);
+    }
     // 2026-11-18 (user: "OT1 took over after the MT died, went to spot mt and did not attack"; 11:32:19 it held back at 119% of
     // OT4 while he attacked it): a capped tank he attacks with no living MT tanks him at full threat (while the MT lives it stays
     // below it: he goes back to the MT at 110%).
+    // 42 Gluth: the Gluth tank he hits tanks at full threat unless it hands him over (Mortal Wound swap: it stops attacking until he
+    // turned); the tank that takes him over has no cap.
+    bool const gluthHold = gluthTank && IsGluthSwapFrom();
+    // He on someone who is no Gluth tank (Roar, a death): every Gluth tank attacks at full threat to get him back.
+    if (gluthTank && !gluthHold && (pBoss->GetVictim() == me || IsGluthSwapTo() || GetGluthJob(pBoss->GetVictim()) != 1))
+    {
+        EndThreatCap(pBoss->GetVictim() == me ? "it tanks Gluth" : IsGluthSwapTo() ? "it takes Gluth over (Mortal Wound swap)" :
+            "Gluth is off his tanks");
+        return false;
+    }
     bool liveMt = false;
     for (auto const& slot : GetTankSlots())
         if (slot.second == PB_TANK_SLOT_MT)
             if (Unit const* pMt = me->GetMap()->GetUnit(slot.first))
                 liveMt = pMt->IsAlive();
-    if (cappedTank && pBoss->GetVictim() == me && !liveMt)
+    if (cappedTank && !gluthTank && pBoss->GetVictim() == me && !liveMt)
     {
         EndThreatCap("it tanks him");
         return false;
@@ -16362,6 +16490,12 @@ bool PartyBotAI::UpdateThreatCap()
     // cap as everywhere; from 6 s nobody waits for the tank to build threat: no "boss loose" hold, and the room kept for the next
     // big hit is at most PB_KT_CAP_ROOM_SHARE of the tank's threat (test 19:57: a 2000 room on a 1590 tank held a rogue 111 s).
     float room = std::max(PB_THREAT_CAP_HIT, classStep);
+    // 42 Gluth (try 11:58, user: "tanks decided to just stop doing anything ... melee just stood there"): OT2 held at 12:00:50 with
+    // "threat 42597 = 137% of Eciwuyicaq (49044)" = a warrior class step of ~24,600 as room, so it needed the holder at ~84k to attack
+    // again and never did (2 min idle, its frozen threat capped every damage dealer at "92% of Ejefuhehoxay (lowest Gluth tank)" 113x).
+    // A Gluth tank keeps only the normal room.
+    if (gluthTank)
+        room = PB_THREAT_CAP_HIT;
     // fix66 (kill 13:42: mages Giguq 13:48:25 and Ayetira 13:51:55 took him exactly 6 s after a Chains, threat 5882 / 7010 against
     // tanks at 3554 / 3294: the 25% room (~800-900) was smaller than one Fireball crit; both died): the room never drops below the
     // class's biggest single jump on him (classStep; small for melee, so the test 19:57 rogue case stays short).
@@ -16421,6 +16555,9 @@ bool PartyBotAI::UpdateThreatCap()
         bossLoose = false;
     if (ktWipeHold)
         bossLoose = true;
+    // 42 Gluth: his tanks never wait for "a tank to have him" (they are the ones who get him back, e.g. after his Roar).
+    if (gluthTank)
+        bossLoose = false;
     // 37 Patchwerk: fewer than 3 soakers in his reach, or this melee above one of them -> it waits on spot meleeout (out of the
     // Hateful Strike list) until 3 soakers are back and it is under the cap of the lowest; no soaker threat yet -> it holds.
     bool patchHold = false;
@@ -16430,11 +16567,14 @@ bool PartyBotAI::UpdateThreatCap()
         if (patchHold)
             bossLoose = true;
     }
-    if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose))
+    if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose || gluthHold))
     {
         m_threatCapped = true;
         m_threatCapSince = WorldTimer::getMSTime();
-        if (patchHold)
+        if (gluthHold)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: stops attacking %s: Mortal Wound swap (hands him over)", me->GetName(),
+                GetLogName(pBoss).c_str());
+        else if (patchHold)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Threat] %s: holds back on %s: %s (Patchwerk soakers first)", me->GetName(),
                 GetLogName(pBoss).c_str(), m_patchOut ? "waits on spot meleeout" : "no soaker has threat yet");
         else if (ktWipeHold)
@@ -16448,7 +16588,7 @@ bool PartyBotAI::UpdateThreatCap()
                 me->GetName(), GetLogName(pBoss).c_str(), myThreat, pct, refName.c_str(), reference, pHolder->GetName());
     }
     // 2026-11-17: start == stop (user: "Resume below"): attack again under stop%.
-    else if (m_threatCapped && (!capOn || (startPct < stopPct ? pct <= startPct : pct < stopPct)) && !bossLoose)
+    else if (m_threatCapped && (!capOn || (startPct < stopPct ? pct <= startPct : pct < stopPct)) && !bossLoose && !gluthHold)
     {
         char why[128];
         if (capOn)
@@ -16469,6 +16609,12 @@ bool PartyBotAI::UpdateThreatCap()
             GetSlotOf(slots, pHolder) != PB_TANK_SLOT_NONE ? "yes" : "NO", pHolder && pBoss->CanReachWithMeleeAutoAttack(pHolder) ? "yes" : "NO");
     }
 
+    return HoldOffBoss(pBoss);
+}
+
+// The threat hold: nothing on the boss this tick; true = nothing else to fight.
+bool PartyBotAI::HoldOffBoss(Creature* pBoss)
+{
     // Holding back: no swings, no auto shot / wand, no cast running on the boss (17:5x: only on the boss; adds are fought).
     if (Spell* pRepeat = me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
         if (pRepeat->m_targets.getUnitTarget() == pBoss)
@@ -16872,6 +17018,10 @@ bool PartyBotAI::UpdateOffTankThreatHold()
     // 38 Thaddius (try 15:52: OT2 Il held back on Stalagg at 0% of OT1's threat): each add has its own tank (Magnetic Pull swaps them).
     else if (IsThadPlan())
         release = "Thaddius: its own add";
+    // 42 Gluth (try 21:57: Imok, chosen to take him at the Mortal Wound swap, held here at 91% of the MT's threat for 25 s three times;
+    // the MT died at 8 stacks): the tank that takes him over never holds back.
+    else if (IsGluthSwapTo())
+        release = "Gluth: takes him over (Mortal Wound swap)";
     else
     {
         myThreat = pBoss->GetThreatManager().getThreat(me);
@@ -17001,6 +17151,10 @@ bool PartyBotAI::UpdateAssignedHeal()
             if (name == job.first)
                 pTank = me->GetMap()->GetPlayer(slot.first);
         }
+        // 42 Gluth: the mt job heals the Gluth tank he hits now (the Mortal Wound swap moves him between MT, OT1, OT2).
+        if (job.first == "mt")
+            if (Unit* pHolder = GetGluthHolder())
+                pTank = pHolder->ToPlayer();
         // 37 Patchwerk (plan approved 2026-11-25: "OT4 takes the free soaker place + its healers"; "own tank first, lowest soaker
         // when own > 80%"): the job's tank dead -> the living tank that holds its spot now (spot name = slot name: mt, ot1, ..).
         // Own tank at 80% or more -> the tank with the lowest health below 80% first (in reach and sight).
@@ -19337,6 +19491,23 @@ bool PartyBotAI::UpdateSpotPull()
             // 28 stage 4 (user 2026-11-16 after the 13:25 test: the main tank chased the patrol into the room, pulled the trash and
             // died): a pulling tank NEVER leaves the pull spot. It shoots only while the boss is in range AND walking toward it,
             // with no other enemy near him; otherwise it waits for the next pass of his patrol (the timeout ends a stuck pull).
+            // 42 Gluth (user 22:5x: "I moved the pull spot back, I assumed you would make him run and pull the boss"; the MT stood 56 yd
+            // from him for 40 s): he never patrols, so the MT walks straight at him until his 49 yd aggro takes it (pull detected
+            // above), then brings him to spot mt.
+            if (m_spotPullTank && IsGluthPlan() && !pBoss->IsInCombat())
+            {
+                if (!me->IsMoving())
+                {
+                    float const dx = me->GetPositionX() - pBoss->GetPositionX(), dy = me->GetPositionY() - pBoss->GetPositionY();
+                    float const dist = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+                    float x = pBoss->GetPositionX() + dx / dist * 35.0f, y = pBoss->GetPositionY() + dy / dist * 35.0f, z = me->GetPositionZ();
+                    me->UpdateAllowedPositionZ(x, y, z);
+                    me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: walks at %s (%.1f yd) until his 49 yd aggro takes it", me->GetName(),
+                        GetLogName(pBoss).c_str(), me->GetDistance(pBoss, SizeFactor::None));
+                }
+                return true;
+            }
             if (m_spotPullTank)
                 return UpdateTankPullShot(pBoss, sinceStart);
             me->SetFacingToObject(pBoss);
@@ -20468,8 +20639,9 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
     // 2026-11-18 17:2x: not a side trapper of plan line traps (its Feign Death + trap are for its trap spot).
     // 2026-11-19 (user: "Feign Death + traps only while the bow is off for the class call, not mindlessly"): not on bowoff plans.
     // 39 C'Thun (user test 15:52: "hunters put slow trap which is from another boss"): not on the C'Thun plan (no adds to slow).
+    // 42 (user 2026-11-26 Gluth try: "stop making them use those traps if not boss specific"): plan line feigntrap off.
     if (m_spells.hunter.pFeignDeath && m_spells.hunter.pFrostTrap && HasActiveBossProfile(m_leaderGuid) && !(IsNefTrapper() && IsSidePhase()) &&
-        !GetBossExtras(m_leaderGuid).bowOffBeforeMs && !GetBossExtras(m_leaderGuid).cthun &&
+        !GetBossExtras(m_leaderGuid).bowOffBeforeMs && !GetBossExtras(m_leaderGuid).cthun && !GetBossExtras(m_leaderGuid).feignTrapOff &&
         !me->HasAuraType(SPELL_AURA_FEIGN_DEATH) && !me->IsNonMeleeSpellCasted(false) &&
         me->IsSpellReady(m_spells.hunter.pFeignDeath) && me->IsSpellReady(m_spells.hunter.pFrostTrap) &&
         CanTryToCastSpell(me, m_spells.hunter.pFeignDeath) && DoCastSpell(me, m_spells.hunter.pFeignDeath) == SPELL_CAST_OK)
@@ -24060,6 +24232,34 @@ bool PartyBotAI::IsFearGcdHeld(SpellEntry const* pSpell) const
 // Rage <ahead> s before his next cast (first <first> s after he landed, then <every> s after each cast start; the script adds 0-5 s
 // at random), else as soon as its cooldown allows inside that window. Not in Berserker Stance: stance first; the tank rotation goes
 // back to Defensive Stance at once (Tactical Mastery 5/5 keeps 25 rage per change).
+// Berserker Rage, with the stance first when needed (the rotation goes back to Defensive Stance after it). Shared by the fearcast
+// plans (UpdateFearPrep) and 42 Gluth (UpdateGluth); true = tick used (stance or Rage cast).
+bool PartyBotAI::CastBerserkerRageStance(char const* why)
+{
+    SpellEntry const* pRage = m_spells.warrior.pBerserkerRage;
+    SpellEntry const* pStance = m_spells.warrior.pBerserkerStance;
+    if (!pRage)
+        return false;
+    uint32 const now = WorldTimer::getMSTime();
+    bool stanced = false;
+    if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
+    {
+        if (!pStance || !CanTryToCastSpell(me, pStance) || DoCastSpell(me, pStance) != SPELL_CAST_OK)
+            return false;
+        m_nefStanceDanceMs = now ? now : 1;
+        stanced = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Stance for Berserker Rage (rage %u, keeps max 25)", me->GetName(),
+            me->GetPower(POWER_RAGE) / 10);
+        if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
+            return true; // the stance applies on the next tick
+    }
+    if (!CanTryToCastSpell(me, pRage) || DoCastSpell(me, pRage) != SPELL_CAST_OK)
+        return stanced;
+    m_nefStanceDanceMs = 0;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Rage (%s), rage %u", me->GetName(), why, me->GetPower(POWER_RAGE) / 10);
+    return true;
+}
+
 bool PartyBotAI::UpdateFearPrep()
 {
     PartyBotPlanExtras const& ex = m_planCache;
@@ -24067,28 +24267,7 @@ bool PartyBotAI::UpdateFearPrep()
     if (!ex.fearSpell || me->GetClass() != CLASS_WARRIOR || !pRage || !me->IsInCombat() || !m_nefLandMs)
         return false;
     uint32 const now = WorldTimer::getMSTime();
-    SpellEntry const* pStance = m_spells.warrior.pBerserkerStance;
-    // Berserker Rage, with the stance first when needed (the rotation goes back to Defensive Stance after it).
-    auto castRage = [&](char const* why) -> bool
-    {
-        bool stanced = false;
-        if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
-        {
-            if (!pStance || !CanTryToCastSpell(me, pStance) || DoCastSpell(me, pStance) != SPELL_CAST_OK)
-                return false;
-            m_nefStanceDanceMs = now ? now : 1;
-            stanced = true;
-            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Stance for Berserker Rage (rage %u, keeps max 25)", me->GetName(),
-                me->GetPower(POWER_RAGE) / 10);
-            if (me->GetShapeshiftForm() != FORM_BERSERKERSTANCE)
-                return true; // the stance applies on the next tick
-        }
-        if (!CanTryToCastSpell(me, pRage) || DoCastSpell(me, pRage) != SPELL_CAST_OK)
-            return stanced;
-        m_nefStanceDanceMs = 0;
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Fear] %s: Berserker Rage (%s), rage %u", me->GetName(), why, me->GetPower(POWER_RAGE) / 10);
-        return true;
-    };
+    auto castRage = [this](char const* why) { return CastBerserkerRageStance(why); };
 
     if (GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE)
     {
@@ -24148,7 +24327,8 @@ bool PartyBotAI::IsNefTremorShaman() const
         return false;
     RefreshPlanCache();
     Group* pGroup = me->GetGroup();
-    if (!m_planCache.fearSpell || !m_planCache.tremorOn || !pGroup)
+    // 42 Gluth (no fearcast line: his Roar is instant): the MT party's shaman too.
+    if (!((m_planCache.fearSpell && m_planCache.tremorOn) || m_planCache.gluth) || !pGroup)
         return false;
     // 2026-11-19 19:3x: the party of the tank on spot mt (OT1 after the MT died), else the MT's.
     Player const* pMt = GetNefSpotMtHolder();
@@ -24156,7 +24336,16 @@ bool PartyBotAI::IsNefTremorShaman() const
         for (auto const& slot : GetTankSlots())
             if (slot.second == PB_TANK_SLOT_MT)
                 pMt = ObjectAccessor::FindPlayer(slot.first);
-    if (!pMt || pMt->GetSubGroup() != me->GetSubGroup())
+    bool partyNeedsTremor = pMt && pMt->GetSubGroup() == me->GetSubGroup();
+    // 42 Gluth (user 2026-11-27: "why only 1 tremor at boss"; DB: Tremor Totem Effect 8146 reaches 20 yd, party only): every party
+    // with a melee damage dealer (they fight in his 20 yd Roar) has a Tremor shaman on spot tremor too.
+    if (m_planCache.gluth && !partyNeedsTremor)
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !partyNeedsTremor; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    partyNeedsTremor = pMember->GetSubGroup() == me->GetSubGroup() && pMember->IsAlive() &&
+                        pAI->GetRole() == ROLE_MELEE_DPS;
+    if (!partyNeedsTremor)
         return false;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
         if (Player* pMember = itr->getSource())
@@ -34763,6 +34952,9 @@ SpellEntry const* PartyBotAI::GetTimedBurstDue(Creature* pBoss) const
         for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !landedNow; itr = itr->next())
             if (Player* pMember = itr->getSource())
                 landedNow = pMember->IsInMap(me) && pMember->HasAura(ex.burstTimerSpell);
+    // 42 Gluth: Decimate's aura is his own 3 s stun (members only take damage).
+    if (ex.gluth && pBoss->HasAura(ex.burstTimerSpell))
+        landedNow = true;
     std::lock_guard<std::mutex> lock(s_burstTimerMutex);
     PartyBotBurstTimer& t = s_burstTimer[pBoss->GetObjectGuid()];
     if (!t.seenMs || WorldTimer::getMSTimeDiff(t.seenMs, now) > PB_BURST_TIMER_GAP_MS)
@@ -34990,4 +35182,952 @@ void PartyBotAI::LogMaex(Creature* pMaex)
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Maex] +%u s: ENRAGED at %.0f%%, %u s after the last Web Spray (next in ~%d s)", fightS,
             pMaex->GetHealthPercent(), sinceSpray, 40 - int32(sinceSpray));
     }
+}
+
+// ==========================================================================================================================
+// 42 Gluth (plan line gluth; user 2026-11-26, GLUTH_BRIEF.md; facts boss_gluth.cpp + DB 5464, PROJECT_STATE 2026-11-26 21:xx).
+// Script: aggro 49 yd (no sight check). Zombie Chow 16360 every 6 s at one of 3 grates (+-7 yd), zone combat, a random player, then
+// normal threat; 122,080 hp; Infected Wound (+100 physical damage taken per stack). Every 3 s every living chow within 15 yd 2D of
+// him dies and he gains 5%. Decimate 28374 every 105 s: he stuns himself 3 s, every living player -> 5%, every chow -> 5% and it
+// walks to him (never attacks again). Mortal Wound 25646 every 10 s on his target (-10% healing per stack, 15 s, max 10). Frenzy
+// 28371 every 10 s (8 s, Tranquilizing Shot). Terrifying Roar 29685 every 20 s (first 20 s): fear 5 s, 20 yd, instant. Berserk
+// 26662 at 330 s. Taunt immune. Bot rules: MT/OT1/OT2 = Gluth tanks (threat swap at PB_GLUTH_SWAP_STACKS), OT3/OT4 = chow tanks
+// (OT2 once both died), only decimated chows are fought (kill line), mages Arcane Explosion + one Frost Nova on decimated chows
+// near them, one Gluth tank Berserker Rage per Roar, the MT party's shaman Tremor Totem (ChooseTotem, spot tremor).
+// ==========================================================================================================================
+#define PB_GLUTH_MAP 533
+#define PB_GLUTH_ENTRY 15932
+#define PB_GLUTH_CHOW 16360
+#define PB_GLUTH_SEARCH 150.0f            // his evade distance from home
+#define PB_GLUTH_MORTAL_WOUND 25646
+#define PB_GLUTH_DECIMATE 28374           // his own 3 s stun = the Decimate moment
+#define PB_GLUTH_FRENZY 28371
+#define PB_GLUTH_ROAR 29685
+#define PB_GLUTH_BERSERK 26662
+#define PB_GLUTH_DECIMATED_PCT 6.0f       // a chow at or below this is decimated (Decimate sets 5%)
+#define PB_GLUTH_EAT_YD 15.0f             // script DoSearchZombieChow: GetDistance2d < 15
+#define PB_GLUTH_DECIMATE_MS 105000
+#define PB_GLUTH_ROAR_MS 20000            // first 20 s after the pull, then 20 s after each Roar
+#define PB_GLUTH_RAGE_AHEAD_MS 3500       // the Roar cover tank starts its Berserker Rage (stance + global cooldown) this long before
+#define PB_GLUTH_FURY_AHEAD_MS 1500       // fury warriors use their Rage this long before, only once the cover tank has its Rage
+#define PB_GLUTH_SWAP_STACKS 3            // his tank hands him over at this many Mortal Wound stacks (-30% healing)
+#define PB_GLUTH_SWAP_MAX_MS 40000        // a swap that has not happened by then is given up (logged) and chosen again (try 22:09: 25 s)
+#define PB_GLUTH_SWAP_RETRY_MS 5000
+#define PB_GLUTH_AE_YD 8.0f               // + both bounding radii (IsWithinDist) ~ Arcane Explosion's 10 yd
+#define PB_GLUTH_AE_SAFE_YD 12.0f         // no Arcane Explosion while a chow that still fights is this near (its threat)
+#define PB_GLUTH_NOVA_GAP_MS 500          // decimated chows: mages Frost Nova one after another (the next sees the roots)
+#define PB_GLUTH_TICK_MS 250
+#define PB_GLUTH_PILE_YD 10.0f            // chows this near the pile spot (ot3) count as on the pile
+#define PB_GLUTH_NO_FETCH_YD 25.0f        // chow tanks never fetch a chow this near him (2D): its other chows would follow into 15 yd
+#define PB_GLUTH_NOVA_YD 8.0f             // + both bounding radii (IsWithinDist) ~ Frost Nova's 10 yd
+#define PB_GLUTH_ROOT_LEFT_MS 1500        // a pile chow's root is renewed when less than this is left
+#define PB_GLUTH_PILE_NOVA_GAP_MS 1500    // pile Frost Novas: one mage at a time
+#define PB_GLUTH_NOVA_SAVE_MS 25000       // Frost Nova cooldown: this long before Decimate the pile Novas keep mages' Novas for it
+#define PB_GLUTH_NOVA_SAVE_MAGES 5        // ... at least this many other mages keep Frost Nova ready for the decimated chows
+
+bool PartyBotAI::IsGluthPlan() const
+{
+    if (!HasActiveBossProfile(m_leaderGuid) || me->GetMapId() != PB_GLUTH_MAP)
+        return false;
+    RefreshPlanCache();
+    return m_planCache.gluth;
+}
+
+uint8 PartyBotAI::GetGluthJob(Unit const* pUnit) const
+{
+    if (!pUnit || !pUnit->IsPlayer() || !IsGluthPlan())
+        return 0;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    uint8 const slot = GetSlotOf(slots, pUnit);
+    if (slot == PB_TANK_SLOT_NONE)
+        return 0;
+    if (slot >= PB_TANK_SLOT_OT1 + 2)
+        return 2; // OT3, OT4
+    if (slot == PB_TANK_SLOT_OT1 + 1)
+    {
+        // OT2 takes the chows once no chow tank lives (finish-every-feature: a chow tank death).
+        for (auto const& other : slots)
+            if (other.second >= PB_TANK_SLOT_OT1 + 2)
+                if (Unit const* pOther = me->GetMap()->GetUnit(other.first))
+                    if (pOther->IsAlive())
+                        return 1;
+        return 2;
+    }
+    return 1; // MT, OT1
+}
+
+bool PartyBotAI::IsGluthForbidden(Unit const* pTarget) const
+{
+    if (pTarget->GetTypeId() != TYPEID_UNIT || (pTarget->GetEntry() != PB_GLUTH_CHOW && pTarget->GetEntry() != PB_GLUTH_ENTRY) ||
+        !IsGluthPlan())
+        return false;
+    uint8 const job = GetGluthJob(me);
+    if (pTarget->GetEntry() == PB_GLUTH_ENTRY)
+        return job == 2;
+    // Kill 13:13 (user: "Gluth is dead but adds do not get handled"): with no Gluth alive in the fight the chows are everyone's.
+    {
+        Creature const* pLive = me->FindNearestCreature(PB_GLUTH_ENTRY, PB_GLUTH_SEARCH, true);
+        if (!pLive || !pLive->IsInCombat())
+            return false;
+    }
+    if (pTarget->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT)
+        return m_role == ROLE_TANK; // decimated: the damage dealers' (the tanks keep their job)
+    // Frozen pile (user 2026-11-26 "I don't know which is best" -> mine): a rooted chow is hit by nobody (damage breaks the root).
+    if (job != 2 || pTarget->HasAuraType(SPELL_AURA_MOD_ROOT))
+        return true;
+    // Try 12:41 (12:42:13 OT4 Ebono "grabs Zombie Chow from Yutadiledi" at his feet, its 3 chows followed: 4 FULL chows eaten at
+    // 12:42:23, +20%): a chow near him is not the chow tanks' (it may be eaten alone: 5%).
+    Creature const* pGluth = me->FindNearestCreature(PB_GLUTH_ENTRY, PB_GLUTH_SEARCH, true);
+    return pGluth && pTarget->GetDistance2d(pGluth) < PB_GLUTH_NO_FETCH_YD;
+}
+
+Unit* PartyBotAI::GetGluthHolder() const
+{
+    if (!IsGluthPlan())
+        return nullptr;
+    Creature* pGluth = me->FindNearestCreature(PB_GLUTH_ENTRY, PB_GLUTH_SEARCH, true);
+    Unit* pVictim = pGluth && pGluth->IsInCombat() ? pGluth->GetVictim() : nullptr;
+    return pVictim && pVictim->IsAlive() && GetGluthJob(pVictim) == 1 ? pVictim : nullptr;
+}
+
+// Try 23:16 (Decimate 2: 11 of 17 decimated chows EATEN, Gluth 26% -> 79%, Berserk wipe): the kill line took the weakest / nearest
+// decimated chow (often a rooted one on the pile, which cannot walk to him). Lower = shoot first: a walking chow before a rooted one,
+// then the one nearest to him (2D, his eating range is 2D). -1 = no decimated chow (or no Gluth plan).
+Creature* PartyBotAI::FindGluthForKillLine() const
+{
+    return IsGluthPlan() ? me->FindNearestCreature(PB_GLUTH_ENTRY, PB_GLUTH_SEARCH, true) : nullptr;
+}
+
+float PartyBotAI::GetGluthChowUrgency(Unit const* pUnit, Creature const* pGluth)
+{
+    if (!pGluth || !pUnit || pUnit->GetTypeId() != TYPEID_UNIT || pUnit->GetEntry() != PB_GLUTH_CHOW || !pUnit->IsAlive() ||
+        pUnit->GetHealthPercent() > PB_GLUTH_DECIMATED_PCT)
+        return -1.0f;
+    return (pUnit->HasAuraType(SPELL_AURA_MOD_ROOT) ? 1000.0f : 0.0f) + pUnit->GetDistance2d(pGluth);
+}
+
+static uint32 GetGluthWoundStacks(Unit const* pUnit)
+{
+    SpellAuraHolder const* pHolder = pUnit ? pUnit->GetSpellAuraHolder(PB_GLUTH_MORTAL_WOUND) : nullptr;
+    return pHolder ? pHolder->GetStackAmount() : 0;
+}
+
+// Raid-wide state per Gluth (any bot ticks it, at most every PB_GLUTH_TICK_MS) and the [Gluth] lines.
+struct PartyBotGluthChow
+{
+    uint32 seenMs = 0, looseMs = 0, decimatedMs = 0;
+    float gluthYd = 999.0f;
+    bool decimated = false, gone = false;
+    ObjectGuid looseOn;
+};
+struct PartyBotGluthState
+{
+    uint32 tickMs = 0, fightStartMs = 0, lastRoarMs = 0, lastDecimateMs = 0, frenzyMs = 0, swapStartMs = 0, swapEndMs = 0, noSwapLogMs = 0;
+    uint32 lastNovaMs = 0, pileNovaMs = 0, pileNovas = 0, noMageLogMs = 0, roars = 0, roarCoverFor = 0, decimates = 0, frenzies = 0, frenziesRanOut = 0, swaps = 0, swapFails = 0;
+    uint32 chows = 0, eaten = 0, killed = 0, decKilled = 0, decEaten = 0, looseLong = 0, looseMaxMs = 0;
+    uint32 decKilled0 = 0, decEaten0 = 0, decCount = 0, aeCasts = 0, novas = 0, aeCasts0 = 0, novas0 = 0, decLastDeathMs = 0;
+    bool berserk = false, decOpen = false, swapStopFired = false;
+    uint32 dpsStopUntilMs = 0, roarStopFor = 0;
+    char const* dpsStopWhy = nullptr;
+    ObjectGuid swapFrom, swapTo, roarCover;
+    std::map<ObjectGuid, PartyBotGluthChow> chowMap;
+    std::map<ObjectGuid, uint32> distractClaims; // hunters' Distracting Shot: chow -> when
+};
+static std::mutex s_gluthMutex;
+static std::map<ObjectGuid, PartyBotGluthState> s_gluth; // guarded by s_gluthMutex
+
+// Threat timer mode (plan line threatmode timer): the reason damage dealers stop now, nullptr = none (Gluth events, TickGluthState).
+char const* PartyBotAI::GetDpsStopReason(Creature const* pBoss) const
+{
+    if (!pBoss || pBoss->GetEntry() != PB_GLUTH_ENTRY)
+        return nullptr;
+    uint32 const now = WorldTimer::getMSTime();
+    std::lock_guard<std::mutex> lock(s_gluthMutex);
+    auto const itr = s_gluth.find(pBoss->GetObjectGuid());
+    if (itr == s_gluth.end() || !itr->second.dpsStopUntilMs || int32(itr->second.dpsStopUntilMs - now) <= 0)
+        return nullptr;
+    return itr->second.dpsStopWhy;
+}
+
+// 42 Gluth (try 10:23: mages bandaged at 5% right after Decimate instead of Arcane Explosion, 14 chows EATEN): a decimated chow within
+// 40 yd = no bandage for damage dealers (the chows die in seconds; then they bandage).
+bool PartyBotAI::HasGluthDecimatedChowNear() const
+{
+    if (!IsGluthPlan())
+        return false;
+    std::list<Creature*> chows;
+    me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 40.0f);
+    for (Creature const* pChow : chows)
+        if (pChow->IsAlive() && pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT)
+            return true;
+    return false;
+}
+
+// Try 12:41 (swaps took 32-40 s: the taker started at 45-65% of the holder's threat while the holder stood idle): the taker is chosen
+// one stack early (PB_GLUTH_SWAP_STACKS - 1) and attacks without cap from then on; the holder stops only at PB_GLUTH_SWAP_STACKS.
+bool PartyBotAI::IsGluthSwapFrom() const
+{
+    std::lock_guard<std::mutex> lock(s_gluthMutex);
+    for (auto const& st : s_gluth)
+        if (st.second.swapFrom == me->GetObjectGuid())
+            return GetGluthWoundStacks(me) >= PB_GLUTH_SWAP_STACKS;
+    return false;
+}
+
+bool PartyBotAI::IsGluthSwapTo() const
+{
+    std::lock_guard<std::mutex> lock(s_gluthMutex);
+    for (auto const& st : s_gluth)
+        if (st.second.swapTo == me->GetObjectGuid())
+            return true;
+    return false;
+}
+
+// Caller holds s_gluthMutex. Chows, Decimate, Roar (+ the Berserker Rage cover for the next one), Frenzy, Berserk, Mortal Wound swap.
+void PartyBotAI::TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now)
+{
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return;
+    Unit* pVictim = pGluth->GetVictim();
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] fight starts, he attacks %s", pVictim ? pVictim->GetName() : "nobody");
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+    auto const job = [this](Unit const* pUnit) { return GetGluthJob(pUnit); };
+
+    // Chows: new, decimated, loose (on someone who is no chow tank), gone (eaten = last seen within his 15 yd, else killed).
+    std::list<Creature*> chows;
+    pGluth->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 200.0f);
+    std::set<ObjectGuid> aliveNow;
+    uint32 newChows = 0, decAlive = 0, chowsAlive = 0;
+    for (Creature* pChow : chows)
+    {
+        if (!pChow->IsAlive())
+            continue;
+        ++chowsAlive;
+        aliveNow.insert(pChow->GetObjectGuid());
+        PartyBotGluthChow& c = st.chowMap[pChow->GetObjectGuid()];
+        if (!c.seenMs)
+        {
+            c.seenMs = now;
+            ++st.chows;
+            ++newChows;
+        }
+        c.gluthYd = pChow->GetDistance2d(pGluth);
+        if (!c.decimated && pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT)
+        {
+            c.decimated = true;
+            c.decimatedMs = now;
+            ++st.decCount;
+        }
+        if (c.decimated)
+            ++decAlive;
+        Unit const* pOn = pChow->GetVictim();
+        bool const loose = !c.decimated && pOn && job(pOn) != 2;
+        if (loose && !c.looseMs)
+        {
+            c.looseMs = now;
+            c.looseOn = pOn->GetObjectGuid();
+        }
+        else if (!loose && c.looseMs)
+        {
+            uint32 const ms = WorldTimer::getMSTimeDiff(c.looseMs, now);
+            st.looseMaxMs = std::max(st.looseMaxMs, ms);
+            if (ms >= 3000)
+            {
+                ++st.looseLong;
+                Player const* pWas = ObjectAccessor::FindPlayer(c.looseOn);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: a chow was on %s (no chow tank) for %.1f s, now on %s", fightS,
+                    pWas ? pWas->GetName() : "?", ms / 1000.0f, pOn ? pOn->GetName() : "nobody");
+            }
+            c.looseMs = 0;
+        }
+    }
+    if (newChows)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: chow %u spawned (%u alive, %u decimated)", fightS, st.chows, chowsAlive, decAlive);
+    for (auto& entry : st.chowMap)
+    {
+        PartyBotGluthChow& c = entry.second;
+        if (c.gone || aliveNow.count(entry.first))
+            continue;
+        c.gone = true;
+        if (c.gluthYd < PB_GLUTH_EAT_YD + 0.5f)
+        {
+            ++st.eaten;
+            if (c.decimated)
+                ++st.decEaten;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: GLUTH ATE a %s chow (+5%%): he is at %.0f%%", fightS,
+                c.decimated ? "decimated" : "FULL-HEALTH", pGluth->GetHealthPercent());
+        }
+        else
+        {
+            ++st.killed;
+            if (c.decimated)
+            {
+                ++st.decKilled;
+                st.decLastDeathMs = now;
+            }
+        }
+    }
+
+    // Decimate: his own stun aura. The result line once no decimated chow is left (or 25 s).
+    if (pGluth->HasAura(PB_GLUTH_DECIMATE) && (!st.lastDecimateMs || WorldTimer::getMSTimeDiff(st.lastDecimateMs, now) > 30000))
+    {
+        st.lastDecimateMs = now;
+        ++st.decimates;
+        st.decOpen = true;
+        st.decKilled0 = st.decKilled;
+        st.decEaten0 = st.decEaten;
+        st.aeCasts0 = st.aeCasts;
+        st.novas0 = st.novas;
+        st.decLastDeathMs = 0;
+        uint32 alive = 0, total = 0;
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsInMap(me))
+                {
+                    ++total;
+                    alive += pMember->IsAlive() ? 1 : 0;
+                }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Decimate %u (script timer +%u s), his tank %s at %.0f%% (%u Mortal Wound), raid %u/%u "
+            "alive, %u chows alive, Gluth %.0f%%", fightS, st.decimates, st.decimates * PB_GLUTH_DECIMATE_MS / IN_MILLISECONDS,
+            pVictim ? pVictim->GetName() : "nobody", pVictim ? pVictim->GetHealthPercent() : 0.0f, GetGluthWoundStacks(pVictim), alive, total,
+            chowsAlive, pGluth->GetHealthPercent());
+        // Try 23:16 (11 chows eaten at Decimate 2, positions not logged): where the chows stand (2D from him; he eats within 15 yd)
+        // and how many mages have Frost Nova ready.
+        uint32 bandNear = 0, bandMid = 0, bandFar = 0, rootedNow = 0, novaReady = 0, mages = 0;
+        for (Creature const* pChow : chows)
+            if (pChow->IsAlive())
+            {
+                float const yd = pChow->GetDistance2d(pGluth);
+                (yd < 25.0f ? bandNear : yd < 40.0f ? bandMid : bandFar) += 1;
+                rootedNow += pChow->HasAuraType(SPELL_AURA_MOD_ROOT) ? 1 : 0;
+            }
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->GetClass() == CLASS_MAGE && pMember->IsAlive() && pMember->IsInMap(me))
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                    {
+                        ++mages;
+                        novaReady += pAI->m_spells.mage.pFrostNova && pMember->IsSpellReady(pAI->m_spells.mage.pFrostNova) ? 1 : 0;
+                    }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Decimate %u chows from him: %u under 25 yd, %u at 25-40 yd, %u beyond 40 yd; "
+            "%u rooted; mages with Frost Nova ready %u of %u", fightS, st.decimates, bandNear, bandMid, bandFar, rootedNow, novaReady, mages);
+    }
+    if (st.decOpen && WorldTimer::getMSTimeDiff(st.lastDecimateMs, now) > 2000 &&
+       (!decAlive || WorldTimer::getMSTimeDiff(st.lastDecimateMs, now) > 25000))
+    {
+        st.decOpen = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Decimate %u chows: %u killed (last %.1f s after Decimate), %u EATEN, %u still alive; "
+            "Arcane Explosions %u, Frost Novas %u; Gluth %.0f%%", fightS, st.decimates, st.decKilled - st.decKilled0,
+            st.decLastDeathMs ? WorldTimer::getMSTimeDiff(st.lastDecimateMs, st.decLastDeathMs) / 1000.0f : 0.0f, st.decEaten - st.decEaten0,
+            decAlive, st.aeCasts - st.aeCasts0, st.novas - st.novas0, pGluth->GetHealthPercent());
+    }
+
+    // Roar: the fear aura on members. Feared Gluth tanks named.
+    uint32 feared = 0;
+    std::string tanksFeared;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (pMember->IsAlive() && pMember->IsInMap(me) && pMember->HasAura(PB_GLUTH_ROAR))
+            {
+                ++feared;
+                if (job(pMember) == 1)
+                    tanksFeared += std::string(tanksFeared.empty() ? "" : ", ") + pMember->GetName();
+            }
+    if (feared && (!st.lastRoarMs || WorldTimer::getMSTimeDiff(st.lastRoarMs, now) > 10000))
+    {
+        uint32 const expectedS = st.lastRoarMs ? WorldTimer::getMSTimeDiff(st.fightStartMs, st.lastRoarMs) / IN_MILLISECONDS + 20 : 20;
+        st.lastRoarMs = now;
+        ++st.roars;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Roar %u (timer +%u s): %u feared, Gluth tanks feared: %s; he attacks %s", fightS,
+            st.roars, expectedS, feared, tanksFeared.empty() ? "none" : tanksFeared.c_str(), pVictim ? pVictim->GetName() : "nobody");
+    }
+    // Threat timer mode (user 2026-11-27: "if dps get aggro USE THE TIMER I ALREADY SET"): whenever he attacks someone who is no Gluth
+    // tank, every damage dealer stops; the stop runs until dpsstop s after he is back on a Gluth tank (renewed each tick meanwhile).
+    if (GetBossExtras(m_leaderGuid).threatTimer && pVictim && job(pVictim) != 1)
+    {
+        if (!st.dpsStopUntilMs || int32(st.dpsStopUntilMs - now) <= 0 || st.dpsStopWhy != std::string("he attacks a non-tank"))
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: DPS stop (timer mode): he attacks %s (no Gluth tank); until %u s after a "
+                "Gluth tank has him", fightS, pVictim->GetName(), uint32(GetBossExtras(m_leaderGuid).dpsStopS));
+        st.dpsStopUntilMs = now + GetBossExtras(m_leaderGuid).dpsStopS * IN_MILLISECONDS;
+        st.dpsStopWhy = "he attacks a non-tank";
+    }
+    // A Roar that feared nobody (all immune or out of reach) is not seen: past the timer it is counted at its due time.
+    if (int32((st.lastRoarMs ? st.lastRoarMs : st.fightStartMs) + PB_GLUTH_ROAR_MS - now) <= -4000)
+    {
+        st.lastRoarMs = (st.lastRoarMs ? st.lastRoarMs : st.fightStartMs) + PB_GLUTH_ROAR_MS;
+        ++st.roars;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Roar %u feared nobody (or did not come): timer goes on from its due time", fightS,
+            st.roars);
+    }
+    // The next Roar's cover: the tank he hits when its Berserker Rage is up or ready, else the Gluth tank with the most threat whose
+    // Rage is ready (Undead tanks keep Will of the Forsaken for themselves: generic).
+    int32 const roarIn = int32((st.lastRoarMs ? st.lastRoarMs : st.fightStartMs) + PB_GLUTH_ROAR_MS - now);
+    if (roarIn <= int32(PB_GLUTH_RAGE_AHEAD_MS) && roarIn > -3000 && st.roarCoverFor != st.roars + 1)
+    {
+        st.roarCoverFor = st.roars + 1;
+        st.roarCover.Clear();
+        Player* pCover = nullptr;
+        float best = -1.0f;
+        for (auto const& slot : GetTankSlots())
+        {
+            Player* pTank = ObjectAccessor::FindPlayer(slot.first);
+            PartyBotAI const* pTankAI = pTank ? dynamic_cast<PartyBotAI const*>(pTank->AI()) : nullptr;
+            SpellEntry const* pRage = pTankAI ? pTankAI->m_spells.warrior.pBerserkerRage : nullptr;
+            if (!pRage || !pTank->IsAlive() || !pTank->IsInMap(me) || job(pTank) != 1 || !pTank->IsWithinDist(pGluth, 25.0f) ||
+               (!pTank->HasAura(pRage->Id) && !pTank->IsSpellReady(pRage)))
+                continue;
+            float const score = pTank == pVictim ? 1e30f : pGluth->GetThreatManager().getThreat(pTank);
+            if (score > best)
+            {
+                best = score;
+                pCover = pTank;
+            }
+        }
+        if (pCover)
+            st.roarCover = pCover->GetObjectGuid();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Roar %u due in %.1f s: %s", fightS, st.roars + 1, roarIn / 1000.0f,
+            pCover ? (std::string(pCover->GetName()) + (pCover == pVictim ? " (his tank) uses Berserker Rage" : " (backup) uses Berserker Rage")).c_str() :
+            "NO Gluth tank with Berserker Rage ready (Tremor only)");
+    }
+
+    // Frenzy: count; a Frenzy that ran its 8 s was not tranquilized.
+    if (pGluth->HasAura(PB_GLUTH_FRENZY))
+    {
+        if (!st.frenzyMs)
+        {
+            st.frenzyMs = now;
+            ++st.frenzies;
+        }
+    }
+    else if (st.frenzyMs)
+    {
+        uint32 const ms = WorldTimer::getMSTimeDiff(st.frenzyMs, now);
+        if (ms >= 7500)
+        {
+            ++st.frenziesRanOut;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Frenzy %u ran its 8 s (no Tranquilizing Shot)", fightS, st.frenzies);
+        }
+        st.frenzyMs = 0;
+    }
+    if (!st.berserk && pGluth->HasAura(PB_GLUTH_BERSERK))
+    {
+        st.berserk = true;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: BERSERK at %.0f%%", fightS, pGluth->GetHealthPercent());
+    }
+
+    // Mortal Wound swap.
+    Player* pHolder = pVictim && pVictim->IsAlive() && job(pVictim) == 1 ? pVictim->ToPlayer() : nullptr;
+    if (!st.swapFrom.IsEmpty())
+    {
+        Player const* pFrom = ObjectAccessor::FindPlayer(st.swapFrom);
+        Player const* pTo = ObjectAccessor::FindPlayer(st.swapTo);
+        uint32 const ms = WorldTimer::getMSTimeDiff(st.swapStartMs, now);
+        char const* end = nullptr;
+        if (pVictim && pVictim->GetObjectGuid() == st.swapTo)
+        {
+            ++st.swaps;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Mortal Wound swap done in %.1f s: %s has him (%u stacks), %s hands over at %u stacks",
+                fightS, ms / 1000.0f, pVictim->GetName(), GetGluthWoundStacks(pVictim), pFrom ? pFrom->GetName() : "?", GetGluthWoundStacks(pFrom));
+            end = "";
+        }
+        else if (!pTo || !pTo->IsAlive())
+            end = "the taking tank died";
+        else if (!pFrom || !pFrom->IsAlive())
+            end = "the handing tank died";
+        else if (ms >= PB_GLUTH_SWAP_MAX_MS)
+            end = "TIMEOUT (no takeover)";
+        if (end)
+        {
+            if (*end)
+            {
+                ++st.swapFails;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Mortal Wound swap %s -> %s ended after %.1f s: %s (he attacks %s)", fightS,
+                    pFrom ? pFrom->GetName() : "?", pTo ? pTo->GetName() : "?", ms / 1000.0f, end, pVictim ? pVictim->GetName() : "nobody");
+            }
+            st.swapFrom.Clear();
+            st.swapTo.Clear();
+            st.swapStopFired = false;
+            st.swapEndMs = now ? now : 1;
+        }
+    }
+    // Threat timer mode: damage dealers stop dpsstop s when the holder stops for the swap (once per swap).
+    PartyBotPlanExtras const& exT = GetBossExtras(m_leaderGuid);
+    if (exT.threatTimer && !st.swapFrom.IsEmpty() && !st.swapStopFired)
+        if (Unit const* pFromT = me->GetMap()->GetUnit(st.swapFrom))
+            if (GetGluthWoundStacks(pFromT) >= PB_GLUTH_SWAP_STACKS)
+            {
+                st.swapStopFired = true;
+                st.dpsStopUntilMs = now + exT.dpsStopS * IN_MILLISECONDS;
+                st.dpsStopWhy = "Mortal Wound swap";
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: DPS stop %u s (timer mode): Mortal Wound swap, %s stops", fightS,
+                    uint32(exT.dpsStopS), pFromT->GetName());
+            }
+    uint32 const holderStacks = GetGluthWoundStacks(pHolder);
+    if (st.swapFrom.IsEmpty() && pHolder && holderStacks + 1 >= PB_GLUTH_SWAP_STACKS &&
+       (!st.swapEndMs || WorldTimer::getMSTimeDiff(st.swapEndMs, now) >= PB_GLUTH_SWAP_RETRY_MS))
+    {
+        Player* pTo = nullptr;
+        uint32 bestStacks = UINT32_MAX;
+        float bestThreat = -1.0f;
+        for (auto const& slot : GetTankSlots())
+        {
+            Player* pTank = ObjectAccessor::FindPlayer(slot.first);
+            if (!pTank || pTank == pHolder || !pTank->IsAlive() || !pTank->IsInMap(me) || job(pTank) != 1 ||
+                pTank->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || !pGluth->CanReachWithMeleeAutoAttack(pTank))
+                continue;
+            uint32 const stacks = GetGluthWoundStacks(pTank);
+            float const threat = pGluth->GetThreatManager().getThreat(pTank);
+            if (stacks < bestStacks || (stacks == bestStacks && threat > bestThreat))
+            {
+                pTo = pTank;
+                bestStacks = stacks;
+                bestThreat = threat;
+            }
+        }
+        if (pTo && bestStacks < holderStacks)
+        {
+            st.swapFrom = pHolder->GetObjectGuid();
+            st.swapTo = pTo->GetObjectGuid();
+            st.swapStartMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: Mortal Wound swap: %s (%u stacks, %.0f%% health, threat %.0f) stops at %u, %s (%u "
+                "stacks, threat %.0f) builds threat uncapped and takes him", fightS, pHolder->GetName(), holderStacks, pHolder->GetHealthPercent(),
+                pGluth->GetThreatManager().getThreat(pHolder), uint32(PB_GLUTH_SWAP_STACKS), pTo->GetName(), bestStacks, bestThreat);
+        }
+        else if (!st.noSwapLogMs || WorldTimer::getMSTimeDiff(st.noSwapLogMs, now) >= 10000)
+        {
+            st.noSwapLogMs = now ? now : 1;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] +%u s: %s has %u Mortal Wound stacks, NO Gluth tank in his reach with fewer to take him",
+                fightS, pHolder->GetName(), holderStacks);
+        }
+    }
+}
+
+bool PartyBotAI::UpdateGluth()
+{
+    if (!IsGluthPlan())
+        return false;
+    Creature* pGluth = me->FindNearestCreature(PB_GLUTH_ENTRY, PB_GLUTH_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    int32 roarIn = INT32_MAX;
+    bool roarCoverMe = false;
+    ObjectGuid roarCoverGuid;
+    {
+        std::lock_guard<std::mutex> lock(s_gluthMutex);
+        // Fight over: summary, state cleared.
+        for (auto itr = s_gluth.begin(); itr != s_gluth.end();)
+        {
+            // (a bot far from him finds no Gluth: the fight is over only when he is dead or out of combat)
+            Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+            if (pOld && pOld->IsAlive() && pOld->IsInCombat())
+            {
+                ++itr;
+                continue;
+            }
+            PartyBotGluthState const& st = itr->second;
+            if (st.fightStartMs)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] fight over after %u s: %s. Decimates %u, chows %u (EATEN %u, decimated killed %u, "
+                    "decimated eaten %u, other kills %u), Roars %u, Frenzies %u (ran out %u), Mortal Wound swaps %u (failed %u), berserk %s, "
+                    "chow on a non-chow-tank >3 s: %u times (longest %.1f s), pile Frost Novas %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                    !pOld || !pOld->IsAlive() ? "Gluth is dead" : "Gluth reset (wipe / evade)", st.decimates, st.chows, st.eaten, st.decKilled,
+                    st.decEaten, st.killed - st.decKilled, st.roars, st.frenzies, st.frenziesRanOut, st.swaps, st.swapFails,
+                    st.berserk ? "YES" : "no", st.looseLong, st.looseMaxMs / 1000.0f, st.pileNovas);
+            }
+            itr = s_gluth.erase(itr);
+        }
+        if (pGluth && pGluth->IsInCombat())
+        {
+            PartyBotGluthState& st = s_gluth[pGluth->GetObjectGuid()];
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_GLUTH_TICK_MS)
+            {
+                st.tickMs = now;
+                TickGluthState(pGluth, st, now);
+            }
+            roarIn = int32((st.lastRoarMs ? st.lastRoarMs : st.fightStartMs) + PB_GLUTH_ROAR_MS - now);
+            roarCoverMe = st.roarCover == me->GetObjectGuid() && st.roarCoverFor == st.roars + 1;
+            if (st.roarCoverFor == st.roars + 1)
+                roarCoverGuid = st.roarCover;
+        }
+    }
+    if (!pGluth || !pGluth->IsInCombat())
+        m_gluthTankSpot = 0;
+    if (!me->IsAlive() || !pGluth || !pGluth->IsInCombat() || !me->IsInCombat() ||
+        me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pPile = FindSpot(spots, "ot3");
+    if (!pPile)
+        pPile = FindSpot(spots, "ot4");
+
+    // Chow tanks fetch (user 2026-11-27 10:5x: "why do tanks act like they are rooted to the ground ... docile, not even targeting";
+    // try 10:49: OT3 "grabs Zombie Chow#305017 from Ezenumovu" and stood on the pile 30 s spamming Demoralizing Shout while that chow
+    // hit Ezenumovu 37 s; both chow tanks idle 68-79 s of 113 s: the generic hold kept them on their spot, a tank that the rooted pile
+    // chows hit never leaves). Own rule: no chow of its own still walking on it -> it runs to the nearest walking chow that hits a
+    // member who is no chow tank (within PB_GLUTH_CHOW_TANK_LEASH of the pile, the other chow tank not already on it), taunts it in
+    // reach; once the chow hits the tank, the pile rule below walks it to the pile.
+    if (m_role == ROLE_TANK && GetGluthJob(me) == 2 && pPile)
+    {
+        std::list<Creature*> chows;
+        me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 90.0f);
+        bool ownWalking = false;
+        Creature* pFetch = nullptr;
+        float fetchYd = 0.0f;
+        for (Creature* pChow : chows)
+        {
+            if (!pChow->IsAlive() || pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT || pChow->HasAuraType(SPELL_AURA_MOD_ROOT))
+                continue;
+            Unit* pOn = pChow->GetVictim();
+            if (pOn == me)
+            {
+                ownWalking = true;
+                continue;
+            }
+            if (!pOn || !pOn->IsPlayer() || !pOn->IsAlive() || GetGluthJob(pOn) == 2 ||
+                pChow->GetDistance(pPile->x, pPile->y, pPile->z, SizeFactor::None) > PB_GLUTH_CHOW_TANK_LEASH ||
+                pChow->GetDistance2d(pGluth) < PB_GLUTH_NO_FETCH_YD)
+                continue;
+            bool other = false; // the other chow tank already runs at it and is nearer
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !other; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        other = pMember != me && pMember->IsAlive() && pMember->GetVictim() == pChow && GetGluthJob(pMember) == 2 &&
+                            pMember->GetDistance(pChow) < me->GetDistance(pChow);
+            float const yd = me->GetDistance(pChow);
+            if (!other && (!pFetch || yd < fetchYd))
+            {
+                pFetch = pChow;
+                fetchYd = yd;
+            }
+        }
+        if (!ownWalking && pFetch)
+        {
+            if (m_gluthFetchGuid != pFetch->GetObjectGuid())
+            {
+                m_gluthFetchGuid = pFetch->GetObjectGuid();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: fetches %s from %s (%.1f yd)", me->GetName(), GetLogName(pFetch).c_str(),
+                    pFetch->GetVictim()->GetName(), fetchYd);
+            }
+            if (me->GetVictim() != pFetch)
+            {
+                me->AttackStop(true);
+                AttackStart(pFetch);
+            }
+            if (me->CanReachWithMeleeAutoAttack(pFetch))
+            {
+                if (TauntIfAllowed(pFetch, GetTankSlots(), false))
+                    return true;
+            }
+            else if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                me->GetMotionMaster()->MoveChase(pFetch, 1.0f, 0.0f);
+            return true;
+        }
+        m_gluthFetchGuid.Clear();
+    }
+
+    // Frozen pile, chow tanks: a chow on it that is not rooted -> its pile spot (ot3 / ot4: the chow follows, a mage roots it there);
+    // otherwise spot chowwait (out of the rooted chows' reach; they hit nobody). Grabs run from there (leash PB_GLUTH_CHOW_TANK_LEASH).
+    if (m_role == ROLE_TANK && GetGluthJob(me) == 2)
+        if (PartyBotSpot const* pWait = FindSpot(spots, "chowwait"))
+        {
+            bool pile = false;
+            std::list<Creature*> chows;
+            me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 80.0f);
+            for (Creature const* pChow : chows)
+                pile = pile || (pChow->IsAlive() && pChow->GetVictim() == me && pChow->GetHealthPercent() > PB_GLUTH_DECIMATED_PCT &&
+                    !pChow->HasAuraType(SPELL_AURA_MOD_ROOT));
+            // Try 10:36 (build284 kept the chow tank on the pile while a loose chow was about: the rooted pile chows hit it, a tank with
+            // enemies on it does not fetch (4 grabs in 105 s, was 17-42) -> removed; it steps to chowwait again and fetches from there.
+            uint8 const want = pile ? 0 : 1;
+            PartyBotSpot const* pOwn = FindSpot(spots, m_roleSpotName.c_str());
+            float const wantX = want ? pWait->x : (pOwn ? pOwn->x : m_holdX);
+            float const wantY = want ? pWait->y : (pOwn ? pOwn->y : m_holdY);
+            bool const holdOff = std::abs(m_holdX - wantX) > 1.0f || std::abs(m_holdY - wantY) > 1.0f;
+            if (want != m_gluthTankSpot)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: %s", me->GetName(), want ? "its chows are rooted: waits on spot chowwait" :
+                    "a chow hits it: brings it to the pile");
+            m_gluthTankSpot = want;
+            if (holdOff)
+            {
+                if (want)
+                {
+                    std::string const own = m_roleSpotName;
+                    OrderHoldSpot(me->GetMapId(), pWait->x, pWait->y, pWait->z);
+                    m_roleSpotName = own;
+                }
+                else
+                    GoToRoleSpot();
+            }
+        }
+
+    // Frozen pile, mages: a chow on the pile (not decimated) with no root or less than PB_GLUTH_ROOT_LEFT_MS left, in Frost Nova
+    // reach -> one mage at a time renews the root.
+    if (me->GetClass() == CLASS_MAGE && pPile && m_spells.mage.pFrostNova && me->IsSpellReady(m_spells.mage.pFrostNova) &&
+        !me->IsNonMeleeSpellCasted(false))
+    {
+        std::list<Creature*> chows;
+        me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, PB_GLUTH_NOVA_YD + 10.0f);
+        uint32 ending = 0;
+        for (Creature const* pChow : chows)
+        {
+            if (!pChow->IsAlive() || pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT || !me->IsWithinDist(pChow, PB_GLUTH_NOVA_YD) ||
+                pChow->GetDistance(pPile->x, pPile->y, pPile->z, SizeFactor::None) > PB_GLUTH_PILE_YD)
+                continue;
+            int32 left = 0;
+            for (Aura const* pAura : pChow->GetAurasByType(SPELL_AURA_MOD_ROOT))
+                left = std::max(left, pAura->GetAuraDuration());
+            if (left < int32(PB_GLUTH_ROOT_LEFT_MS))
+                ++ending;
+        }
+        // Test 09:52 (Decimate 2: "mages with Frost Nova ready 1 of 8", 6 chows EATEN): the pile Novas had used them all. In the last
+        // PB_GLUTH_NOVA_SAVE_MS before Decimate a mage renews the pile root only while PB_GLUTH_NOVA_SAVE_MAGES other mages keep theirs.
+        bool saveNova = false;
+        {
+            std::lock_guard<std::mutex> lock(s_gluthMutex);
+            auto itr = s_gluth.find(pGluth->GetObjectGuid());
+            if (itr != s_gluth.end() && itr->second.fightStartMs)
+            {
+                uint32 const anchor = itr->second.lastDecimateMs ? itr->second.lastDecimateMs : itr->second.fightStartMs;
+                saveNova = int32(anchor + PB_GLUTH_DECIMATE_MS - now) < int32(PB_GLUTH_NOVA_SAVE_MS);
+            }
+        }
+        if (saveNova && ending)
+        {
+            uint32 ready = 0;
+            if (Group* pGroup = me->GetGroup())
+                for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                    if (Player* pMember = itr->getSource())
+                        if (pMember != me && pMember->GetClass() == CLASS_MAGE && pMember->IsAlive() && pMember->IsInMap(me))
+                            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                                ready += pAI->m_spells.mage.pFrostNova && pMember->IsSpellReady(pAI->m_spells.mage.pFrostNova) ? 1 : 0;
+            if (ready < PB_GLUTH_NOVA_SAVE_MAGES)
+                ending = 0;
+        }
+        if (ending && CanTryToCastSpell(me, m_spells.mage.pFrostNova))
+        {
+            bool mine = false;
+            {
+                std::lock_guard<std::mutex> lock(s_gluthMutex);
+                auto itr = s_gluth.find(pGluth->GetObjectGuid());
+                if (itr != s_gluth.end() && (!itr->second.pileNovaMs || WorldTimer::getMSTimeDiff(itr->second.pileNovaMs, now) >= PB_GLUTH_PILE_NOVA_GAP_MS))
+                {
+                    itr->second.pileNovaMs = now;
+                    ++itr->second.pileNovas;
+                    mine = true;
+                }
+            }
+            if (mine && DoCastSpell(me, m_spells.mage.pFrostNova) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: Frost Nova on the chow pile (%u chows unrooted or root ending)", me->GetName(),
+                    ending);
+                return true;
+            }
+        }
+    }
+
+    // Roar: the cover tank, and fury warriors within his 20 yd, use Berserker Rage just before it (stance dance for the tank).
+    SpellEntry const* pRage = m_spells.warrior.pBerserkerRage;
+    if (me->GetClass() == CLASS_WARRIOR && pRage)
+    {
+        if (m_nefStanceDanceMs && me->GetShapeshiftForm() == FORM_BERSERKERSTANCE &&
+            WorldTimer::getMSTimeDiff(m_nefStanceDanceMs, now) < PB_NEF_STANCE_DANCE_MS)
+        {
+            if (!me->HasAura(pRage->Id) && CastBerserkerRageStance("Gluth's Roar"))
+                return true;
+            return true; // in Berserker Stance for the Rage: the rotation must not switch back yet
+        }
+        m_nefStanceDanceMs = 0;
+        // Try 12:41 (Roar 2: all 3 Gluth tanks feared, he took fury warrior Amiqaxiyim - unfeared by its own Rage - and killed it at
+        // +42 s): a fury warrior uses its Rage only once the cover tank has its Rage up (else it stays fearable: a feared damage dealer
+        // loses 5 s, an unfeared one above feared tanks gets him).
+        Unit const* pCover = roarCoverGuid.IsEmpty() ? nullptr : me->GetMap()->GetUnit(roarCoverGuid);
+        bool const fury = m_role == ROLE_MELEE_DPS && me->IsWithinDist(pGluth, 22.0f) && roarIn <= int32(PB_GLUTH_FURY_AHEAD_MS) &&
+            pCover && pCover->IsAlive() && pCover->HasAura(pRage->Id);
+        if ((roarCoverMe || fury) && roarIn <= int32(PB_GLUTH_RAGE_AHEAD_MS) && roarIn > -2000 && !me->HasAura(pRage->Id) &&
+            me->IsSpellReady(pRage))
+        {
+            char why[64];
+            snprintf(why, sizeof(why), "Gluth's Roar due in %.1f s%s", roarIn / 1000.0f, roarCoverMe ? ", Roar cover tank" : "");
+            if (CastBerserkerRageStance(why))
+                return true;
+        }
+    }
+
+    // Hunters (user 2026-11-27 after the kill: "have hunters start shooting the ones in range with Distracting Shot to get them to the
+    // tanks and ranged group"): a walking full chow that hits a member who is no chow tank and no hunter, in shot range: the one nearest
+    // to him first; one hunter per chow (claim 6 s). It comes to the hunter (on the pile side), the chow tanks fetch it there.
+    if (me->GetClass() == CLASS_HUNTER && m_spells.hunter.pDistractingShot && me->IsSpellReady(m_spells.hunter.pDistractingShot) &&
+        !me->IsNonMeleeSpellCasted(false))
+    {
+        std::list<Creature*> chows;
+        me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 45.0f);
+        Creature* pShot = nullptr;
+        float shotYd = 0.0f;
+        for (Creature* pChow : chows)
+        {
+            if (!pChow->IsAlive() || pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT || pChow->HasAuraType(SPELL_AURA_MOD_ROOT))
+                continue;
+            Unit const* pOn = pChow->GetVictim();
+            if (!pOn || !pOn->IsPlayer() || GetGluthJob(pOn) == 2 || pOn->GetClass() == CLASS_HUNTER ||
+                !CanTryToCastSpell(pChow, m_spells.hunter.pDistractingShot))
+                continue;
+            {
+                std::lock_guard<std::mutex> lock(s_gluthMutex);
+                auto itr = s_gluth.find(pGluth->GetObjectGuid());
+                if (itr != s_gluth.end())
+                {
+                    auto claim = itr->second.distractClaims.find(pChow->GetObjectGuid());
+                    if (claim != itr->second.distractClaims.end() && WorldTimer::getMSTimeDiff(claim->second, now) < 6000)
+                        continue;
+                }
+            }
+            float const yd = pChow->GetDistance2d(pGluth);
+            if (!pShot || yd < shotYd)
+            {
+                pShot = pChow;
+                shotYd = yd;
+            }
+        }
+        if (pShot && DoCastSpell(pShot, m_spells.hunter.pDistractingShot) == SPELL_CAST_OK)
+        {
+            {
+                std::lock_guard<std::mutex> lock(s_gluthMutex);
+                auto itr = s_gluth.find(pGluth->GetObjectGuid());
+                if (itr != s_gluth.end())
+                    itr->second.distractClaims[pShot->GetObjectGuid()] = now;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: Distracting Shot on %s (on %s, %.0f yd from him)", me->GetName(),
+                GetLogName(pShot).c_str(), pShot->GetVictim() ? pShot->GetVictim()->GetName() : "nobody", shotYd);
+            return true;
+        }
+    }
+
+    // Warlocks (user 2026-11-27: "locks are not aoeing ... they just drain life"; try 11:09 after Decimate 1: Shadow Bolt 5, Shadowburn 3,
+    // Drain Life 2, no area spell - plan line aoe off): Rain of Fire on the decimated chow with the most decimated chows within 8 yd
+    // (at least 3), never where a chow that still fights stands within 10 yd (damage breaks the pile's roots).
+    if (me->GetClass() == CLASS_WARLOCK && m_role == ROLE_RANGE_DPS && m_spells.warlock.pRainOfFire && !me->IsNonMeleeSpellCasted(false))
+    {
+        std::list<Creature*> chows;
+        me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, 45.0f);
+        Creature* pBest = nullptr;
+        uint32 bestNear = 0;
+        for (Creature* pChow : chows)
+        {
+            if (!pChow->IsAlive() || pChow->GetHealthPercent() > PB_GLUTH_DECIMATED_PCT)
+                continue;
+            uint32 packed = 0;
+            bool fighter = false;
+            for (Creature const* pOther : chows)
+            {
+                if (!pOther->IsAlive())
+                    continue;
+                float const yd = pOther->GetDistance2d(pChow);
+                if (pOther->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT)
+                    packed += yd <= 8.0f ? 1 : 0;
+                else
+                    fighter = fighter || yd <= 10.0f;
+            }
+            if (!fighter && packed > bestNear)
+            {
+                bestNear = packed;
+                pBest = pChow;
+            }
+        }
+        if (pBest && bestNear >= 3)
+        {
+            m_gluthAeCast = true; // aoe off plan: this call passes CanTryToCastSpell
+            bool const cast = CanTryToCastSpell(pBest, m_spells.warlock.pRainOfFire) &&
+                DoCastSpell(pBest, m_spells.warlock.pRainOfFire) == SPELL_CAST_OK;
+            m_gluthAeCast = false;
+            if (cast)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: Rain of Fire on %u decimated chows", me->GetName(), bestNear);
+                return true;
+            }
+        }
+    }
+
+    // Mages: decimated chows within Arcane Explosion reach and no chow that still fights near: Frost Nova, then Arcane Explosion.
+    // Try 23:16: one Frost Nova per wave (Decimate 1: 14 of 17 rooted, 0 eaten; Decimate 2: 8 of 17 rooted, 11 EATEN): every mage
+    // with a walking (unrooted) decimated chow in its Nova reach casts one, PB_GLUTH_NOVA_GAP_MS after the last mage's.
+    if (me->GetClass() == CLASS_MAGE && m_role == ROLE_RANGE_DPS && m_spells.mage.pArcaneExplosion && !me->IsNonMeleeSpellCasted(false))
+    {
+        std::list<Creature*> chows;
+        me->GetCreatureListWithEntryInGrid(chows, PB_GLUTH_CHOW, PB_GLUTH_AE_SAFE_YD + 10.0f);
+        uint32 decNear = 0, walkingNear = 0;
+        bool fighterNear = false;
+        for (Creature const* pChow : chows)
+        {
+            if (!pChow->IsAlive())
+                continue;
+            if (pChow->GetHealthPercent() <= PB_GLUTH_DECIMATED_PCT)
+            {
+                if (me->IsWithinDist(pChow, PB_GLUTH_AE_YD))
+                    ++decNear;
+                if (me->IsWithinDist(pChow, PB_GLUTH_NOVA_YD) && !pChow->HasAuraType(SPELL_AURA_MOD_ROOT))
+                    ++walkingNear;
+            }
+            else if (me->IsWithinDist(pChow, PB_GLUTH_AE_SAFE_YD))
+                fighterNear = true;
+        }
+        if (walkingNear || (decNear && !fighterNear))
+        {
+            SpellEntry const* pNova = m_spells.mage.pFrostNova;
+            if (walkingNear && pNova && me->IsSpellReady(pNova) && CanTryToCastSpell(me, pNova))
+            {
+                bool mine = false;
+                {
+                    std::lock_guard<std::mutex> lock(s_gluthMutex);
+                    auto itr = s_gluth.find(pGluth->GetObjectGuid());
+                    if (itr != s_gluth.end() && (!itr->second.lastNovaMs || WorldTimer::getMSTimeDiff(itr->second.lastNovaMs, now) >= PB_GLUTH_NOVA_GAP_MS))
+                    {
+                        itr->second.lastNovaMs = now;
+                        ++itr->second.novas;
+                        mine = true;
+                    }
+                }
+                if (mine && DoCastSpell(me, pNova) == SPELL_CAST_OK)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gluth] %s: Frost Nova on %u walking decimated chows", me->GetName(), walkingNear);
+                    return true;
+                }
+            }
+            if (!decNear || fighterNear)
+                return false;
+            // Try 13:00 (Decimate 1: Arcane Explosion / Rain of Fire broke the roots, every mage was in its global cooldown, 5 chows walked
+            // to him 6-9 s after it): the 2 lowest-numbered mages with Frost Nova ready cast no Arcane Explosion while decimated chows
+            // live - they keep Nova and the global cooldown free for a chow that breaks out.
+            if (pNova && me->IsSpellReady(pNova))
+            {
+                uint32 lowerReady = 0;
+                if (Group* pGroup = me->GetGroup())
+                    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+                        if (Player* pMember = itr->getSource())
+                            if (pMember != me && pMember->GetClass() == CLASS_MAGE && pMember->IsAlive() && pMember->IsInMap(me))
+                                if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                                    if (pAI->GetClassNumber() < GetClassNumber() && pAI->m_spells.mage.pFrostNova &&
+                                        pMember->IsSpellReady(pAI->m_spells.mage.pFrostNova))
+                                        ++lowerReady;
+                if (lowerReady < 2)
+                    return true; // Nova standby: nothing else this tick
+            }
+            m_gluthAeCast = true; // aoe off plan: this call passes CanTryToCastSpell
+            bool const cast = CanTryToCastSpell(me, m_spells.mage.pArcaneExplosion) &&
+                DoCastSpell(me, m_spells.mage.pArcaneExplosion) == SPELL_CAST_OK;
+            m_gluthAeCast = false;
+            if (cast)
+            {
+                std::lock_guard<std::mutex> lock(s_gluthMutex);
+                auto itr = s_gluth.find(pGluth->GetObjectGuid());
+                if (itr != s_gluth.end())
+                    ++itr->second.aeCasts;
+                return true;
+            }
+        }
+    }
+    return false;
 }

@@ -2548,7 +2548,7 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
         tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
-        leverPull || (hasProfile && profile.extras.maex)); // 41 Maexxna: off-tanks wait on pre_raid until she is on the MT
+        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth))); // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
@@ -6701,6 +6701,12 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             if (planSpot.style == PB_SPOT_SPREAD && planSpot.name.compare(0, 3, "mt+") == 0)
                 num("cthunspread", int32(planSpot.yards + 0.5f), 8, 20, "Raid spot yards (then Save raid spot)");
     }
+    // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
+    if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
+    {
+        PlanReply(pLeader, prefix + "threatmode~choice~" + (ex.threatTimer ? "timer" : "auto") + "~auto,timer~~Threat (auto = cap, timer = stops only)");
+        num("dpsstop", int32(ex.dpsStopS), 1, 10, "DPS stop timer s (timer mode)");
+    }
     // 2026-11-18 (user round 2: "low HP cooldowns at a panel %, default 20"): plan line lowhp; 0 = off.
     if (ex.lowHpPct || !ex.hideCastSpells.empty())
         num("lowhp", int32(ex.lowHpPct), 0, 50, "Low HP cooldowns at %");
@@ -7937,7 +7943,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             if (command[0] != '.')
                 command = "." + command;
             // 39 C'Thun (self-test 23:31: "Save raid spot / wait" buttons did nothing): a spot save is the one plan command a button may run.
-            if (ToLowerText(command).compare(0, 14, ".partybot plan") == 0 && ToLowerText(command).compare(0, 19, ".partybot plan save") != 0)
+            // User 2026-11-27 (Gluth "Threat auto / Threat timer / Stop Ns" buttons were skipped): a setting change may run too.
+            if (ToLowerText(command).compare(0, 14, ".partybot plan") == 0 && ToLowerText(command).compare(0, 19, ".partybot plan save") != 0 &&
+                ToLowerText(command).compare(0, 18, ".partybot plan set") != 0)
             {
                 PlanReply(pPlayer, title + ": skipped " + command + " (a plan button cannot run plan commands).");
                 continue;
@@ -8010,12 +8018,19 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 36 Four Horsemen: mark ranges, spell range, Meteor stack, Holy Wrath spacing, rest out of every mark.
             std::string const fhmProblems = plan.extras.fhm && missing.empty() ?
                 PartyBotAI::CheckFhmSpots(spots, inMap ? pPlayer->GetMap() : nullptr) : std::string();
-            if (!missing.empty())
-                answer(false, "Not saved yet: " + missing + ". Stand on each place and click its button.");
-            else if (!fhmProblems.empty())
-                answer(false, fhmProblems + ". Save it again.");
-            else if (!anchorProblems.empty())
-                answer(false, anchorProblems);
+            // 2026-11-26 (user, Gluth: "I FORBID you preventing me to save spots ... never ever put this red text"): the Spots step never
+            // blocks and never shows red: unsaved spots and rule remarks are a plain note (the bots without a spot use their role spot).
+            if (!missing.empty() || !fhmProblems.empty() || !anchorProblems.empty())
+            {
+                std::string note = "Spots step done.";
+                if (!missing.empty())
+                    note += " Not saved (optional): " + missing + ".";
+                if (!fhmProblems.empty())
+                    note += " Note: " + fhmProblems + ".";
+                if (!anchorProblems.empty())
+                    note += " Note: " + anchorProblems;
+                answer(true, note);
+            }
             else if (anchors)
             {
                 RemoveSuggestMarkers(leaderGuid, "Spots green"); // 2026-11-22
@@ -8025,7 +8040,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 2026-11-17 (user Chromaggus: "remove all of this red text"): placement remarks never block the Spots step of a
             // breath-hiding plan (Check still lists them).
             else if (!onHide.empty() && plan.extras.hideCastSpells.empty())
-                answer(false, onHide + ". Save it again.");
+                answer(true, "Spots step done. Note: " + onHide + ".");
             else
             {
                 RemoveSuggestMarkers(leaderGuid, "Spots green"); // 2026-11-22
@@ -8136,6 +8151,13 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             }
             else if (key == "cthungap" && p.extras.cthun && range(0, 30)) { p.extras.cthunGapYd = uint8(number); shown = number ? value + " yd" : std::string("all at once"); }
             else if (key == "lowhp" && range(0, 50)) { p.extras.lowHpPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
+            else if (key == "threatmode" && (value == "auto" || value == "timer"))
+            {
+                p.extras.threatTimer = value == "timer";
+                shown = value == "timer" ? "timer (no threat cap; damage dealers stop " + std::to_string(p.extras.dpsStopS) + " s at a mechanic)" :
+                    std::string("auto (threat cap)");
+            }
+            else if (key == "dpsstop" && range(1, 10)) { p.extras.dpsStopS = uint8(number); shown = value + " s"; }
             else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
             {
                 p.extras.leverRogue = uint32(number);
