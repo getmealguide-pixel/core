@@ -212,6 +212,7 @@ struct boss_loathebAI : public ScriptedAI
     boss_loathebAI(Creature* pCreature) : ScriptedAI(pCreature)
     {
         int randLoc = urand(0, 1);
+        m_sporeSide = uint8(randLoc);
         for (int i = 0; i < 3; i++)
             SporeLoc[i] = SporeLocs[randLoc][i];
 
@@ -236,6 +237,13 @@ struct boss_loathebAI : public ScriptedAI
     EventMap events;
     uint32 numDooms;
     float SporeLoc[3];
+    uint8 m_sporeSide;            // PartyBot plan (2026-11-27): which SporeLocs entry this spawn uses; read only
+
+    // PartyBot Loatheb plan (PartyBotAI.cpp GetLoathebSporeSide): 1 = SporeLocs[0], 2 = SporeLocs[1]. No mechanic is changed.
+    uint32 GetData(uint32 uiType) override
+    {
+        return uiType == 77011 ? uint32(m_sporeSide) + 1 : 0;
+    }
 
     uint32 stalkSpawnCooldowns[20];
     std::vector<uint8> availableEyeLocs;

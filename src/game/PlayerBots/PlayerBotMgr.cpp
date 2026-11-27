@@ -2548,7 +2548,7 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
         tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
-        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth))); // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
+        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb))); // 43 Loatheb too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
@@ -6701,6 +6701,28 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             if (planSpot.style == PB_SPOT_SPREAD && planSpot.name.compare(0, 3, "mt+") == 0)
                 num("cthunspread", int32(planSpot.yards + 0.5f), 8, 20, "Raid spot yards (then Save raid spot)");
     }
+    // 43 Loatheb (user 2026-11-27: "every tunable value needs a UI control"): own panel section (label prefix "LOATHEB: "; short labels:
+    // the panel buttons cut long ones, user screenshot 19:3x). Warlock curses: the existing Settings switch (no duplicate).
+    if (ex.loatheb)
+    {
+        static char const* const orders[] = { "priest", "shaman", "druid" };
+        PlanReply(pLeader, prefix + "lqorder~choice~" + orders[ex.lqOrder < 3 ? ex.lqOrder : 0] + "~priest,shaman,druid~~LOATHEB: Queue first");
+        num("lqgap", ex.lqGapS, 1, 15, "LOATHEB: Queue gap s");
+        num("lqbelow", ex.lqBelowPct, 50, 100, "LOATHEB: Queue heal below %");
+        num("lqemerg", ex.lqEmergPct, 0, 60, "LOATHEB: No gap below % (0=off)");
+        num("sporegroups", ex.sporeGroups, 0, 8, "LOATHEB: Spore groups (0=off)");
+        flag("sporehealers", ex.sporeHealers, "LOATHEB: Spore healers");
+        num("sporeahead", ex.sporeAheadS, 0, 10, "LOATHEB: Spore walk s before");
+        num("sporewait", ex.sporeWaitS, 0, 15, "LOATHEB: Spore kill latest s");
+        flag("shadowpot", ex.loathPot, "LOATHEB: Shadow pot");
+        PlanReply(pLeader, prefix + "meleepot~choice~" + (ex.meleeNature ? "nature" : "shadow") + "~shadow,nature~~LOATHEB: Melee pot");
+        num("lifepct", ex.lifePct, 10, 70, "LOATHEB: Healthstone below %");
+        num("raidheal", ex.raidHealPct, 0, 60, "LOATHEB: Spare heals below % (0=off)");
+        num("healdmgmana", ex.healDmgMana, 0, 80, "LOATHEB: Healer damage above mana %");
+        num("bandagepct", ex.bandagePct, 0, 90, "LOATHEB: Bandage below % (0=off)");
+        flag("bandagestep", ex.bandageStep, "LOATHEB: Melee step-out");
+        flag("sporechase", ex.sporeChase, "LOATHEB: Spore follow");
+    }
     // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
     if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
     {
@@ -6749,6 +6771,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         std::transform(slot.begin(), slot.end(), slot.begin(), ::toupper);
         PlanReply(pLeader, infoPrefix + slot + " healers: " + line);
     }
+    if (ex.loatheb) // 43 Loatheb: spore groups and heal queue slots (Info view)
+        for (std::string const& line : PartyBotAI::GetLoathebAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
     if (!plan.healMelee.empty())
     {
         std::string line;
@@ -7568,6 +7593,11 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 line += (line.empty() ? "" : ", ") + text;
             PlanReply(pPlayer, "Numbers " + entry.first + ": " + line);
         }
+        // 43 Loatheb (user 2026-11-27: "show which bot is in which spore group and who heals in which queue slot"): with the plan on.
+        PartyBotBossProfile activeLoatheb;
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.loatheb)
+            for (std::string const& text : PartyBotAI::GetLoathebAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Loatheb " + text);
         return true;
     }
 
@@ -7659,6 +7689,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 }
             }
             PlanReply(pPlayer, "Check " + title + ": main tank now: " + mtName + "." + (noSpot.empty() ? "" : " " + noSpot + "."));
+            // 43 Loatheb: spore groups and heal queue (the same lines as Show numbers).
+            if (plan.extras.loatheb)
+                for (std::string const& text : PartyBotAI::GetLoathebAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
         for (PartyBotSpot const& spot : spots)
@@ -8158,6 +8192,29 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                     std::string("auto (threat cap)");
             }
             else if (key == "dpsstop" && range(1, 10)) { p.extras.dpsStopS = uint8(number); shown = value + " s"; }
+            // 43 Loatheb (panel section LOATHEB).
+            else if (key == "lqorder" && p.extras.loatheb && (value == "priest" || value == "shaman" || value == "druid"))
+            {
+                p.extras.lqOrder = value == "priest" ? 0 : value == "shaman" ? 1 : 2;
+                shown = value + " first";
+            }
+            else if (key == "lqgap" && p.extras.loatheb && range(1, 15)) { p.extras.lqGapS = uint8(number); shown = value + " s"; }
+            else if (key == "lqbelow" && p.extras.loatheb && range(50, 100)) { p.extras.lqBelowPct = uint8(number); shown = value + "%"; }
+            else if (key == "lqemerg" && p.extras.loatheb && range(0, 60)) { p.extras.lqEmergPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
+            else if (key == "sporegroups" && p.extras.loatheb && range(0, 8)) { p.extras.sporeGroups = uint8(number); shown = number ? value : std::string("off (anyone kills spores)"); }
+            else if (key == "sporeahead" && p.extras.loatheb && range(0, 10)) { p.extras.sporeAheadS = uint8(number); shown = value + " s"; }
+            else if (key == "sporewait" && p.extras.loatheb && range(0, 15)) { p.extras.sporeWaitS = uint8(number); shown = value + " s"; }
+            else if (key == "lifepct" && p.extras.loatheb && range(10, 70)) { p.extras.lifePct = uint8(number); shown = value + "%"; }
+            else if (key == "bandagepct" && p.extras.loatheb && range(0, 90)) { p.extras.bandagePct = uint8(number); shown = number ? value + "%" : std::string("off"); }
+            else if (key == "raidheal" && p.extras.loatheb && range(0, 60)) { p.extras.raidHealPct = uint8(number); shown = number ? value + "%" : std::string("off"); }
+            else if (key == "healdmgmana" && p.extras.loatheb && range(0, 80)) { p.extras.healDmgMana = uint8(number); shown = value + "%"; }
+            else if ((key == "sporehealers" || key == "shadowpot" || key == "bandagestep" || key == "sporechase") && p.extras.loatheb && onOff)
+            {
+                (key == "sporehealers" ? p.extras.sporeHealers : key == "shadowpot" ? p.extras.loathPot :
+                    key == "sporechase" ? p.extras.sporeChase : p.extras.bandageStep) = value == "on";
+                shown = value;
+            }
+            else if (key == "meleepot" && p.extras.loatheb && (value == "shadow" || value == "nature")) { p.extras.meleeNature = value == "nature"; shown = value; }
             else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
             {
                 p.extras.leverRogue = uint32(number);
@@ -8198,6 +8255,9 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (isActive)
             PartyBotAI::SetActiveBossProfile(leaderGuid, &target);
         PlanReply(pPlayer, title + ": " + key + " = " + shown + " (saved" + (isActive ? ", active now)." : ", used when the plan is on)."));
+        // 43 (user 2026-11-27 acceptance: "each control changes the behaviour when clicked, verified in the log"): every change logged.
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s setting %s = %s (%s)", pPlayer->GetName(), title.c_str(), key.c_str(),
+            shown.c_str(), isActive ? "active now" : "saved, plan off");
         if (key == "maintank" && isActive)
             PlanReply(pPlayer, ApplyMainTank(pPlayer, target.mainTank));
         SendPlanSettings(pPlayer, target, isActive);

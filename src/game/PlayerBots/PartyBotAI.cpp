@@ -639,6 +639,15 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
     // spell during the 1.5 s cast (IsFearGcdHeld).
     if (IsFearGcdHeld(pSpellEntry))
         return false;
+    // 43 Loatheb (Corrupted Mind): nothing helpful except the queue heal (and totems right after it); see IsLoathebHelpBlocked.
+    if (IsLoathebHelpBlocked(pSpellEntry))
+        return false;
+    // 43 Loatheb (try 19:39, spore 3: three 3 s Shadow Bolts, the spore crawled away meanwhile, Bloom on nobody): on a spore no spell
+    // with a cast over 1.5 s, no channel, no damage-over-time without a direct part.
+    if (pTarget && pTarget->GetTypeId() == TYPEID_UNIT && pTarget->GetEntry() == 16286 &&
+        (pSpellEntry->GetCastTime(me) > 1500 || pSpellEntry->IsChanneledSpell() || (!pSpellEntry->HasEffect(SPELL_EFFECT_SCHOOL_DAMAGE) &&
+        (pSpellEntry->HasAura(SPELL_AURA_PERIODIC_DAMAGE) || pSpellEntry->HasAura(SPELL_AURA_PERIODIC_LEECH)))) && IsLoathebPlan())
+        return false;
 
     // 2026-11-19 10:31 (bowoff plans: a hunter in a 3 s Aimed Shot does not think until the cast ends and missed the bow-off
     // window; its Rhok'delar broke): no cast-time or channeled hunter spell within PB_BOWOFF_NO_CAST_MS of his class call.
@@ -2069,6 +2078,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     if (UpdateGluth())
         return;
 
+    // 43 Loatheb plan (line loatheb): heal queue (healers), spore trips, melee bandage step-out; [Loatheb] log lines.
+    if (UpdateLoatheb())
+        return;
+
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
         return;
@@ -2857,7 +2870,7 @@ void PartyBotAI::StartOnSpotPullWait()
     // to spot ranged at B-Go, inside his ~23 yd patrol aggro, and pulled him 4.6 s later): a non-tank with a prepare spot waits there
     // like on a hide spot and walks to its fight spot once he is on the MT on spot mt.
     // 41 Maexxna: the same (everyone but the MT waits on pre_raid).
-    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan()) && !GetPrepareSpotName().empty())
+    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()) && !GetPrepareSpotName().empty())
     {
         std::string const name = GoToPrepareSpot(); // a move order keeps the wait
         m_pullWaitOnHide = true;
@@ -5160,6 +5173,10 @@ bool PartyBotAI::UpdateSurvival()
     if (!me->IsInCombat() || IsInDuel() || me->IsNonMeleeSpellCasted(false, false, true))
         return false;
 
+    // 43 Loatheb: the plan's own rules (lifepct, shadowpot / meleepot, bandagepct) instead of the generic ones below.
+    if (IsLoathebPlan())
+        return UpdateLoathebSurvival();
+
     // Healing potion: warriors, rogues and tanks only, while hit and low.
     if (!me->GetAttackers().empty() && me->GetHealthPercent() < PB_POTION_HEALTH_PCT &&
        (me->GetClass() == CLASS_WARRIOR || me->GetClass() == CLASS_ROGUE || m_role == ROLE_TANK))
@@ -5608,6 +5625,9 @@ void PartyBotAI::QueueConsumes(char const* why)
     // 36 Four Horsemen: Greater Shadow Protection Potion before the pull (marks, Void Zones), at Get in position.
     if (IsFhmPlan() && !bossGo)
         m_consumeQueue.push_back(PB_ITEM_SHADOW_PROTECTION);
+    // 43 Loatheb (shadowpot on): Greater Shadow Protection Potion before the pull (Doom); melee the nature one with meleepot nature.
+    if (IsLoathebPlan() && !bossGo && m_planCache.loathPot)
+        m_consumeQueue.push_back(m_planCache.meleeNature && m_role == ROLE_MELEE_DPS ? PB_ITEM_NATURE_PROTECTION : PB_ITEM_SHADOW_PROTECTION);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -5775,6 +5795,18 @@ bool PartyBotAI::ShouldBandage(char const*& why) const
     // Pain for ~4 s, takeover 20.5 s): a Twins warlock seat never bandages in a fight (healers heal it, it keeps casting).
     if (IsTwinsPlan() && IsTwinsWarlockSeat(GetTwinsSeat(me)))
         return false;
+
+    // 43 Loatheb: never under Doom (its hit breaks the bandage); bandagepct for everyone but tanks (0 = none); melee with bandagestep
+    // only on spot bandage (UpdateLoatheb walks them there; in the Poison Aura every tick breaks it).
+    if ((m_role != ROLE_TANK || m_loathebTrip == 2) && IsLoathebPlan())
+    {
+        RefreshPlanCache();
+        if (!m_planCache.bandagePct || IsLoathebBandageBlocked() || me->GetHealthPercent() >= float(m_planCache.bandagePct) ||
+            ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && m_planCache.bandageStep && m_loathebTrip != 2))
+            return false;
+        why = "Loatheb: health below bandagepct";
+        return true;
+    }
 
     float const healthPct = me->GetHealthPercent();
     switch (m_role)
@@ -8057,6 +8089,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
         return true;
     // 42 Gluth: a chow is the chow tanks' (decimated: the damage dealers'); Gluth is not the chow tanks'.
     if (IsGluthForbidden(pTarget))
+        return true;
+    // 43 Loatheb: a spore only for the group whose turn it is, once its members stand in 10 yd (never near his target).
+    if (IsLoathebForbidden(pTarget))
         return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
@@ -10831,6 +10866,55 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
         }
         else if (key == "gluth")
             profile.extras.gluth = true; // 42: Gluth rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "loatheb")
+            profile.extras.loatheb = true; // 43: Loatheb rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "lqorder") // 43 Loatheb: the class that heals first in the queue
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (word == "priest" || word == "shaman" || word == "druid")
+                profile.extras.lqOrder = word == "priest" ? 0 : word == "shaman" ? 1 : 2;
+            else
+                problem("lqorder needs priest, shaman or druid");
+        }
+        else if (key == "lqgap" || key == "lqbelow" || key == "lqemerg" || key == "sporegroups" || key == "sporeahead" ||
+            key == "sporewait" || key == "lifepct" || key == "bandagepct" || key == "raidheal" || key == "healdmgmana") // 43 Loatheb numbers (ranges as the panel)
+        {
+            int value = -1;
+            in >> value;
+            PartyBotPlanExtras& ex = profile.extras;
+            struct { char const* name; uint8* field; int low, high; } const rows[] = {
+                { "lqgap", &ex.lqGapS, 1, 15 }, { "lqbelow", &ex.lqBelowPct, 50, 100 }, { "lqemerg", &ex.lqEmergPct, 0, 60 },
+                { "sporegroups", &ex.sporeGroups, 0, 8 }, { "sporeahead", &ex.sporeAheadS, 0, 10 }, { "sporewait", &ex.sporeWaitS, 0, 15 },
+                { "lifepct", &ex.lifePct, 10, 70 }, { "bandagepct", &ex.bandagePct, 0, 90 }, { "raidheal", &ex.raidHealPct, 0, 60 },
+                { "healdmgmana", &ex.healDmgMana, 0, 80 } };
+            for (auto const& row : rows)
+                if (key == row.name)
+                {
+                    if (value >= row.low && value <= row.high)
+                        *row.field = uint8(value);
+                    else
+                        problem(key + " needs " + std::to_string(row.low) + " to " + std::to_string(row.high));
+                }
+        }
+        else if (key == "sporehealers" || key == "shadowpot" || key == "bandagestep" || key == "sporechase") // 43 Loatheb switches
+        {
+            bool on = true;
+            onOff(in, on, key.c_str());
+            (key == "sporehealers" ? profile.extras.sporeHealers : key == "shadowpot" ? profile.extras.loathPot :
+                key == "sporechase" ? profile.extras.sporeChase : profile.extras.bandageStep) = on;
+        }
+        else if (key == "meleepot") // 43 Loatheb: melee drink shadow (Doom) or nature (Poison Aura) protection
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (word == "shadow" || word == "nature")
+                profile.extras.meleeNature = word == "nature";
+            else
+                problem("meleepot needs shadow or nature");
+        }
         else if (key == "feigntrap") // 42: feigntrap off = no automatic Feign Death + Frost Trap of hunters (no line: on)
         {
             bool on = true;
@@ -11362,6 +11446,18 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "# threatmode auto|timer: auto = the threat cap line; timer = no threat cap at all: damage dealers only stop dpsstop <s> (1-10,\n"
             "#   default 3) when a mechanic needs it (Gluth: his tank stops for the Mortal Wound swap; a Roar leaves him off his tanks).\n"
             "# feigntrap off: hunters do not Feign Death + Frost Trap on their own in this fight (no line: they do, every boss plan).\n"
+            "# loatheb: Loatheb. Healers (Corrupted Mind: one heal a minute) heal only his target, one at a time in queue order (lqorder\n"
+            "#   priest|shaman|druid first, then class numbers), lqgap <s> between heal starts, only below lqbelow <pct>, no gap below\n"
+            "#   lqemerg <pct>; otherwise they cast damage spells, no buffs / totems / dispels (totems only right after their own heal).\n"
+            "#   sporegroups <n> groups of 5 (warriors, rogues, mages, warlocks, hunters, then healers if sporehealers on) take turns: the\n"
+            "#   group walks to spot spore_a / spore_b (the one nearest the spore point) sporeahead <s> before the spawn and kills the\n"
+            "#   spore once all its members are in 10 yd (at the latest sporewait <s> after it came). shadowpot on: Greater Shadow\n"
+            "#   Protection Potion before the pull and whenever the shield is gone (meleepot nature: melee the nature one). lifepct <pct>:\n"
+            "#   Healthstone (shadowpot off: then a healing potion; shadowpot on: the potion cooldown is only for protection potions).\n"
+            "#   bandagepct <pct>: bandage below it (not under Doom); bandagestep on: melee and off-tanks he does not hit walk to spot\n"
+            "#   bandage (out of the Poison Aura) for it. raidheal <pct> (0 = off): spare queue heals (his target above lqbelow, 4+\n"
+            "#   healers ready) on the lowest member below pct. sporechase on: the spore group walks after its crawling spore. healdmgmana <pct>:\n"
+            "#   healers cast damage spells only above this mana. [Loatheb] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -11635,6 +11731,27 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "maexxna\n";
     if (ex.gluth)
         file << "gluth\n";
+    if (ex.loatheb)
+    {
+        static char const* const orders[] = { "priest", "shaman", "druid" };
+        file << "loatheb\n";
+        file << "lqorder " << orders[ex.lqOrder < 3 ? ex.lqOrder : 0] << '\n';
+        file << "lqgap " << uint32(ex.lqGapS) << '\n';
+        file << "lqbelow " << uint32(ex.lqBelowPct) << '\n';
+        file << "lqemerg " << uint32(ex.lqEmergPct) << '\n';
+        file << "sporegroups " << uint32(ex.sporeGroups) << '\n';
+        file << "sporehealers " << (ex.sporeHealers ? "on" : "off") << '\n';
+        file << "sporeahead " << uint32(ex.sporeAheadS) << '\n';
+        file << "sporewait " << uint32(ex.sporeWaitS) << '\n';
+        file << "shadowpot " << (ex.loathPot ? "on" : "off") << '\n';
+        file << "meleepot " << (ex.meleeNature ? "nature" : "shadow") << '\n';
+        file << "lifepct " << uint32(ex.lifePct) << '\n';
+        file << "bandagepct " << uint32(ex.bandagePct) << '\n';
+        file << "bandagestep " << (ex.bandageStep ? "on" : "off") << '\n';
+        file << "raidheal " << uint32(ex.raidHealPct) << '\n';
+        file << "sporechase " << (ex.sporeChase ? "on" : "off") << '\n';
+        file << "healdmgmana " << uint32(ex.healDmgMana) << '\n';
+    }
     if (ex.feignTrapOff)
         file << "feigntrap off\n";
     if (ex.cthun)
@@ -14789,6 +14906,18 @@ std::string PartyBotAI::GetRoleSpotName() const
             return "adds";
         if (m_gatherPhase && IsGatherTank())
             return "";
+        // 43 Loatheb: spores at point b (this spawn) -> ranged / healers stand on ranged_b / healer_b (the b side), when saved.
+        if (m_planCache.loatheb && (m_role == ROLE_RANGE_DPS || m_role == ROLE_HEALER))
+        {
+            std::string const base = GetFightSpotName();
+            if ((base == "ranged" || base == "healer") && GetLoathebSporeSide() == 1)
+            {
+                std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+                if (FindSpot(spots, (base + "_b").c_str()))
+                    return base + "_b";
+            }
+            return base;
+        }
     }
     return GetFightSpotName();
 }
@@ -14809,6 +14938,14 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
         RefreshPlanCache();
         if (m_planCache.sidesOn || m_planCache.gatherEntry)
             add(GetFightSpotName());
+        // 43 Loatheb: both sides' ranged / healer spots are in use (the spore point decides at each spawn).
+        if (m_planCache.loatheb && (m_role == ROLE_RANGE_DPS || m_role == ROLE_HEALER))
+        {
+            std::string const base = GetFightSpotName();
+            add(base);
+            if (base == "ranged" || base == "healer")
+                add(base + "_b");
+        }
         if (m_planCache.sidesOn && m_planSide >= 0)
             add(m_role == ROLE_TANK ? (m_planSide ? "sideb_tank" : "sidea_tank") : (m_planSide ? "sideb" : "sidea"));
         // 2026-11-19: the MT's facing fence (UpdateNefFacing).
@@ -15058,7 +15195,7 @@ std::string PartyBotAI::GetPrepareSpotName() const
     if (IsGluthPlan() && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && FindSpot(spots, "mt"))
         return "mt";
     // 42 Gluth (aggro 49 yd, no sight check): the same.
-    if ((IsMaexPlan() || IsGluthPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
@@ -15130,7 +15267,7 @@ void PartyBotAI::LeavePrepareHold(char const* why)
     // 2026-11-17 (user Chromaggus: "when Chromaggus attacks the MT on spot mt, OT1 walks to the OT1 spot"): on a lever plan an
     // off-tank stays on its prepare (hide) spot; its off-tank wait walks it to its spot then (UpdateOffTankDelay).
     // 41 Maexxna: off-tanks wait on pre_raid the same way (her 40 yd aggro covers their spots next to the MT).
-    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan()))
+    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()))
     {
         m_prepareHold = true;
         return;
@@ -35337,8 +35474,11 @@ static std::mutex s_gluthMutex;
 static std::map<ObjectGuid, PartyBotGluthState> s_gluth; // guarded by s_gluthMutex
 
 // Threat timer mode (plan line threatmode timer): the reason damage dealers stop now, nullptr = none (Gluth events, TickGluthState).
+static char const* GetLoathebDpsStop(Creature const* pBoss, uint32 now); // 43 (Loatheb section below)
 char const* PartyBotAI::GetDpsStopReason(Creature const* pBoss) const
 {
+    if (pBoss && pBoss->GetEntry() == 16011) // 43 Loatheb: he turned to a non-tank
+        return GetLoathebDpsStop(pBoss, WorldTimer::getMSTime());
     if (!pBoss || pBoss->GetEntry() != PB_GLUTH_ENTRY)
         return nullptr;
     uint32 const now = WorldTimer::getMSTime();
@@ -36130,4 +36270,1100 @@ bool PartyBotAI::UpdateGluth()
         }
     }
     return false;
+}
+
+// ===================================================================================================================================
+// 43 Loatheb (plan line loatheb; tactic A approved by the user 2026-11-27: one MT + heal queue; facts: PROJECT_STATE "LOATHEB BRIEF
+// CHECKED", boss_loatheb.cpp, Spell.cpp 5409). Corrupted Mind: priests, druids, shamans (and paladins) carry 29194/29196/29198 from
+// 5 s; their next helpful cast starts a 60 s lock (29195/29197/29199) that blocks heals, dispels, Holy Nova and Power Word: Shield
+// (items never). So: healers heal only his target, one at a time in queue order (lqorder, then class numbers), lqgap s between heal
+// starts, only below lqbelow % (no gap below lqemerg %); the rest of the time they cast damage spells and nothing helpful (shamans
+// put totems down only right after their own queue heal: the lock runs anyway). Spores (one every 13 s at one of 2 fixed points per
+// instance, crawl 2 yd/s): sporegroups groups of 5 take turns; the group walks to spot spore_a / spore_b (the saved one nearest the
+// spore point) sporeahead s before the spawn and kills the spore once all its living members are within 10 yd (Fungal Bloom: the 5
+// nearest within 10 yd, 90 s, -100% threat, +50% melee / +60% spell crit), at the latest sporewait s after it came; 15 s later anyone
+// may kill it; never within 20 yd of his target (Bloom on the MT = no threat). Inevitable Doom (2:00, then every 30 s, every 15 s
+// after the 7th cast; 2550 shadow 10 s after the cast): Greater Shadow Protection Potion before the pull and again whenever the shield
+// is gone (shadowpot), Healthstone / healing potion below lifepct, bandage below bandagepct (never under Doom); melee walk to spot
+// bandage for it (bandagestep: out of the 10 yd Poison Aura). [Loatheb] log lines; numbers in every line that a panel value drives.
+// ===================================================================================================================================
+#define PB_LOATHEB_MAP 533
+#define PB_LOATHEB_ENTRY 16011
+#define PB_LOATHEB_SPORE 16286
+#define PB_LOATHEB_SEARCH 150.0f          // his leash is 100 yd (checklist); spores spawn ~45 yd from his spawn
+#define PB_LOATHEB_DOOM 29204             // Inevitable Doom: aura on everyone for 10 s, then 2550 shadow
+#define PB_LOATHEB_BLOOM 29232            // Fungal Bloom (90 s)
+#define PB_LOATHEB_TICK_MS 250
+#define PB_LOATHEB_SPORE_MS 13000         // first 13 s after the pull, then every 13 s (script EVENT_SUMMON_SPORE)
+#define PB_LOATHEB_DOOM_FIRST_MS 120000   // first Doom cast 2:00 after the pull
+#define PB_LOATHEB_DOOM_HIT_MS 10000      // its damage 10 s after the cast
+#define PB_LOATHEB_BLOOM_YD 8.0f          // a group member this near the spore (2D) counts as in its 10 yd (margin for walking)
+#define PB_LOATHEB_MT_SAFE_YD 20.0f       // a spore this near his target is never killed (its Bloom would reach the MT)
+#define PB_LOATHEB_FREE_AFTER_MS 15000    // a spore still alive sporewait + this long after it came: anyone (no tank) kills it
+#define PB_LOATHEB_TRIP_MAX_MS 30000      // a spore / bandage trip ends after this at the latest
+#define PB_LOATHEB_TOTEM_MS 3000          // after its queue heal landed a shaman may put totems down this long
+#define PB_LOATHEB_TURN_MS 2500           // a healer whose turn came and who has not started its heal by then loses the turn
+#define PB_LOATHEB_STEP_DOOM_MS 25000     // melee step out only when the next Doom hit is this far (walk + Poison Aura runs out + 8 s)
+#define PB_SPELL_NATURE_PROTECTION 17546  // Greater Nature Protection Potion shield aura
+#define PB_LOATHEB_POISON_AURA 29865      // Poison Aura: its nature damage ticks break a bandage
+#define PB_LOATHEB_NO_BANDAGE_MS 12000    // no bandage this long before its own spore trip (the walk would break it)
+#define PB_LOATHEB_EVOCATION_PCT 25.0f    // mages Evocate below this mana (the plan's potion cooldown is for shadow potions)
+#define PB_LOATHEB_TRIP_DUE_MS 4000       // a healer whose spore trip starts this soon gets no queue heal turn (the walk would cut it)
+#define PB_SPELL_POISON_CLEANSING_TOTEM 8166 // removes 1 poison from party members within 20 yd every 5 s (Poison Aura = poison)
+#define PB_LOATHEB_TOTEM_WALK_MS 12000    // a totem walk ends after this at the latest
+static float const s_loathebSporePts[2][2] = { { 2951.0f, -4016.0f }, { 2870.0f, -3978.0f } }; // boss_loatheb.cpp SporeLocs
+static uint32 const s_loathebMindAuras[] = { 29185, 29194, 29196, 29198 }; // Corrupted Mind (the debuff that procs the lock)
+static uint32 const s_loathebLockAuras[] = { 29195, 29197, 29199 };        // the 60 s lock
+
+static bool HasLoathebAura(Unit const* pUnit, uint32 const* ids, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (pUnit->HasAura(ids[i]))
+            return true;
+    return false;
+}
+static bool IsLoathebMindClass(uint8 cls)
+{
+    return cls == CLASS_PRIEST || cls == CLASS_DRUID || cls == CLASS_SHAMAN || cls == CLASS_PALADIN;
+}
+
+struct PartyBotLoathebSpore
+{
+    uint32 number = 0, spawnMs = 0, openMs = 0;
+    uint8 group = 0;                      // 1-based spore group whose turn it is (0 = no groups)
+    uint8 open = 0;                       // 0 closed, 1 its group may kill it, 2 anyone (no tank)
+    bool nearMtLogged = false, alive = true;
+    float x = 0.0f, y = 0.0f;
+};
+struct PartyBotLoathebState
+{
+    uint32 tickMs = 0, fightStartMs = 0;
+    // assignment (rebuilt each tick from the class numbers)
+    std::map<ObjectGuid, uint8> groupOf;  // bot -> spore group (1-based)
+    uint8 groupCount = 0;                 // non-empty spore groups
+    std::vector<ObjectGuid> queue;        // heal queue in slot order
+    // heal queue
+    ObjectGuid turn, casting, turnTarget; // turnTarget: whom the turn heals (his target, or a raid member: raidheal)
+    uint32 raidHeals = 0;
+    std::map<ObjectGuid, std::pair<uint32, float>> inFlight; // healer -> (cast end, heal amount) of running queue heals
+    uint32 turnMs = 0, castingUntilMs = 0, lastHealStartMs = 0, nextIdx = 0, noHealerLogMs = 0;
+    uint32 queueHeals = 0, emergHeals = 0, turnsLost = 0;
+    // spores
+    uint32 spores = 0, lastSporeMs = 0, sporesByGroup = 0, sporesLate = 0, sporesFree = 0, bloomGiven = 0;
+    std::map<ObjectGuid, PartyBotLoathebSpore> sporeMap;
+    uint32 bloomSpore = 0, bloomSporeMs = 0, bloomNew = 0;
+    std::string bloomNames;
+    std::set<ObjectGuid> bloomed;
+    // Doom
+    uint32 dooms = 0, lastDoomMs = 0, doomHitLogged = 0, shieldsAtCast = 0;
+    // threat timer stop, his target
+    uint32 dpsStopUntilMs = 0, nonTankTurns = 0;
+    char const* dpsStopWhy = nullptr;
+    ObjectGuid victim;
+};
+static std::mutex s_loathebMutex;
+static std::map<ObjectGuid, PartyBotLoathebState> s_loatheb; // per Loatheb, guarded by s_loathebMutex
+
+// Members of this leader's raid that are bots (dead ones too: their numbers stay).
+static std::vector<std::pair<Player*, PartyBotAI*>> GetLoathebBots(Group* pGroup, ObjectGuid leaderGuid)
+{
+    std::vector<std::pair<Player*, PartyBotAI*>> bots;
+    if (pGroup)
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    if (pAI->GetLeaderGuid() == leaderGuid)
+                        bots.push_back({ pMember, pAI });
+    return bots;
+}
+
+// Spore groups (damage dealers by class: warriors, rogues, mages, warlocks, hunters, druids, priests, shamans, paladins; then the
+// healers priests, druids, shamans, paladins if sporehealers on; each by class number, 5 per group, sporegroups groups) and the heal
+// queue (healers: lqorder's class first, then the others, each by class number). Class numbers = GUID rank within the class: they
+// only change when a lower-numbered bot of the same class leaves the raid (a death changes nothing).
+static void BuildLoathebAssign(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex,
+    std::vector<std::vector<std::pair<Player*, PartyBotAI*>>>& groups, std::vector<std::pair<Player*, PartyBotAI*>>& queue,
+    std::vector<std::pair<Player*, PartyBotAI*>>& noGroup)
+{
+    groups.clear();
+    queue.clear();
+    noGroup.clear();
+    auto const dpsRank = [](uint8 cls) -> int
+    {
+        switch (cls)
+        {
+            // Try 21:19 (fury warrior Obosacokucir took him off the MT at +46 s; warriors were group 4-5 = Bloom only at 52-65 s):
+            // the highest-threat melee get the first spores (Fungal Bloom: -100% threat from then on).
+            case CLASS_WARRIOR: return 0; case CLASS_ROGUE: return 1; case CLASS_MAGE: return 2; case CLASS_WARLOCK: return 3;
+            case CLASS_HUNTER: return 4; case CLASS_DRUID: return 5; case CLASS_PRIEST: return 6; case CLASS_SHAMAN: return 7;
+            default: return 8;
+        }
+    };
+    auto const healRank = [](uint8 cls) -> int
+    {
+        return cls == CLASS_PRIEST ? 0 : cls == CLASS_DRUID ? 1 : cls == CLASS_SHAMAN ? 2 : 3;
+    };
+    auto const queueRank = [&ex](uint8 cls) -> int
+    {
+        // lqorder priest: priest, paladin, druid, shaman | shaman: shaman, priest, paladin, druid | druid: druid, priest, paladin, shaman
+        static int const ranks[3][4] = { { 0, 2, 3, 1 }, { 1, 3, 0, 2 }, { 1, 0, 3, 2 } }; // [order][priest, druid, shaman, paladin]
+        int const col = cls == CLASS_PRIEST ? 0 : cls == CLASS_DRUID ? 1 : cls == CLASS_SHAMAN ? 2 : 3;
+        return ranks[ex.lqOrder < 3 ? ex.lqOrder : 0][col];
+    };
+    std::vector<std::pair<Player*, PartyBotAI*>> dps, healers;
+    for (auto const& bot : GetLoathebBots(pGroup, leaderGuid))
+    {
+        if (bot.second->GetRole() == ROLE_TANK)
+            continue;
+        (bot.second->GetRole() == ROLE_HEALER ? healers : dps).push_back(bot);
+    }
+    auto const byRank = [](auto rank)
+    {
+        return [rank](std::pair<Player*, PartyBotAI*> const& a, std::pair<Player*, PartyBotAI*> const& b)
+        {
+            int const ra = rank(a.first->GetClass()), rb = rank(b.first->GetClass());
+            return ra != rb ? ra < rb : a.second->GetClassNumber() < b.second->GetClassNumber();
+        };
+    };
+    std::sort(dps.begin(), dps.end(), byRank(dpsRank));
+    queue = healers;
+    std::sort(queue.begin(), queue.end(), byRank(queueRank));
+    std::sort(healers.begin(), healers.end(), byRank(healRank));
+    std::vector<std::pair<Player*, PartyBotAI*>> pool = dps;
+    if (ex.sporeHealers)
+        pool.insert(pool.end(), healers.begin(), healers.end());
+    for (size_t i = 0; i < pool.size(); ++i)
+    {
+        size_t const g = i / 5;
+        if (g >= ex.sporeGroups)
+        {
+            noGroup.push_back(pool[i]);
+            continue;
+        }
+        if (groups.size() <= g)
+            groups.resize(g + 1);
+        groups[g].push_back(pool[i]);
+    }
+    if (!ex.sporeHealers)
+        noGroup.insert(noGroup.end(), healers.begin(), healers.end());
+}
+
+std::vector<std::string> PartyBotAI::GetLoathebAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::vector<std::pair<Player*, PartyBotAI*>>> groups;
+    std::vector<std::pair<Player*, PartyBotAI*>> queue, noGroup;
+    BuildLoathebAssign(pGroup, leaderGuid, ex, groups, queue, noGroup);
+    std::vector<std::string> lines;
+    auto const who = [](std::pair<Player*, PartyBotAI*> const& bot)
+    {
+        return bot.second->GetClassNumberName() + " " + bot.first->GetName() + (bot.first->IsAlive() ? "" : " (dead)");
+    };
+    if (!ex.sporeGroups)
+        lines.push_back("spore groups: off (sporegroups 0: anyone but the tanks kills a spore at once, not near his target)");
+    for (size_t g = 0; g < groups.size(); ++g)
+    {
+        std::string line;
+        for (auto const& bot : groups[g])
+            line += (line.empty() ? "" : ", ") + who(bot);
+        lines.push_back("spore group " + std::to_string(g + 1) + ": " + line);
+    }
+    if (ex.sporeGroups && !noGroup.empty())
+    {
+        std::string line;
+        for (auto const& bot : noGroup)
+            line += (line.empty() ? "" : ", ") + who(bot);
+        lines.push_back("no spore group: " + line);
+    }
+    for (size_t i = 0; i < queue.size(); i += 5)
+    {
+        std::string line;
+        for (size_t j = i; j < queue.size() && j < i + 5; ++j)
+            line += (line.empty() ? "" : ", ") + std::to_string(j + 1) + " " + who(queue[j]);
+        lines.push_back("heal queue " + line);
+    }
+    if (queue.empty())
+        lines.push_back("heal queue: no healer bots");
+    return lines;
+}
+
+bool PartyBotAI::IsLoathebPlan() const
+{
+    if (me->GetMapId() != PB_LOATHEB_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.loatheb;
+}
+
+// The healing-lock gate (CanTryToCastSpell): a priest / druid / shaman / paladin carrying Corrupted Mind casts nothing helpful
+// (heal, HoT, shield, buff, totem, dispel) except its queue heal and, right after it, totems.
+bool PartyBotAI::IsLoathebHelpBlocked(SpellEntry const* pSpellEntry) const
+{
+    if (!IsLoathebMindClass(me->GetClass()) || !(pSpellEntry->IsPositiveSpell() || pSpellEntry->IsDispel()) || m_loathebQueueCast ||
+        !HasLoathebAura(me, s_loathebMindAuras, sizeof(s_loathebMindAuras) / sizeof(s_loathebMindAuras[0])))
+        return false;
+    if (m_loathebFreeUntilMs && int32(m_loathebFreeUntilMs - WorldTimer::getMSTime()) > 0)
+        return false;
+    return IsLoathebPlan();
+}
+
+// Try 20:44 (22 of 98 bandages broken after 0-4 s): Doom on the bot (its hit), Poison Aura ticking on it, or on / just before its
+// spore trip (walking ends the channel; mages Aje, Huzimu, Vuw bandaged on the spore spot and walked back 3 s later).
+// Try 21:39-21:53 (3 wipes, all with spores at point b; both kills had point a, next to the saved ranged / healer spots): the script
+// picks the point at random for every spawn (a wipe respawns him); boss_loatheb.cpp reports it (GetData 77011: 1 = a, 2 = b).
+int8 PartyBotAI::GetLoathebSporeSide() const
+{
+    Creature* pBoss = me->FindNearestCreature(PB_LOATHEB_ENTRY, PB_LOATHEB_SEARCH, true);
+    uint32 const data = pBoss && pBoss->AI() ? pBoss->AI()->GetData(77011) : 0;
+    return data ? int8(data - 1) : int8(-1);
+}
+
+bool PartyBotAI::IsLoathebBandageBlocked() const
+{
+    return me->HasAura(PB_LOATHEB_DOOM) || me->HasAura(PB_LOATHEB_POISON_AURA) || m_loathebTrip == 1 || m_loathebTripSoon;
+}
+
+bool PartyBotAI::IsLoathebForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() != PB_LOATHEB_SPORE || !IsLoathebPlan())
+        return false;
+    if (m_role == ROLE_TANK)
+        return true;
+    std::lock_guard<std::mutex> lock(s_loathebMutex);
+    for (auto const& entry : s_loatheb)
+    {
+        auto const itr = entry.second.sporeMap.find(pTarget->GetObjectGuid());
+        if (itr == entry.second.sporeMap.end())
+            continue;
+        PartyBotLoathebSpore const& spore = itr->second;
+        if (spore.open == 2)
+            return false;
+        if (spore.open != 1)
+            return true;
+        auto const own = entry.second.groupOf.find(me->GetObjectGuid());
+        return own == entry.second.groupOf.end() || own->second != spore.group || m_loathebTrip != 1 || m_loathebTripSpore != spore.number;
+    }
+    return true; // not seen by the state yet
+}
+
+// Threat timer mode: he turned to a non-tank (taunt immune: only threat brings him back) -> damage dealers stop dpsstop s.
+static char const* GetLoathebDpsStop(Creature const* pBoss, uint32 now)
+{
+    std::lock_guard<std::mutex> lock(s_loathebMutex);
+    auto const itr = s_loatheb.find(pBoss->GetObjectGuid());
+    if (itr == s_loatheb.end() || !itr->second.dpsStopUntilMs || int32(itr->second.dpsStopUntilMs - now) <= 0)
+        return nullptr;
+    return itr->second.dpsStopWhy;
+}
+
+// Raid-wide state + [Loatheb] lines. Caller holds s_loathebMutex.
+static void TickLoathebState(Creature* pBoss, PartyBotLoathebState& st, uint32 now, Player* pTicker, ObjectGuid leaderGuid,
+    PartyBotPlanExtras const& ex)
+{
+    Group* pGroup = pTicker->GetGroup();
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] fight starts: queue gap %u s, heal below %u%%, no gap below %u%%, spore groups %u "
+            "(healers %s, walk %u s ahead, kill at the latest %u s), shadow potion %s, melee potion %s, Healthstone/potion below %u%%, "
+            "bandage below %u%%, melee step-out %s, threat %s", uint32(ex.lqGapS), uint32(ex.lqBelowPct), uint32(ex.lqEmergPct),
+            uint32(ex.sporeGroups), ex.sporeHealers ? "on" : "off", uint32(ex.sporeAheadS), uint32(ex.sporeWaitS), ex.loathPot ? "on" : "off",
+            ex.meleeNature ? "nature" : "shadow", uint32(ex.lifePct), uint32(ex.bandagePct), ex.bandageStep ? "on" : "off",
+            ex.threatTimer ? "timer" : "auto");
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+
+    // Assignment from the class numbers (rebuilt each tick: a joined / left bot changes it at once).
+    std::vector<std::vector<std::pair<Player*, PartyBotAI*>>> groups;
+    std::vector<std::pair<Player*, PartyBotAI*>> queue, noGroup;
+    BuildLoathebAssign(pGroup, leaderGuid, ex, groups, queue, noGroup);
+    st.groupOf.clear();
+    st.groupCount = uint8(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g)
+        for (auto const& bot : groups[g])
+            st.groupOf[bot.first->GetObjectGuid()] = uint8(g + 1);
+    st.queue.clear();
+    for (auto const& bot : queue)
+        st.queue.push_back(bot.first->GetObjectGuid());
+    std::vector<std::pair<Player*, PartyBotAI*>> const raid = GetLoathebBots(pGroup, leaderGuid);
+
+    // His target (the MT while all is well).
+    Unit* pTarget = pBoss->GetVictim();
+    Player* pTargetPlayer = pTarget && pTarget->IsPlayer() ? static_cast<Player*>(pTarget) : nullptr;
+    if (pTarget && pTarget->GetObjectGuid() != st.victim)
+    {
+        PartyBotTankSlotMap slots;
+        if (pGroup)
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        bool const isTank = slots.find(pTarget->GetObjectGuid()) != slots.end();
+        if (!st.victim.IsEmpty())
+        {
+            Unit const* pOld = pBoss->GetMap()->GetUnit(st.victim);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: he turns from %s (%s) to %s (%s)", fightS, pOld ? pOld->GetName() : "?",
+                pOld && pOld->IsAlive() ? "alive" : "DEAD", pTarget->GetName(), isTank ? "a tank" : "NOT A TANK");
+        }
+        if (!isTank)
+        {
+            ++st.nonTankTurns;
+            if (ex.threatTimer)
+            {
+                st.dpsStopUntilMs = now + ex.dpsStopS * IN_MILLISECONDS;
+                st.dpsStopWhy = "Loatheb on a non-tank";
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: DPS stop %u s (threat timer): he is on non-tank %s", fightS,
+                    uint32(ex.dpsStopS), pTarget->GetName());
+            }
+        }
+        st.victim = pTarget->GetObjectGuid();
+    }
+    else if (pTarget && ex.threatTimer && st.dpsStopUntilMs && st.dpsStopWhy)
+    {
+        // still on the non-tank: the stop runs on until dpsstop s after he is back on a tank
+        PartyBotTankSlotMap slots;
+        if (pGroup)
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        if (slots.find(pTarget->GetObjectGuid()) == slots.end())
+            st.dpsStopUntilMs = now + ex.dpsStopS * IN_MILLISECONDS;
+    }
+
+    // Spores: new ones, gone ones, kill permission.
+    std::list<Creature*> spores;
+    pBoss->GetCreatureListWithEntryInGrid(spores, PB_LOATHEB_SPORE, PB_LOATHEB_SEARCH);
+    std::set<ObjectGuid> seen;
+    for (Creature* pSpore : spores)
+    {
+        if (!pSpore->IsAlive())
+            continue;
+        seen.insert(pSpore->GetObjectGuid());
+        if (st.sporeMap.find(pSpore->GetObjectGuid()) != st.sporeMap.end())
+            continue;
+        PartyBotLoathebSpore& spore = st.sporeMap[pSpore->GetObjectGuid()];
+        spore.number = ++st.spores;
+        spore.spawnMs = now;
+        spore.x = pSpore->GetPositionX();
+        spore.y = pSpore->GetPositionY();
+        spore.group = st.groupCount ? uint8((spore.number - 1) % st.groupCount + 1) : 0;
+        st.lastSporeMs = now;
+        int8 const side = (pSpore->GetDistance2d(s_loathebSporePts[0][0], s_loathebSporePts[0][1]) <=
+            pSpore->GetDistance2d(s_loathebSporePts[1][0], s_loathebSporePts[1][1])) ? 0 : 1;
+        if (spore.number == 1)
+        {
+            uint32 const scriptSide = pBoss->AI() ? pBoss->AI()->GetData(77011) : 0;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore 1 at point %c (%.0f %.0f); the script said point %c before the pull%s",
+                fightS, side ? 'b' : 'a', s_loathebSporePts[side][0], s_loathebSporePts[side][1], scriptSide == 2 ? 'b' : scriptSide == 1 ? 'a' : '?',
+                scriptSide && int8(scriptSide - 1) != side ? " (MISMATCH)" : "");
+        }
+        std::string names;
+        if (spore.group)
+            for (auto const& bot : groups[spore.group - 1])
+                names += (names.empty() ? "" : ", ") + std::string(bot.first->GetName()) + (bot.first->IsAlive() ? "" : " (dead)");
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u came; %s", fightS, spore.number,
+            spore.group ? ("turn of group " + std::to_string(spore.group) + " of " + std::to_string(st.groupCount) + ": " + names).c_str() :
+            "no spore groups (anyone kills it)");
+    }
+    for (auto itr = st.sporeMap.begin(); itr != st.sporeMap.end();)
+    {
+        PartyBotLoathebSpore& spore = itr->second;
+        Creature* pSpore = pBoss->GetMap()->GetCreature(itr->first);
+        if (!pSpore || !pSpore->IsAlive() || seen.find(itr->first) == seen.end())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u gone after %.1f s (%s)", fightS, spore.number,
+                WorldTimer::getMSTimeDiff(spore.spawnMs, now) / 1000.0f, spore.open == 1 ? "killed by its group" :
+                spore.open == 2 ? "free for everyone" : "NOT opened: killed by someone else or despawned");
+            if (spore.open == 2)
+                ++st.sporesFree;
+            st.bloomSpore = spore.number;
+            st.bloomSporeMs = now;
+            st.bloomNew = 0;
+            st.bloomNames.clear();
+            itr = st.sporeMap.erase(itr);
+            continue;
+        }
+        uint32 const ageMs = WorldTimer::getMSTimeDiff(spore.spawnMs, now);
+        if (pTarget && pSpore->GetDistance2d(pTarget) < PB_LOATHEB_MT_SAFE_YD)
+        {
+            if (spore.open)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u closed again: %.0f yd from %s (his target)", fightS,
+                    spore.number, pSpore->GetDistance2d(pTarget), pTarget->GetName());
+            else if (!spore.nearMtLogged)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u is %.0f yd from %s (his target): nobody kills it there",
+                    fightS, spore.number, pSpore->GetDistance2d(pTarget), pTarget->GetName());
+            spore.nearMtLogged = true;
+            spore.open = 0;
+        }
+        else if (!spore.group)
+        {
+            if (spore.open != 2)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u open for everyone (no spore groups)", fightS, spore.number);
+            spore.open = 2;
+        }
+        else if (spore.open != 2)
+        {
+            uint32 inRange = 0, living = 0;
+            std::string missing;
+            for (auto const& bot : spore.group <= groups.size() ? groups[spore.group - 1] : std::vector<std::pair<Player*, PartyBotAI*>>())
+            {
+                if (!bot.first->IsAlive())
+                    continue;
+                ++living;
+                if (bot.first->GetDistance2d(pSpore) <= PB_LOATHEB_BLOOM_YD && std::abs(bot.first->GetPositionZ() - pSpore->GetPositionZ()) < 5.0f)
+                    ++inRange;
+                else
+                    missing += (missing.empty() ? "" : ", ") + std::string(bot.first->GetName());
+            }
+            if (ageMs >= (ex.sporeWaitS * IN_MILLISECONDS) + PB_LOATHEB_FREE_AFTER_MS || (!living && ageMs >= ex.sporeWaitS * IN_MILLISECONDS))
+            {
+                spore.open = 2;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u still alive after %.1f s: free for everyone (no tank)",
+                    fightS, spore.number, ageMs / 1000.0f);
+            }
+            else if (!spore.open && living && (inRange == living || ageMs >= ex.sporeWaitS * IN_MILLISECONDS))
+            {
+                spore.open = 1;
+                spore.openMs = now;
+                if (inRange == living)
+                    ++st.sporesByGroup;
+                else
+                    ++st.sporesLate;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u open for group %u after %.1f s: %u of %u living in 10 yd%s%s",
+                    fightS, spore.number, uint32(spore.group), ageMs / 1000.0f, inRange, living,
+                    inRange == living ? "" : " (sporewait reached, missing: ", inRange == living ? "" : (missing + ")").c_str());
+            }
+        }
+        ++itr;
+    }
+
+    // Fungal Bloom given (new holders within 2 s after a spore died).
+    std::set<ObjectGuid> bloomNow;
+    for (auto const& bot : raid)
+        if (bot.first->IsAlive() && bot.first->HasAura(PB_LOATHEB_BLOOM))
+        {
+            bloomNow.insert(bot.first->GetObjectGuid());
+            if (st.bloomed.find(bot.first->GetObjectGuid()) == st.bloomed.end() && st.bloomSpore)
+            {
+                ++st.bloomNew;
+                ++st.bloomGiven;
+                auto const own = st.groupOf.find(bot.first->GetObjectGuid());
+                st.bloomNames += (st.bloomNames.empty() ? "" : ", ") + std::string(bot.first->GetName()) + " (" +
+                    (own == st.groupOf.end() ? std::string("no group") : "group " + std::to_string(own->second)) + ")";
+            }
+        }
+    st.bloomed = bloomNow;
+    if (st.bloomSpore && WorldTimer::getMSTimeDiff(st.bloomSporeMs, now) >= 2000)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: spore %u Fungal Bloom on %u: %s; %u hold Bloom now", fightS, st.bloomSpore,
+            st.bloomNew, st.bloomNames.empty() ? "nobody" : st.bloomNames.c_str(), uint32(bloomNow.size()));
+        st.bloomSpore = 0;
+    }
+
+    // Inevitable Doom: the cast = its aura appears on the raid.
+    bool doomUp = false;
+    uint32 shields = 0;
+    for (auto const& bot : raid)
+        if (bot.first->IsAlive())
+        {
+            doomUp = doomUp || bot.first->HasAura(PB_LOATHEB_DOOM);
+            if (bot.first->HasAura(PB_SPELL_SHADOW_PROTECTION))
+                ++shields;
+        }
+    if (doomUp && (!st.lastDoomMs || WorldTimer::getMSTimeDiff(st.lastDoomMs, now) > 12000))
+    {
+        ++st.dooms;
+        st.lastDoomMs = now;
+        st.shieldsAtCast = shields;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: Inevitable Doom %u cast (2550 shadow in 10 s; next cast in %u s); shadow shields up %u of %u",
+            fightS, st.dooms, st.dooms >= 7 ? 15 : 30, shields, uint32(raid.size()));
+    }
+    if (st.lastDoomMs && st.doomHitLogged != st.dooms && WorldTimer::getMSTimeDiff(st.lastDoomMs, now) >= PB_LOATHEB_DOOM_HIT_MS + 1000)
+    {
+        st.doomHitLogged = st.dooms;
+        uint32 alive = 0, low = 0;
+        for (auto const& bot : raid)
+            if (bot.first->IsAlive())
+            {
+                ++alive;
+                if (bot.first->GetHealthPercent() < 40.0f)
+                    ++low;
+            }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: Doom %u landed: alive %u of %u, below 40%% %u, shields were up %u; Loatheb %.1f%%",
+            fightS, st.dooms, alive, uint32(raid.size()), low, st.shieldsAtCast, pBoss->GetHealthPercent());
+    }
+
+    // Heal queue on his target.
+    if (!st.casting.IsEmpty() && int32(st.castingUntilMs - now) <= 0)
+        st.casting.Clear();
+    float inFlightHeal = 0.0f; // queue heals landing on his target soon
+    for (auto itr = st.inFlight.begin(); itr != st.inFlight.end();)
+    {
+        if (int32(itr->second.first - now) <= 0)
+            itr = st.inFlight.erase(itr);
+        else
+        {
+            inFlightHeal += itr->second.second;
+            ++itr;
+        }
+    }
+    if (!st.turn.IsEmpty() && WorldTimer::getMSTimeDiff(st.turnMs, now) > PB_LOATHEB_TURN_MS)
+    {
+        Player const* pLost = ObjectAccessor::FindPlayer(st.turn);
+        ++st.turnsLost;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: queue: %s did not start its heal in %.1f s, next healer", fightS,
+            pLost ? pLost->GetName() : "?", PB_LOATHEB_TURN_MS / 1000.0f);
+        st.turn.Clear();
+    }
+    if (!pTargetPlayer || !pTargetPlayer->IsAlive() || st.queue.empty() || !st.turn.IsEmpty())
+        return;
+    float const targetPct = pTargetPlayer->GetHealthPercent();
+    bool const emergency = ex.lqEmergPct && targetPct < float(ex.lqEmergPct);
+    bool const gapDone = !st.lastHealStartMs || WorldTimer::getMSTimeDiff(st.lastHealStartMs, now) >= ex.lqGapS * IN_MILLISECONDS;
+    // A queue healer that can heal pWho now: 0 ready, 1 dead / gone, 2 locked, 3 away (trip, bandage, casting the last queue heal,
+    // out of reach or sight, no mana).
+    auto const healerState = [&](Player* pHealer, PartyBotAI* pAI, Unit const* pWho) -> int
+    {
+        if (!pHealer || !pAI || !pHealer->IsAlive() || !pHealer->IsInWorld() || pHealer->GetMapId() != pBoss->GetMapId())
+            return 1;
+        if (HasLoathebAura(pHealer, s_loathebLockAuras, sizeof(s_loathebLockAuras) / sizeof(s_loathebLockAuras[0])))
+            return 2;
+        if (pAI->m_loathebTrip || pAI->m_loathebTripDue || pAI->m_bandageSpellId || pHealer->GetObjectGuid() == st.casting ||
+            !pHealer->IsWithinDist(pWho, CombatBotBaseAI::HEAL_TARGET_RANGE) || !pHealer->IsWithinLOSInMap(pWho) ||
+            pHealer->GetPowerPercent(POWER_MANA) < 5.0f)
+            return 3;
+        return 0;
+    };
+    if (targetPct >= float(ex.lqBelowPct))
+    {
+        // raidheal (panel "Spare heals on raid below %"): his target is above lqbelow -> a spare queue heal for the lowest raid member
+        // below raidheal %, only while 5+ queue healers could heal his target right now (4 stay ready for him), gap respected.
+        if (!ex.raidHealPct || !gapDone || !st.casting.IsEmpty())
+            return;
+        uint32 readyForTarget = 0;
+        for (ObjectGuid const& guid : st.queue)
+        {
+            Player* pHealer = ObjectAccessor::FindPlayer(guid);
+            if (healerState(pHealer, pHealer ? dynamic_cast<PartyBotAI*>(pHealer->AI()) : nullptr, pTargetPlayer) == 0)
+                ++readyForTarget;
+        }
+        if (readyForTarget < 5)
+            return;
+        Player* pLow = nullptr;
+        for (auto const& bot : raid)
+            if (bot.first != pTargetPlayer && bot.first->IsAlive() && bot.first->GetHealthPercent() < float(ex.raidHealPct) &&
+                (!pLow || bot.first->GetHealthPercent() < pLow->GetHealthPercent()))
+                pLow = bot.first;
+        if (!pLow)
+            return;
+        for (size_t n = 0; n < st.queue.size(); ++n)
+        {
+            size_t const idx = (st.nextIdx + n) % st.queue.size();
+            Player* pHealer = ObjectAccessor::FindPlayer(st.queue[idx]);
+            PartyBotAI* pAI = pHealer ? dynamic_cast<PartyBotAI*>(pHealer->AI()) : nullptr;
+            if (healerState(pHealer, pAI, pLow) != 0)
+                continue;
+            st.turn = pHealer->GetObjectGuid();
+            st.turnTarget = pLow->GetObjectGuid();
+            st.turnMs = now;
+            st.nextIdx = uint32((idx + 1) % st.queue.size());
+            ++st.raidHeals;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: queue slot %u %s %s: SPARE heal on %s at %.0f%% (raidheal below %u%%; %s at %.0f%%, "
+                "%u healers ready for him)", fightS, uint32(idx + 1), pAI->GetClassNumberName().c_str(), pHealer->GetName(), pLow->GetName(),
+                pLow->GetHealthPercent(), uint32(ex.raidHealPct), pTargetPlayer->GetName(), targetPct, readyForTarget);
+            return;
+        }
+        return;
+    }
+    if (!emergency && (!gapDone || !st.casting.IsEmpty()))
+        return;
+    // Try 21:12 (MT Wi at 31%: 4 Healing Waves started within 1 s, he was at 100% 6 s later; 12 of 14 healers locked by +49 s and he
+    // died at +61 s with nobody to heal him): an emergency heal only while his missing health is more than the queue heals on their way.
+    if (emergency && !st.inFlight.empty() &&
+        float(pTargetPlayer->GetMaxHealth() - pTargetPlayer->GetHealth()) <= inFlightHeal)
+        return;
+    uint32 locked = 0, away = 0, dead = 0;
+    for (size_t n = 0; n < st.queue.size(); ++n)
+    {
+        size_t const idx = (st.nextIdx + n) % st.queue.size();
+        Player* pHealer = ObjectAccessor::FindPlayer(st.queue[idx]);
+        PartyBotAI* pAI = pHealer ? dynamic_cast<PartyBotAI*>(pHealer->AI()) : nullptr;
+        int const state = healerState(pHealer, pAI, pTargetPlayer);
+        if (state)
+        {
+            ++(state == 1 ? dead : state == 2 ? locked : away);
+            continue;
+        }
+        st.turn = pHealer->GetObjectGuid();
+        st.turnTarget = pTargetPlayer->GetObjectGuid();
+        st.turnMs = now;
+        st.nextIdx = uint32((idx + 1) % st.queue.size());
+        if (emergency && (!gapDone || !st.casting.IsEmpty()))
+            ++st.emergHeals;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: queue slot %u %s %s heals %s at %.0f%% (%s; gap %u s, below %u%%, no gap below %u%%)",
+            fightS, uint32(idx + 1), pAI->GetClassNumberName().c_str(), pHealer->GetName(), pTargetPlayer->GetName(), targetPct,
+            emergency && (!gapDone || !st.casting.IsEmpty()) ? "EMERGENCY, gap skipped" : "its turn", uint32(ex.lqGapS),
+            uint32(ex.lqBelowPct), uint32(ex.lqEmergPct));
+        return;
+    }
+    if (!st.noHealerLogMs || WorldTimer::getMSTimeDiff(st.noHealerLogMs, now) >= 5000)
+    {
+        st.noHealerLogMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: queue: NOBODY can heal %s at %.0f%% (locked %u, away / out of reach %u, dead %u)",
+            fightS, pTargetPlayer->GetName(), targetPct, locked, away, dead);
+    }
+}
+
+bool PartyBotAI::UpdateLoatheb()
+{
+    if (!IsLoathebPlan())
+    {
+        m_loathebTrip = 0;
+        return false;
+    }
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_LOATHEB_ENTRY, PB_LOATHEB_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+
+    // Shared state: fight over (summary), tick.
+    bool myTurn = false;
+    ObjectGuid turnTarget;
+    uint32 spores = 0, lastSporeMs = 0, fightStartMs = 0, dooms = 0, lastDoomMs = 0;
+    uint8 myGroup = 0, groupCount = 0;
+    int8 side = -1;
+    std::map<uint32, std::pair<ObjectGuid, uint8>> aliveSpores; // number -> (guid, open)
+    {
+        std::lock_guard<std::mutex> lock(s_loathebMutex);
+        for (auto itr = s_loatheb.begin(); itr != s_loatheb.end();)
+        {
+            Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+            if (pOld && pOld->IsAlive() && pOld->IsInCombat())
+            {
+                ++itr;
+                continue;
+            }
+            PartyBotLoathebState const& st = itr->second;
+            if (st.fightStartMs)
+            {
+                uint32 dead = 0, all = 0;
+                for (auto const& bot : GetLoathebBots(me->GetGroup(), m_leaderGuid))
+                {
+                    ++all;
+                    if (!bot.first->IsAlive())
+                        ++dead;
+                }
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] fight over after %u s: %s (%.1f%%). Dooms %u, spores %u (opened for the group "
+                    "with all in 10 yd %u, after sporewait %u, free for everyone %u), Bloom given %u times, queue heals %u (emergency %u, spare raid "
+                    "heals %u, turns lost %u), he turned to a non-tank %u times, dead bots %u of %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                    !pOld || !pOld->IsAlive() ? "LOATHEB IS DEAD" : "Loatheb reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
+                    st.dooms, st.spores, st.sporesByGroup, st.sporesLate, st.sporesFree, st.bloomGiven, st.queueHeals, st.emergHeals,
+                    st.raidHeals, st.turnsLost, st.nonTankTurns, dead, all);
+            }
+            itr = s_loatheb.erase(itr);
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotLoathebState& st = s_loatheb[pBoss->GetObjectGuid()];
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_LOATHEB_TICK_MS)
+            {
+                st.tickMs = now;
+                TickLoathebState(pBoss, st, now, me, m_leaderGuid, ex);
+            }
+            myTurn = st.turn == me->GetObjectGuid();
+            turnTarget = st.turnTarget;
+            spores = st.spores;
+            lastSporeMs = st.lastSporeMs;
+            fightStartMs = st.fightStartMs;
+            dooms = st.dooms;
+            lastDoomMs = st.lastDoomMs;
+            groupCount = st.groupCount;
+            auto const own = st.groupOf.find(me->GetObjectGuid());
+            myGroup = own == st.groupOf.end() ? 0 : own->second;
+            for (auto const& entry : st.sporeMap)
+                aliveSpores[entry.second.number] = { entry.first, entry.second.open };
+            side = GetLoathebSporeSide();
+        }
+    }
+    bool const fighting = pBoss && pBoss->IsInCombat() && me->IsInCombat() && me->IsAlive();
+    if (!fighting || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || IsPullWaiting())
+    {
+        if (m_loathebTrip && (!fighting || !me->IsAlive()))
+        {
+            m_loathebTrip = 0;
+            if (me->IsAlive())
+                GoToRoleSpot();
+        }
+        return false;
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(fightStartMs, now) / IN_MILLISECONDS;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+
+    // Spore trip: my group's spore is alive, or my group is next and the spawn is sporeahead s away (point known).
+    if (m_role != ROLE_TANK && myGroup && groupCount)
+    {
+        uint32 wanted = 0;
+        for (auto const& entry : aliveSpores)
+            if (uint8((entry.first - 1) % groupCount + 1) == myGroup)
+            {
+                wanted = entry.first;
+                break;
+            }
+        uint32 const next = spores + 1;
+        uint32 const nextSpawnMs = (spores ? lastSporeMs : fightStartMs) + PB_LOATHEB_SPORE_MS;
+        // Try 19:39 (spores 13 + 20: the healer group walked 65-70 yd and came 3+ s after the spawn; the spore had crawled away, Bloom
+        // on nobody): the group leaves sporeahead s + its own walking time (yards / 7 yd/s) before the spawn, so it stands there when
+        // the spore comes.
+        uint32 walkMs = 0;
+        if (side >= 0)
+            for (char const* name : { "spore_a", "spore_b" })
+                if (PartyBotSpot const* pCand = FindSpot(spots, name))
+                    if (std::hypot(pCand->x - s_loathebSporePts[side][0], pCand->y - s_loathebSporePts[side][1]) < 15.0f)
+                        walkMs = std::max(walkMs, uint32(me->GetDistance(pCand->x, pCand->y, pCand->z, SizeFactor::None) / 7.0f * IN_MILLISECONDS));
+        if (!wanted && side >= 0 && uint8((next - 1) % groupCount + 1) == myGroup &&
+            int32(nextSpawnMs - now) <= int32(ex.sporeAheadS * IN_MILLISECONDS + walkMs))
+            wanted = next;
+        // Try 22:10 (284 trip starts for 29 spores): the walk time shrinks as the bot walks, so the lead above turned false on the way
+        // and the bot walked back, then out again. A trip that started for the next spore is kept.
+        if (!wanted && m_loathebTrip == 1 && m_loathebTripSpore == next)
+            wanted = next;
+        m_loathebTripDue = !wanted && side >= 0 && uint8((next - 1) % groupCount + 1) == myGroup &&
+            int32(nextSpawnMs - now) <= int32(ex.sporeAheadS * IN_MILLISECONDS + walkMs + PB_LOATHEB_TRIP_DUE_MS);
+        m_loathebTripSoon = wanted || (uint8((next - 1) % groupCount + 1) == myGroup &&
+            int32(nextSpawnMs - now) <= int32(ex.sporeAheadS * IN_MILLISECONDS + walkMs + PB_LOATHEB_NO_BANDAGE_MS));
+        if (m_loathebTrip == 1 && (wanted != m_loathebTripSpore || WorldTimer::getMSTimeDiff(m_loathebTripMs, now) > PB_LOATHEB_TRIP_MAX_MS))
+        {
+            bool const timedOut = WorldTimer::getMSTimeDiff(m_loathebTripMs, now) > PB_LOATHEB_TRIP_MAX_MS;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: spore %u trip over (%s, Bloom %s), back to its spot", fightS,
+                me->GetName(), m_loathebTripSpore, timedOut ? "TIMED OUT" : "spore gone", me->HasAura(PB_LOATHEB_BLOOM) ? "yes" : "no");
+            m_loathebTrip = 0;
+            GoToRoleSpot();
+            if (timedOut)
+                wanted = 0;
+        }
+        int8 const tripSide = side >= 0 ? side : -1;
+        // Try 23:42 (priest Jeruha's Greater Heal on the MT cut 2 s in by the trip order; the MT died at +160 s): a running heal
+        // finishes first (the spore waits; the group is 5).
+        Spell const* pRunning = me->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        bool const healRunning = pRunning && pRunning->m_spellInfo->IsPositiveSpell();
+        if (wanted && !m_loathebTrip && tripSide >= 0 && !m_bandageSpellId && !healRunning)
+        {
+            PartyBotSpot const* pSpot = nullptr;
+            float best = 0.0f;
+            for (char const* name : { "spore_a", "spore_b" })
+                if (PartyBotSpot const* pCand = FindSpot(spots, name))
+                {
+                    float const d = std::hypot(pCand->x - s_loathebSporePts[tripSide][0], pCand->y - s_loathebSporePts[tripSide][1]);
+                    if (!pSpot || d < best)
+                    {
+                        pSpot = pCand;
+                        best = d;
+                    }
+                }
+            if (pSpot)
+            {
+                if (m_loathebTrip == 2)
+                    m_loathebTrip = 0; // a spore trip beats the bandage step-out
+                m_loathebTrip = 1;
+                m_loathebTripSpore = wanted;
+                m_loathebTripMs = now;
+                std::string const own = m_roleSpotName;
+                float x = pSpot->x, y = pSpot->y, z = pSpot->z;
+                GetOwnSpotPoint(*pSpot, x, y, z); // its own point of a close / spread spot (5 bots, all within the Bloom 10 yd)
+                OrderHoldSpot(me->GetMapId(), x, y, z);
+                m_roleSpotName = own;
+                me->InterruptNonMeleeSpells(false);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s (group %u): walks to spot %s for spore %u (%s; %.0f yd from the spore point)",
+                    fightS, me->GetName(), uint32(myGroup), pSpot->name.c_str(), wanted, wanted > spores ? "before the spawn" : "spore is up",
+                    best);
+            }
+            else if (m_loathebTripSpore != wanted)
+            {
+                m_loathebTripSpore = wanted; // log once per spore
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] %s: no spot spore_a / spore_b saved: no spore trip", me->GetName());
+            }
+        }
+    }
+    else
+    {
+        m_loathebTripSoon = false;
+        m_loathebTripDue = false;
+        if (m_loathebTrip == 1)
+        {
+            m_loathebTrip = 0;
+            GoToRoleSpot();
+        }
+    }
+
+    if (m_loathebTrip == 1)
+    {
+        auto const spore = aliveSpores.find(m_loathebTripSpore);
+        Creature* pSpore = spore != aliveSpores.end() ? me->GetMap()->GetCreature(spore->second.first) : nullptr;
+        bool const mayKill = pSpore && pSpore->IsAlive() && !IsLoathebForbidden(pSpore);
+        // sporechase on (panel "Spore group follows spore"): the spore crawls ~2 yd/s to a random player; the group member walks after
+        // it and stays within 5 yd, so the Bloom (10 yd round the spore when it dies) reaches it.
+        if (ex.sporeChase && pSpore && pSpore->IsAlive() && me->GetDistance2d(pSpore) > 5.0f)
+        {
+            if (me->IsNonMeleeSpellCasted(false))
+                me->InterruptNonMeleeSpells(false);
+            if (!me->IsMoving() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+                {
+                float const x = pSpore->GetPositionX(), y = pSpore->GetPositionY(), z = pSpore->GetPositionZ();
+                me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+            }
+            return true;
+        }
+        if (!mayKill)
+        {
+            if (me->GetVictim())
+                me->AttackStop(true);
+            if (!(ex.sporeChase && pSpore && pSpore->IsAlive()))
+                ReturnToHoldSpot();
+            return true;
+        }
+        if (m_role == ROLE_HEALER && IsLoathebMindClass(me->GetClass()))
+        {
+            // Try 19:39: the spore dies far from the group when the kill takes long: instant / short spells only.
+            SpellEntry const* pSpell = me->GetClass() == CLASS_PRIEST ? m_spells.priest.pMindBlast : me->GetClass() == CLASS_DRUID ?
+                m_spells.druid.pMoonfire : me->GetClass() == CLASS_SHAMAN ? m_spells.shaman.pEarthShock : nullptr;
+            if (!me->IsNonMeleeSpellCasted(false) && pSpell && CanTryToCastSpell(pSpore, pSpell))
+                DoCastSpell(pSpore, pSpell);
+            return true;
+        }
+        return false; // damage dealers: the kill line takes the spore now (CanTryToCastSpell: no slow casts on a spore)
+    }
+
+    // Melee bandage step-out (spot bandage, out of the Poison Aura): low, no Doom on it, the next Doom hit 20+ s away.
+    if (m_loathebTrip == 2)
+    {
+        bool const done = me->HasAura(PB_SPELL_RECENTLY_BANDAGED) && !m_bandageSpellId;
+        bool const timedOut = WorldTimer::getMSTimeDiff(m_loathebTripMs, now) > PB_LOATHEB_TRIP_MAX_MS;
+        bool const tankNeeded = m_role == ROLE_TANK && pBoss->GetVictim() == me; // an off-tank he turned to goes back at once
+        if (done || timedOut || tankNeeded || me->HasAura(PB_LOATHEB_DOOM) || (!m_bandageSpellId && me->GetHealthPercent() >= 95.0f))
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: bandage step-out over (%s, health %.0f%%), back to its spot", fightS,
+                me->GetName(), done ? "bandaged" : timedOut ? "TIMED OUT" : tankNeeded ? "he attacks it" : me->HasAura(PB_LOATHEB_DOOM) ? "Doom on it" : "health up",
+                me->GetHealthPercent());
+            m_loathebTrip = 0;
+            GoToRoleSpot();
+            return false;
+        }
+        if (me->GetVictim())
+            me->AttackStop(true);
+        ReturnToHoldSpot();
+        return true; // UpdateSurvival starts the bandage once it stands there without damage
+    }
+    // Try 19:39 (off-tanks Vapa, Quyivikejiku died in the Poison Aura + Doom, never bandaged): off-tanks he does not hit step out too.
+    bool const stepRole = m_role == ROLE_MELEE_DPS || (m_role == ROLE_TANK && pBoss->GetVictim() != me);
+    if (stepRole && ex.bandageStep && ex.bandagePct && me->GetHealthPercent() < float(ex.bandagePct) &&
+        !me->HasAura(PB_SPELL_RECENTLY_BANDAGED) && !me->HasAura(PB_LOATHEB_DOOM) && !m_bandageSpellId && !m_loathebTripSoon)
+    {
+        uint32 const interval = dooms >= 7 ? 15000 : 30000;
+        uint32 const nextHitMs = dooms ? lastDoomMs + interval + PB_LOATHEB_DOOM_HIT_MS : fightStartMs + PB_LOATHEB_DOOM_FIRST_MS + PB_LOATHEB_DOOM_HIT_MS;
+        PartyBotSpot const* pSpot = FindSpot(spots, "bandage");
+        if (pSpot && int32(nextHitMs - now) >= int32(PB_LOATHEB_STEP_DOOM_MS))
+        {
+            m_loathebTrip = 2;
+            m_loathebTripMs = now;
+            std::string const own = m_roleSpotName;
+            float x = pSpot->x, y = pSpot->y, z = pSpot->z;
+            GetOwnSpotPoint(*pSpot, x, y, z);
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            m_roleSpotName = own;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: health %.0f%% (bandage below %u%%): walks to spot bandage (next Doom hit in %.0f s)",
+                fightS, me->GetName(), me->GetHealthPercent(), uint32(ex.bandagePct), int32(nextHitMs - now) / 1000.0f);
+            return true;
+        }
+    }
+
+    // Try 20:44 (mages wanded 16-60 s, one Evocation in the raid: no mana potions here, the potion cooldown is for shadow potions):
+    // a mage below PB_LOATHEB_EVOCATION_PCT mana Evocates (8 s channel; damage only pushes it back).
+    if (me->GetClass() == CLASS_MAGE && m_spells.mage.pEvocation && me->GetPowerPercent(POWER_MANA) < PB_LOATHEB_EVOCATION_PCT &&
+        !me->IsMoving() && !me->IsNonMeleeSpellCasted(false) && CanTryToCastSpell(me, m_spells.mage.pEvocation) &&
+        DoCastSpell(me, m_spells.mage.pEvocation) == SPELL_CAST_OK)
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: Evocation (mana %.0f%%)", fightS, me->GetName(), me->GetPowerPercent(POWER_MANA));
+        return true;
+    }
+
+    // Healers (Corrupted Mind classes): the queue heal on its turn, otherwise damage spells; nothing else helpful.
+    if (m_role != ROLE_HEALER || !IsLoathebMindClass(me->GetClass()))
+        return false;
+    Unit* pTarget = turnTarget.IsEmpty() ? pBoss->GetVictim() : me->GetMap()->GetUnit(turnTarget); // his target, or a raidheal member
+    if (myTurn && pTarget && pTarget->IsAlive())
+    {
+        if (me->IsNonMeleeSpellCasted(false))
+        {
+            Spell const* pCur = me->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+            if (pCur && pCur->m_targets.getUnitTargetGuid() == pTarget->GetObjectGuid() && pCur->m_spellInfo->IsPositiveSpell())
+                return true;
+            me->InterruptNonMeleeSpells(false);
+        }
+        m_loathebQueueCast = true;
+        SpellEntry const* pHeal = SelectHealRank(pTarget, PB_HEAL_MAIN, INT32_MAX);
+        bool const cast = pHeal && DoCastSpell(pTarget, pHeal) == SPELL_CAST_OK;
+        m_loathebQueueCast = false;
+        if (cast)
+        {
+            uint32 const castMs = pHeal->GetCastTime(me);
+            m_loathebFreeUntilMs = now + castMs + PB_LOATHEB_TOTEM_MS;
+            float const amount = GetHealAmount(pTarget, pHeal, false);
+            {
+                std::lock_guard<std::mutex> lock(s_loathebMutex);
+                auto itr = s_loatheb.find(pBoss->GetObjectGuid());
+                if (itr != s_loatheb.end())
+                {
+                    itr->second.turn.Clear();
+                    itr->second.casting = me->GetObjectGuid();
+                    itr->second.castingUntilMs = now + castMs + 300;
+                    itr->second.inFlight[me->GetObjectGuid()] = { now + castMs + 300, amount };
+                    itr->second.lastHealStartMs = now;
+                    ++itr->second.queueHeals;
+                }
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: queue heal %s (%s, ~%.0f, %.1f s) on %s at %.0f%%; Bloom %s",
+                fightS, me->GetName(), pHeal->SpellName[0].c_str(), pHeal->Rank[0].c_str(), amount, castMs / 1000.0f, pTarget->GetName(), pTarget->GetHealthPercent(), me->HasAura(PB_LOATHEB_BLOOM) ? "yes (+60% crit)" : "no");
+            return true;
+        }
+    }
+    if (me->IsNonMeleeSpellCasted(false))
+        return true;
+    // Try 22:10 / 23:42 (melee + off-tanks died at 3:48-4:40 to Poison Aura + Doom; Poison Aura 75k damage per fight; brief tactic 6
+    // "Poison Cleansing Totem at all times"): the shaman of a party with melee / tanks walks to spot melee right after its own queue
+    // heal (the lock runs anyway), puts down Poison Cleansing Totem (every 5 s one poison off party members in 20 yd) and its party's
+    // air / earth totems there (from the healer spot they did not reach the melee), then walks back. Again when the water totem is
+    // gone or not at the melee.
+    bool meleeParty = false;
+    PartyBotSpot const* pMeleeSpot = FindSpot(spots, "melee");
+    if (me->GetClass() == CLASS_SHAMAN && me->HasSpell(PB_SPELL_POISON_CLEANSING_TOTEM) && pMeleeSpot)
+        if (Group* pGroup = me->GetGroup())
+        {
+            uint8 const sub = pGroup->GetMemberGroup(me->GetObjectGuid());
+            for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr && !meleeParty; itr = itr->next())
+                if (Player* pMember = itr->getSource())
+                    if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+                        meleeParty = pGroup->GetMemberGroup(pMember->GetObjectGuid()) == sub && pMember->IsAlive() &&
+                            (pAI->GetRole() == ROLE_MELEE_DPS || pAI->GetRole() == ROLE_TANK);
+        }
+    if (meleeParty)
+    {
+        Totem const* pWater = me->GetTotem(TOTEM_SLOT_WATER);
+        bool const totemOk = pWater && pWater->GetUInt32Value(UNIT_CREATED_BY_SPELL) == PB_SPELL_POISON_CLEANSING_TOTEM &&
+            pWater->GetDistance(pMeleeSpot->x, pMeleeSpot->y, pMeleeSpot->z, SizeFactor::None) <= 8.0f;
+        if (m_loathebTrip == 3)
+        {
+            bool const timedOut = WorldTimer::getMSTimeDiff(m_loathebTripMs, now) > PB_LOATHEB_TOTEM_WALK_MS;
+            if (!timedOut && me->GetDistance(pMeleeSpot->x, pMeleeSpot->y, pMeleeSpot->z, SizeFactor::None) > 4.0f)
+            {
+                ReturnToHoldSpot();
+                return true;
+            }
+            if (!timedOut)
+            {
+                SpellEntry const* pDrop = nullptr;
+                if (!totemOk)
+                    pDrop = sSpellMgr.GetSpellEntry(PB_SPELL_POISON_CLEANSING_TOTEM);
+                for (TotemSlot slot : { TOTEM_SLOT_AIR, TOTEM_SLOT_EARTH })
+                {
+                    if (pDrop)
+                        break;
+                    SpellEntry const* pWant = ChooseTotem(slot);
+                    Totem const* pCur = me->GetTotem(slot);
+                    if (pWant && !(pCur && pCur->GetUInt32Value(UNIT_CREATED_BY_SPELL) == pWant->Id &&
+                        pCur->GetDistance(pMeleeSpot->x, pMeleeSpot->y, pMeleeSpot->z, SizeFactor::None) <= 8.0f))
+                        pDrop = pWant;
+                }
+                if (pDrop)
+                {
+                    m_loathebQueueCast = true; // the lock gate lets the totems through (the lock runs already)
+                    bool const cast = CanTryToCastSpell(me, pDrop) && DoCastSpell(me, pDrop) == SPELL_CAST_OK;
+                    m_loathebQueueCast = false;
+                    if (cast)
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: %s on spot melee", fightS, me->GetName(), pDrop->SpellName[0].c_str());
+                    return true; // next totem after the global cooldown
+                }
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: totem walk over (%s), back to its spot", fightS, me->GetName(),
+                timedOut ? "TIMED OUT" : "totems down");
+            m_loathebTrip = 0;
+            GoToRoleSpot();
+            return true;
+        }
+        if (!totemOk && !m_loathebTrip && !m_loathebTripSoon && m_loathebFreeUntilMs && int32(m_loathebFreeUntilMs - now) > 0)
+        {
+            m_loathebTrip = 3;
+            m_loathebTripMs = now;
+            std::string const own = m_roleSpotName;
+            float x = pMeleeSpot->x, y = pMeleeSpot->y, z = pMeleeSpot->z;
+            GetOwnSpotPoint(*pMeleeSpot, x, y, z);
+            OrderHoldSpot(me->GetMapId(), x, y, z);
+            m_roleSpotName = own;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: walks to spot melee for Poison Cleansing Totem (%s)", fightS, me->GetName(),
+                pWater ? "its water totem is not at the melee" : "no water totem");
+            return true;
+        }
+    }
+    else if (m_loathebTrip == 3)
+    {
+        m_loathebTrip = 0;
+        GoToRoleSpot();
+    }
+    // Totems only in the window right after its own queue heal (the lock is running then anyway); melee-party shamans: above.
+    if (!meleeParty && me->GetClass() == CLASS_SHAMAN && m_loathebFreeUntilMs && int32(m_loathebFreeUntilMs - now) > 0 && SummonShamanTotems())
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] +%u s: %s: totem down right after its queue heal", fightS, me->GetName());
+        return true;
+    }
+    if (m_holdPosition && ReturnToHoldSpot())
+        return true;
+    // Damage on him (the threat of a few Smites is nothing next to the MT's).
+    SpellEntry const* pSpell = nullptr;
+    // Try 20:44 (healers idle 71-129 s each with the old fixed 40%): panel "Healer damage above mana %" (healdmgmana).
+    if (me->GetPowerPercent(POWER_MANA) > float(ex.healDmgMana))
+        pSpell = me->GetClass() == CLASS_PRIEST ? m_spells.priest.pSmite : me->GetClass() == CLASS_DRUID && me->GetShapeshiftForm() == FORM_NONE ?
+            m_spells.druid.pWrath : me->GetClass() == CLASS_SHAMAN ? m_spells.shaman.pLightningBolt : nullptr;
+    bool const timerStop = ex.threatTimer && GetLoathebDpsStop(pBoss, now);
+    if (!timerStop && pSpell && CanTryToCastSpell(pBoss, pSpell) && DoCastSpell(pBoss, pSpell) == SPELL_CAST_OK)
+    {
+        if (m_loathebDmgGuid != pBoss->GetObjectGuid())
+        {
+            m_loathebDmgGuid = pBoss->GetObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Loatheb] %s: healer damage: %s on Loatheb (mana %.0f%%, kept above %u%%)", me->GetName(),
+                pSpell->SpellName[0].c_str(), me->GetPowerPercent(POWER_MANA), uint32(ex.healDmgMana));
+        }
+        return true;
+    }
+    if (!timerStop && me->GetClass() == CLASS_PRIEST && !pSpell && me->HasSpell(PB_SPELL_SHOOT_WAND) && !me->IsMoving() &&
+        !me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL) && me->GetDistance(pBoss) <= 29.0f && me->IsWithinLOSInMap(pBoss) &&
+        me->CastSpell(pBoss, PB_SPELL_SHOOT_WAND, false) == SPELL_CAST_OK)
+        CountFightCast(PB_SPELL_SHOOT_WAND);
+    return true; // no other healer logic while Corrupted Mind runs (it would only fizzle or start the lock)
+}
+
+// Survival rules of the plan (UpdateSurvival): Healthstone, then a healing potion below lifepct; the protection shield (shadowpot;
+// melee nature with meleepot nature); mana gem / mana potion; bandage below bandagepct (ShouldBandage).
+bool PartyBotAI::UpdateLoathebSurvival()
+{
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    char why[96];
+    // Try 19:39 (27 mana + 11 healing potions took the shared 2 min potion cooldown: shadow shields 39 -> 28 -> 8 -> 4 at Doom 1-4,
+    // 33 of 39 deaths by Doom): with shadowpot on, the potion cooldown is only for protection potions (no healing / mana potion).
+    bool const shieldPots = ex.loathPot && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF;
+    if (me->GetHealthPercent() < float(ex.lifePct))
+    {
+        snprintf(why, sizeof(why), "Loatheb: health %.0f%% below %u%%", me->GetHealthPercent(), uint32(ex.lifePct));
+        if (IsWarlockInGroup() && UseSupplyItem(PB_ITEM_HEALTHSTONE, why))
+            return true;
+        if (!shieldPots)
+            if (uint32 const potion = GetBestSupplyRank(PB_HEALING_POTIONS, me->GetLevel()))
+                if (UseSupplyItem(potion, why))
+                    return true;
+    }
+    if (shieldPots)
+    {
+        bool const nature = ex.meleeNature && m_role == ROLE_MELEE_DPS;
+        if (!me->HasAura(nature ? PB_SPELL_NATURE_PROTECTION : PB_SPELL_SHADOW_PROTECTION) &&
+            UseSupplyItem(nature ? PB_ITEM_NATURE_PROTECTION : PB_ITEM_SHADOW_PROTECTION,
+                nature ? "Loatheb melee: nature shield (Poison Aura, meleepot nature)" : "Loatheb: shadow shield (Inevitable Doom)"))
+            return true;
+    }
+    if (me->GetPowerType() == POWER_MANA && ((me->GetClass() == CLASS_MAGE && UseManaGem()) || (!shieldPots && UseManaPotion())))
+        return true;
+    char const* bandageWhy = "";
+    return ShouldBandage(bandageWhy) && StartBandage(bandageWhy);
 }

@@ -360,6 +360,25 @@ struct PartyBotPlanExtras
     bool maex = false;                    // 41 "maexxna": Maexxna rules (pre_raid wait, Web Wraps in the kill line, [Maex] log)
     bool gluth = false;                   // 42 "gluth": Gluth rules (chow tanks, Mortal Wound swap, Roar cover, Decimate AoE, [Gluth] log)
     bool feignTrapOff = false;            // 42 "feigntrap off": hunters' automatic Feign Death + Frost Trap off (user 2026-11-26)
+    // 43 Loatheb (plan line loatheb, tactic A approved 2026-11-27; every value a Boss Planner control, user "Knut tunes it himself"):
+    bool loatheb = false;                 // "loatheb": heal queue under Corrupted Mind, spore groups, Doom potions, bandage step-out
+    uint8 lqOrder = 0;                    // "lqorder priest|shaman|druid": the class that heals first in the queue (then the others)
+    uint8 lqGapS = 4;                     // "lqgap <s>": seconds between two queue heal starts
+    uint8 lqBelowPct = 85;                // "lqbelow <pct>": a queue heal starts only while his target is below this
+    uint8 lqEmergPct = 35;                // "lqemerg <pct>": below this the gap is skipped (0 = never)
+    uint8 sporeGroups = 7;                // "sporegroups <n>": groups of 5 taking turns on the spores (0 = anyone kills a spore at once)
+    bool sporeHealers = true;             // "sporehealers on|off": healers are in spore groups too
+    uint8 sporeAheadS = 5;                // "sporeahead <s>": the group walks to the spore spot this long before the spawn
+    uint8 sporeWaitS = 8;                 // "sporewait <s>": a spore is killed once its group is in 10 yd, at the latest this long after it came
+    bool loathPot = true;                 // "shadowpot on|off": Greater Shadow Protection Potion before the pull, again when the shield is gone
+    bool meleeNature = false;             // "meleepot shadow|nature": melee drink the nature one instead (Poison Aura)
+    uint8 lifePct = 35;                   // "lifepct <pct>": Healthstone, then a healing potion below this
+    uint8 bandagePct = 70;                // "bandagepct <pct>": bandage below this (0 = no bandage)
+    bool bandageStep = true;              // "bandagestep on|off": melee walk to spot bandage (out of the Poison Aura) to bandage
+    uint8 raidHealPct = 0;                // "raidheal <pct>": spare queue heals (his target above lqbelow, 4+ healers ready) on the
+                                          //     lowest raid member below pct (0 = off: his target only)
+    bool sporeChase = false;              // "sporechase on|off": the spore group walks after its crawling spore (stays within 5 yd)
+    uint8 healDmgMana = 20;               // "healdmgmana <pct>": healers cast damage spells only above this mana (the rest is the queue heal's)
     uint32 burstTimerSpell = 0;           // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -1148,6 +1167,16 @@ public:
     bool HasGluthDecimatedChowNear() const;
     char const* GetDpsStopReason(Creature const* pBoss) const; // threat timer mode: why damage dealers stop now (nullptr = no stop)
     bool HoldOffBoss(Creature* pBoss);                   // the threat hold itself: no attacks / casts on him (adds are fought)              // a decimated chow within 40 yd (damage dealers do not bandage)
+    // 43 Loatheb (plan line loatheb): heal queue on his target (Corrupted Mind: one heal a minute per healer), spore groups of 5 taking
+    // turns (spots spore_a / spore_b), Greater Shadow Protection Potions for Inevitable Doom, melee bandage on spot bandage.
+    bool IsLoathebPlan() const;
+    bool UpdateLoatheb();                                // true = tick used (queue heal, healer damage, spore trip, bandage step-out)
+    bool IsLoathebForbidden(Unit const* pTarget) const;  // spores: only the group whose turn it is, once its members are in 10 yd
+    bool IsLoathebHelpBlocked(SpellEntry const* pSpellEntry) const; // a helpful spell that would start / renew the healing lock
+    bool UpdateLoathebSurvival();                        // Healthstone / potions / bandage rules of the plan (true = tick used)
+    bool IsLoathebBandageBlocked() const;                // Doom on the bot (its hit would break the bandage)
+    int8 GetLoathebSporeSide() const;                    // spore point of this Loatheb spawn: 0 a, 1 b, -1 unknown (boss script data)
+    static std::vector<std::string> GetLoathebAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / panel
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1457,6 +1486,15 @@ public:
     bool m_gluthAeCast = false;                   // 42 Gluth: the mage's own Arcane Explosion on decimated chows (aoe off lets it through)
     uint8 m_gluthTankSpot = 0;                    // 42 Gluth chow tank: 0 its pile spot (ot3/ot4), 1 spot chowwait
     ObjectGuid m_gluthFetchGuid;                   // 42 Gluth: the walking chow this chow tank runs to (fetch log once per chow)
+    // 43 Loatheb
+    mutable bool m_loathebQueueCast = false;      // the queue heal is being cast (the healing-lock gate lets it through)
+    uint32 m_loathebFreeUntilMs = 0;              // after its own queue heal: totems may go down until then (the lock runs anyway)
+    uint8 m_loathebTrip = 0;                      // 0 none, 1 spore trip, 2 melee bandage step-out, 3 totem walk (melee party shaman)
+    uint32 m_loathebTripMs = 0;                   // when the trip started
+    uint32 m_loathebTripSpore = 0;                // spore number of the trip (1, 2, ..)
+    bool m_loathebTripSoon = false;               // its group's spore trip runs or starts within PB_LOATHEB_NO_BANDAGE_MS (no bandage)
+    bool m_loathebTripDue = false;                // its spore trip starts within PB_LOATHEB_TRIP_DUE_MS (no queue heal turn)
+    ObjectGuid m_loathebDmgGuid;                  // healer damage target (log once per target)
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
