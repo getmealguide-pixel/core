@@ -392,7 +392,7 @@ struct PartyBotPlanExtras
     // 45 Anub'Rekhan (plan line anubrekhan; half-ring kite, guards first, loose camps approved 2026-11-28; every value a panel control):
     bool anub = false;                    // "anubrekhan": route kite at Locust Swarm, pack hunter, swarm walk, guard tanks, [Anub] log
     uint8 anubKiteDelayS = 0;             // "anubkitedelay <s>": the MT starts the route this long after his swarm cast starts (0-3)
-    uint8 anubPackYd = 15;                // "anubpack <yd>": pack hunter drops Aspect of the Pack when he is this near the MT (0 = no Pack)
+    uint8 anubPackYd = 1;                 // "anubpack 1|0": pack hunter keeps Aspect of the Pack on for the whole swarm run (0 = no Pack)
     uint8 anubMeleeLeaveS = 0;            // "anubmeleeleave <s>": melee walk to spot swarm this long after the last swarm (0 = at his cast)
     uint8 anubMeleeBackS = 0;             // "anubmeleeback <s>": melee wait this long after the swarm before they go back (0-10)
     uint8 anubGapYd = 8;                  // "anubgap <yd>": bots apart on the camp spots ranged / healer (_b) (Impale lines)
@@ -1542,9 +1542,11 @@ public:
     uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
     ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
     // 45 Anub'Rekhan
-    uint8 m_anubWalk = 0;                         // 0 none, 1 on / to spot swarm, 2 route run (MT), 3 pack run (hunter), 4 guard fetch
+    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm dodge, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard dodge
     uint32 m_anubSeq = 0;                         // the swarm number it last reacted to
-    uint8 m_anubRouteIdx = 0;                     // route run: index of the point it runs to
+    uint8 m_anubRouteIdx = 0;                     // ring run: index of the ring point it runs to
+    int8 m_anubDir = 1;                           // ring run: +1 = k1 -> k8, -1 = k8 -> k1
+    bool m_anubToEnd = false;                     // ring run: swarm over, walking him to the nearer end (mt / mtb)
     uint32 m_anubMoveMs = 0;                      // last move order (refresh every 500 ms)
     bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
     uint32 m_anubSlimeMs = 0;                     // last slime step-out

@@ -6772,7 +6772,7 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     {
         static char const* const pots[] = { "off", "pull", "cd" };
         num("anubkitedelay", ex.anubKiteDelayS, 0, 3, "ANUB: Kite delay s");
-        num("anubpack", ex.anubPackYd, 0, 30, "ANUB: Pack off yd (0=no)");
+        num("anubpack", ex.anubPackYd, 0, 1, "ANUB: Pack run (1=on)");
         num("anubmeleeleave", ex.anubMeleeLeaveS, 0, 110, "ANUB: Melee leave s (0=cast)");
         num("anubmeleeback", ex.anubMeleeBackS, 0, 10, "ANUB: Melee back s");
         num("anubgap", ex.anubGapYd, 2, 10, "ANUB: Camp gap yd");
@@ -8306,7 +8306,7 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             else if (key == "grobbmargin" && p.extras.grobb && range(0, 10)) { p.extras.grobbMarginYd = uint8(number); shown = value + " yd"; }
             // 45 Anub'Rekhan (panel page ANUB).
             else if (key == "anubkitedelay" && p.extras.anub && range(0, 3)) { p.extras.anubKiteDelayS = uint8(number); shown = value + " s"; }
-            else if (key == "anubpack" && p.extras.anub && range(0, 30)) { p.extras.anubPackYd = uint8(number); shown = number ? value + " yd" : std::string("off (no Pack)"); }
+            else if (key == "anubpack" && p.extras.anub && range(0, 1)) { p.extras.anubPackYd = uint8(number); shown = number ? std::string("on (whole run)") : std::string("off (no Pack)"); }
             else if (key == "anubmeleeleave" && p.extras.anub && range(0, 110)) { p.extras.anubMeleeLeaveS = uint8(number); shown = number ? value + " s after a swarm" : std::string("at his cast"); }
             else if (key == "anubmeleeback" && p.extras.anub && range(0, 10)) { p.extras.anubMeleeBackS = uint8(number); shown = value + " s"; }
             else if (key == "anubgap" && p.extras.anub && range(2, 10)) { p.extras.anubGapYd = uint8(number); shown = value + " yd"; }
