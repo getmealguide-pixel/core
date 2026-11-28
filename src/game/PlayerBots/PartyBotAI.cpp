@@ -8732,9 +8732,15 @@ bool PartyBotAI::IsDamageAreaSpell(SpellEntry const* pSpellEntry)
 
 bool PartyBotAI::CastAreaOfEffectSpell(Unit* pTarget)
 {
+    // 45 Anub'Rekhan (user 22:0x: "1 or 2 arcane explosion each or hellfire kills the creeps"): on this plan the only area spells are
+    // Arcane Explosion (mages) and Hellfire (warlocks); every other class casts none.
+    bool const anub = (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && IsAnubPlan();
     for (auto const& pSpell : m_spells.raw.spells)
     {
         if (!pSpell || !IsDamageAreaSpell(pSpell) || !pSpell->IsTargetInRange(me, pTarget))
+            continue;
+        if (anub && !((me->GetClass() == CLASS_MAGE && pSpell->SpellName[0] == "Arcane Explosion") ||
+            (me->GetClass() == CLASS_WARLOCK && pSpell->SpellName[0] == "Hellfire")))
             continue;
 
         if (!CanTryToCastSpell(pTarget, pSpell) || DoCastSpell(pTarget, pSpell) != SPELL_CAST_OK)
@@ -21062,7 +21068,7 @@ void PartyBotAI::UpdateInCombatAI_Hunter()
             BeginChasing(pVictim);
         }
 
-        if (m_spells.hunter.pVolley &&
+        if (m_spells.hunter.pVolley && !IsAnubPlan() && // 45 Anub'Rekhan: Arcane Explosion / Hellfire only (user 22:0x)
            (me->GetEnemyCountInRadiusAround(pVictim, 10.0f) > 2) &&
             CanTryToCastSpell(pVictim, m_spells.hunter.pVolley))
         {
@@ -21376,10 +21382,8 @@ void PartyBotAI::UpdateInCombatAI_Mage()
             }
         }
 
-        // 45 Anub'Rekhan (user 12:2x "why Blizzard when not frost"): a fire mage (Combustion) casts Flamestrike instead of Blizzard
-        // on this plan (other plans unchanged: their kills used Blizzard).
-        SpellEntry const* pRain = m_spells.mage.pFlamestrike && me->HasSpell(11129 /* Combustion */) && IsAnubPlan() ?
-            m_spells.mage.pFlamestrike : m_spells.mage.pBlizzard;
+        // 45 Anub'Rekhan (user 22:0x: Arcane Explosion only, CastAreaOfEffectSpell): no Blizzard / Flamestrike on this plan.
+        SpellEntry const* pRain = IsAnubPlan() ? nullptr : m_spells.mage.pBlizzard;
         if (pRain &&
            (me->GetEnemyCountInRadiusAround(pVictim, 10.0f) > 2) &&
             CanTryToCastSpell(pVictim, pRain))
@@ -21828,7 +21832,7 @@ void PartyBotAI::UpdateInCombatAI_Warlock()
             }
         }
 
-        if (m_spells.warlock.pRainOfFire &&
+        if (m_spells.warlock.pRainOfFire && !IsAnubPlan() && // 45 Anub'Rekhan: Arcane Explosion / Hellfire only (user 22:0x)
            (me->GetEnemyCountInRadiusAround(pVictim, 10.0f) > 2) &&
             CanTryToCastSpell(pVictim, m_spells.warlock.pRainOfFire))
         {
@@ -39281,14 +39285,41 @@ bool PartyBotAI::UpdateAnub()
                     ++itr->second.kites;
                 }
             }
-            // The long way round to the ring point nearest the extra guard's spawn (the guard appears there at his cast, Web 10 yd).
+            // User test 22:15 (k1 left out: the run went k2 -> k8 straight past him, gap stuck at 16-24 yd with Pack): per direction the
+            // first ring point farther from him than the MT (+5 yd), then the direction whose first two legs stay farthest from him;
+            // a tie: the long way round to the extra guard's spawn (it appears there at his cast, Web 10 yd).
             size_t const n = ring.size();
-            size_t start = GetAnubNearestRingPoint(ring, me->GetPositionX(), me->GetPositionY());
+            size_t const nearest = GetAnubNearestRingPoint(ring, me->GetPositionX(), me->GetPositionY());
             size_t const guardPoint = GetAnubNearestRingPoint(ring, s_anubGuardSpawn[2][0], s_anubGuardSpawn[2][1]);
-            size_t const forward = (guardPoint + n - start) % n, backward = (start + n - guardPoint) % n;
-            m_anubDir = forward >= backward ? 1 : -1;
-            if (me->GetDistance2d(ring[start].x, ring[start].y) <= PB_ANUB_POINT_REACHED * 2.0f)
-                start = (start + n + m_anubDir) % n;
+            float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
+            auto const segGap = [bx, by](float ax, float ay, float cx, float cy)
+            {
+                float const dx = cx - ax, dy = cy - ay, len2 = dx * dx + dy * dy;
+                float t = len2 > 0.01f ? ((bx - ax) * dx + (by - ay) * dy) / len2 : 0.0f;
+                t = std::max(0.0f, std::min(1.0f, t));
+                return std::hypot(bx - (ax + t * dx), by - (ay + t * dy));
+            };
+            size_t startFor[2] = { nearest, nearest };
+            float gapFor[2] = { 0.0f, 0.0f };
+            for (int i = 0; i < 2; ++i)
+            {
+                int const dir = i ? -1 : 1;
+                size_t idx = nearest;
+                float const mine = pBoss->GetDistance2d(me);
+                for (size_t step = 0; step < n && (std::hypot(ring[idx].x - bx, ring[idx].y - by) < mine + 5.0f ||
+                    me->GetDistance2d(ring[idx].x, ring[idx].y) <= PB_ANUB_POINT_REACHED * 2.0f); ++step)
+                    idx = (idx + n + dir) % n;
+                size_t const next = (idx + n + dir) % n;
+                startFor[i] = idx;
+                gapFor[i] = std::min(segGap(me->GetPositionX(), me->GetPositionY(), ring[idx].x, ring[idx].y),
+                    segGap(ring[idx].x, ring[idx].y, ring[next].x, ring[next].y));
+            }
+            size_t const forward = (guardPoint + n - nearest) % n, backward = (nearest + n - guardPoint) % n;
+            int const pick = std::fabs(gapFor[0] - gapFor[1]) > 3.0f ? (gapFor[0] > gapFor[1] ? 0 : 1) : (forward >= backward ? 0 : 1);
+            m_anubDir = pick ? -1 : 1;
+            size_t const start = startFor[pick];
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s ring choice: k1->k8 first %s gap %.0f yd, k8->k1 first %s gap %.0f yd", fightS,
+                me->GetName(), ring[startFor[0]].name.c_str(), gapFor[0], ring[startFor[1]].name.c_str(), gapFor[1]);
             m_anubWalk = 2;
             m_anubToEnd = false;
             m_anubRouteIdx = uint8(start);
