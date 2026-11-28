@@ -16085,6 +16085,14 @@ bool PartyBotAI::UpdateSpotGrab()
     // 38 Thaddius: no run-out grab either; the add tanks / backups take a loose add by the Thaddius duty rule (GetThadDuty + taunt).
     if (m_grabBossGuid.IsEmpty() && IsThadPlan())
         return false;
+    // 45 Anub'Rekhan (user test 22:58: off-tanks "just stand there": 163 grabs of Anub ended by the forbidden rule, back to spot,
+    // again): only the MT ever grabs him; the other tanks hold guards or take loose scarabs / guards (UpdateAnub 2c).
+    if (IsAnubPlan() && GetSlotOf(slots, me) != PB_TANK_SLOT_MT)
+    {
+        if (!m_grabBossGuid.IsEmpty())
+            EndSpotGrab("Anub'Rekhan: only the MT grabs him", true);
+        return false;
+    }
     // 45 Anub'Rekhan: a guard tank whose guard lives ends a boss grab (its guard first).
     if (!m_grabBossGuid.IsEmpty() && m_grabBossGuid.GetEntry() == 15956 && IsAnubGuardBusy())
     {
@@ -39676,6 +39684,61 @@ bool PartyBotAI::UpdateAnub()
         GoToRoleSpot();
         if (m_role == ROLE_TANK || swarmPhase)
             return false;
+    }
+
+    // 2c. Free tanks (not the MT, no guard of its own to hold, not the scarab tank of a gather; user test 22:58: "tanks don't grab
+    // trash when they aggro raid"): take the nearest scarab / guard that hits a non-tank: taunt in reach, else run to it and hit it.
+    if (m_role == ROLE_TANK && pVictim != me && !IsAnubGuardBusy() && !gatherTank)
+    {
+        PartyBotTankSlotMap const& tankSlots = GetTankSlots();
+        Creature* pLoose = nullptr;
+        for (uint32 entry : { uint32(PB_ANUB_GUARD), uint32(PB_ANUB_SCARAB) })
+        {
+            std::list<Creature*> adds;
+            me->GetCreatureListWithEntryInGrid(adds, entry, 60.0f);
+            for (Creature* pAdd : adds)
+            {
+                Unit const* pOn = pAdd->IsAlive() && pAdd->IsInCombat() ? pAdd->GetVictim() : nullptr;
+                if (!pOn || pOn == me || GetSlotOf(tankSlots, pOn) != PB_TANK_SLOT_NONE)
+                    continue;
+                if (swarmPhase && pBoss->GetDistance(pAdd) <= PB_ANUB_SWARM_REACH + 3.0f)
+                    continue;
+                if (!pLoose || me->GetDistance(pAdd) < me->GetDistance(pLoose))
+                    pLoose = pAdd;
+            }
+            if (pLoose)
+                break; // guards first
+        }
+        if (pLoose)
+        {
+            if (m_anubWalk == 1)
+                m_anubWalk = 0;
+            SetHoldPosition(true);
+            m_holdMapId = me->GetMapId();
+            m_holdX = me->GetPositionX(); m_holdY = me->GetPositionY(); m_holdZ = me->GetPositionZ();
+            if (me->CanReachWithMeleeAutoAttack(pLoose))
+            {
+                for (auto const& pSpell : m_spellListTaunt)
+                    if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pLoose, pSpell) && DoCastSpell(pLoose, pSpell) == SPELL_CAST_OK)
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s taunts loose %s off %s", fightS, me->GetName(),
+                            pLoose->GetName(), pLoose->GetVictim() ? pLoose->GetVictim()->GetName() : "nobody");
+                        break;
+                    }
+                if (me->GetVictim() != pLoose)
+                    AttackStart(pLoose);
+                return false;
+            }
+            if (me->GetVictim() != pLoose)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s runs to loose %s on %s (%.0f yd)", fightS, me->GetName(),
+                    pLoose->GetName(), pLoose->GetVictim()->GetName(), me->GetDistance(pLoose));
+                AttackStart(pLoose);
+            }
+            if (refresh)
+                moveTo(pLoose->GetPositionX(), pLoose->GetPositionY(), pLoose->GetPositionZ());
+            return true;
+        }
     }
 
     // 3. Guard tanks: hold their crypt guard on their spot, taunt it back after a Web (threat reset). Other tanks (user test 22:04:
