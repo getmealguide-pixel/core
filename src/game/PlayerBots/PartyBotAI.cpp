@@ -783,10 +783,21 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
 
         // 45 Anub'Rekhan (user try 12:15: mages Blizzard the crypt guards next to them and die): damage dealers' area spells only on
         // corpse scarabs - never when a crypt guard or Anub'Rekhan is in the area (their threat resets / random targets).
+        // User test 21:37 ("spams aoe on everything and no dps on anub"; mages dry, then 40-56 s of wand): only on 3+ scarabs in the
+        // area and only above 30% mana (the rest stays for single targets).
         if (dps && IsAnubPlan())
+        {
+            uint32 scarabs = 0;
             for (auto const& pEnemy : targets)
+            {
                 if (pEnemy->GetEntry() == 16573 || pEnemy->GetEntry() == 15956)
                     return false;
+                if (pEnemy->GetEntry() == 16698)
+                    ++scarabs;
+            }
+            if (scarabs < 3 || (me->GetPowerType() == POWER_MANA && me->GetPowerPercent(POWER_MANA) < 30.0f))
+                return false;
+        }
 
         for (auto const& pEnemy : targets)
         {
@@ -2178,11 +2189,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 39 C'Thun (user test 15:52: "a mage wand tentacle despite like 20% mana"; try 15:27: mages 39-63 s 'wand/gun running'): the
     // wand starts below 5% mana and then held every spell until its target died; with 10%+ mana back the wand stops (C'Thun plan only:
     // the frozen kills (Nefarian totems, Chromaggus school wands) keep the old rule).
+    // 45 Anub'Rekhan (user test 21:37: mages 40-56 s 'wand/gun running' after going dry on area spells): same rule.
     if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL) && me->GetVictim() && me->GetClass() != CLASS_HUNTER &&
-        me->GetPowerType() == POWER_MANA && me->GetPowerPercent(POWER_MANA) >= 10.0f && IsCthunPlan())
+        me->GetPowerType() == POWER_MANA && me->GetPowerPercent(POWER_MANA) >= 10.0f && (IsCthunPlan() || IsAnubPlan()))
     {
         me->InterruptSpell(CURRENT_AUTOREPEAT_SPELL, true);
-        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[CThun] %s: stops its wand (mana %.0f%%): casts again", me->GetName(),
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[%s] %s: stops its wand (mana %.0f%%): casts again", IsCthunPlan() ? "CThun" : "Anub", me->GetName(),
             me->GetPowerPercent(POWER_MANA));
     }
     if (me->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
@@ -6141,6 +6153,13 @@ bool PartyBotAI::ReturnToHoldSpot()
         if (int32(WorldTimer::getMSTime() - m_holdRetryMs) < 0)
             return false;
         m_holdRetryMs = 0;
+    }
+    // 45 Anub'Rekhan (user test 21:37: "no dps on anub"; melee 61-75 s 'walk to spot': stepped in to a guard / scarab, walked 25-40 yd
+    // back to spot melee, stepped in again): in the fight melee damage dealers fight where their target is (spot melee = pull wait only).
+    if (m_role == ROLE_MELEE_DPS && !m_anubWalk && me->IsInCombat() && me->GetVictim() && me->GetVictim()->IsAlive() && IsAnubPlan())
+    {
+        m_returningToHoldSpot = false;
+        return false;
     }
     float const distance = me->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None);
     // 20b melee leash: off the spot while its target stays near the spot (UpdateMeleeLeash steps out).

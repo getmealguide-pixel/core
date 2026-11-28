@@ -3972,6 +3972,27 @@ static void RemoveSuggestMarkerOf(ObjectGuid leaderGuid, std::string const& plan
         s_suggestMarkers.erase(itr);
 }
 
+// 2026-11-28: the suggested point of a plan spot (mapinfo "suggest <spot> x y z"); a group spot (ranged+healer) also takes the
+// point of its first name. False: none.
+static std::map<ObjectGuid, std::string> s_suggestTeleported; // leader -> "<plan>/<spot>" its last spot button teleported it to
+static bool FindSuggestPoint(uint32 mapId, std::string const& planName, std::string const& spot, float& x, float& y, float& z)
+{
+    std::string const first = spot.substr(0, spot.find('+'));
+    std::ifstream file(std::string(PB_SUGGEST_FOLDER) + "/" + std::to_string(mapId) + "_" + planName + ".mapinfo");
+    for (std::string line; std::getline(file, line);)
+    {
+        std::istringstream in(line);
+        std::string key, name;
+        float px, py, pz;
+        if (in >> key >> name >> px >> py >> pz && key == "suggest" && (ToLowerText(name) == spot || ToLowerText(name) == first))
+        {
+            x = px; y = py; z = pz;
+            return true;
+        }
+    }
+    return false;
+}
+
 // A plan button / step ran: B-Teleport shows the suggested points, B-Back removes them.
 static void OnPlanButtonRun(Player* pLeader, uint32 mapId, std::string const& planName, std::string const& label)
 {
@@ -8002,6 +8023,23 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         {
             PlanReply(pPlayer, label + " not saved: the spread " + runGroup + " is recording. Press its button again to save it first.");
             return true;
+        }
+        // 2026-11-28 (user: "tele me to the spot when clicking and clicking again will save the spot"): a spot with a suggested
+        // point (mapinfo) - the first press puts you on it, the next press of the same button saves where you stand then.
+        {
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            auto const pending = s_suggestTeleported.find(leaderGuid);
+            bool const second = pending != s_suggestTeleported.end() && pending->second == planName + "/" + spotName;
+            if (!second && FindSuggestPoint(mapId, planName, spotName, sx, sy, sz))
+            {
+                s_suggestTeleported[leaderGuid] = planName + "/" + spotName;
+                pPlayer->NearTeleportTo(sx, sy, sz, pPlayer->GetOrientation());
+                PlanReply(pPlayer, label + ": you are on its marker. Press " + label + " again to save it here (or walk first, then press).");
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s -> teleported to its suggested point %.1f %.1f %.1f", pPlayer->GetName(),
+                    spotName.c_str(), sx, sy, sz);
+                return true;
+            }
+            s_suggestTeleported.erase(leaderGuid);
         }
         // 28 stage 4: a stacked/close plan spot for several groups (ranged+healer) saves each group's spot here.
         std::string reply;
