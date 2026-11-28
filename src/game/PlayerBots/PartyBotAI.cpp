@@ -16049,6 +16049,12 @@ bool PartyBotAI::UpdateSpotGrab()
     // 38 Thaddius: no run-out grab either; the add tanks / backups take a loose add by the Thaddius duty rule (GetThadDuty + taunt).
     if (m_grabBossGuid.IsEmpty() && IsThadPlan())
         return false;
+    // 45 Anub'Rekhan: a guard tank whose guard lives ends a boss grab (its guard first).
+    if (!m_grabBossGuid.IsEmpty() && m_grabBossGuid.GetEntry() == 15956 && IsAnubGuardBusy())
+    {
+        EndSpotGrab("Anub'Rekhan: its crypt guard lives", true);
+        return false;
+    }
     if (m_grabBossGuid.IsEmpty())
     {
         if (!m_holdPosition || m_roleSpotName.empty() || !me->IsInCombat())
@@ -16061,8 +16067,10 @@ bool PartyBotAI::UpdateSpotGrab()
         // ranged). Not while an off-tank still waits its attack delay.
         if (m_otDelayBossGuid.IsEmpty() || m_otAttackFree)
             // 42 Gluth (try 21:57: OT3/OT4 ran after him ~900x each and never took a chow: he is forbidden for them): not the chow tanks.
+            // 45 Anub'Rekhan (try 11:09: "runs after taunt-immune Anub'Rekhan" 2 s after the guard taunt; the grab switched the guard
+            // code off and the guards roamed the raid): not a guard tank whose guard lives.
             if (Unit* pImmune = IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) &&
-                GetGluthJob(me) != 2 ? FindTauntImmuneBossFighting() : nullptr)
+                GetGluthJob(me) != 2 && !IsAnubGuardBusy() ? FindTauntImmuneBossFighting() : nullptr)
                 if (!me->CanReachWithMeleeAutoAttack(pImmune) && !IsNefSpotInReach(pImmune))
                 {
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tank] %s (%s): runs after taunt-immune %s (on %s, %.1f yd away)",
@@ -38752,9 +38760,23 @@ bool PartyBotAI::IsAnubGuardBusy() const
         for (auto const& entry : s_anub)
             jobs.insert(entry.second.guards.begin(), entry.second.guards.end());
     }
+    // Try 11:09 (OT1 stood idle while he killed the raid: the extra guard counted as "busy" for every guard tank): busy = the guard
+    // UpdateAnub would make it hold: its own job's guard, or a guard whose job tank is dead / missing.
+    PartyBotTankSlotMap slots;
+    if (me->GetGroup())
+        ResolveTankSlots(me->GetGroup(), slots);
+    auto const jobTankAlive = [&](uint8 job)
+    {
+        uint8 const slot = uint8(PB_TANK_SLOT_OT1 + m_planCache.anubGuardOt[job - 1] - 1);
+        for (auto const& entry : slots)
+            if (entry.second == slot)
+                if (Player const* pTank = ObjectAccessor::FindPlayer(entry.first))
+                    return pTank->IsAlive() && pTank->IsInMap(me);
+        return false;
+    };
     for (auto const& entry : jobs)
         if (Creature const* pGuard = me->GetMap()->GetCreature(entry.first))
-            if (pGuard->IsAlive() && (entry.second == myJob || entry.second == 3 || myJob == 3))
+            if (pGuard->IsAlive() && (entry.second == myJob || !jobTankAlive(entry.second)))
                 return true;
     return false;
 }
