@@ -8573,8 +8573,10 @@ bool PartyBotAI::UpdateTankDuty()
     // that hits him): Kel'Thuzad phase 2, only the front tank (UpdateKtFrontTank) builds threat on him.
     bool const ktNotFront = IsKtHoldOffBoss();
     // 42 Gluth: the chow tanks never build threat on him (their chows would follow them into his 15 yd eating range).
+    // 45 Anub'Rekhan (user try 11:02: "crypt guard killing the raid while the tanks hit Anub"): a guard tank whose crypt guard lives
+    // never leaves it for backup threat on him.
     if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) && !ktNotFront &&
-        GetGluthJob(me) != 2)
+        GetGluthJob(me) != 2 && !IsAnubGuardBusy())
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -38739,6 +38741,24 @@ uint8 PartyBotAI::GetAnubGuardJob() const
     return 0;
 }
 
+bool PartyBotAI::IsAnubGuardBusy() const
+{
+    uint8 const myJob = GetAnubGuardJob();
+    if (!myJob)
+        return false;
+    std::map<ObjectGuid, uint8> jobs;
+    {
+        std::lock_guard<std::mutex> lock(s_anubMutex);
+        for (auto const& entry : s_anub)
+            jobs.insert(entry.second.guards.begin(), entry.second.guards.end());
+    }
+    for (auto const& entry : jobs)
+        if (Creature const* pGuard = me->GetMap()->GetCreature(entry.first))
+            if (pGuard->IsAlive() && (entry.second == myJob || entry.second == 3 || myJob == 3))
+                return true;
+    return false;
+}
+
 bool PartyBotAI::IsAnubForbidden(Unit const* pTarget) const
 {
     // Try 10:38 (guard 1 on non-tanks 12 times, guard 2 9 times, two warlocks killed: everyone hit the guard right after its Web
@@ -39233,6 +39253,7 @@ bool PartyBotAI::UpdateAnub()
                     "its stacks %u%s", fightS, me->GetName(), GetAnubSideName(side), WorldTimer::getMSTimeDiff(swarmStartMs, now) / 1000.0f,
                     pBoss->GetDistance(me), pStacks ? uint32(pStacks->GetStackAmount()) : 0u, me->HasAura(PB_ANUB_PACK) ? ", Pack on" : "");
                 GoToRoleSpot(); // spot mt of the new side (GetAnubMtSpot)
+                AttackStart(pBoss); // GoToRoleSpot (OrderHoldSpot) stopped the attack
                 return false;
             }
             if (refresh)
@@ -39371,6 +39392,7 @@ bool PartyBotAI::UpdateAnub()
                 m_anubWalk = 0;
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s has guard %u, back to its spot", fightS, me->GetName(), uint32(job));
                 GoToRoleSpot();
+                AttackStart(pGuard); // GoToRoleSpot (OrderHoldSpot) stopped the attack: keep hitting it (threat)
             }
             return false;
         }

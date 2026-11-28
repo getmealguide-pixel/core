@@ -1212,6 +1212,7 @@ public:
     bool IsAnubForbidden(Unit const* pTarget) const;     // him during the swarm for everyone but his target
     bool GetAnubMtSpot(float& x, float& y, float& z) const; // side B: spot mtb (false = side A / none)
     uint8 GetAnubGuardJob() const;                       // this tank's guard job: 1, 2, 3 (extra), 0 none
+    bool IsAnubGuardBusy() const;                        // guard tank and a crypt guard of its job (or one without a living tank) lives
     int8 GetAnubSide() const;                            // 0 A (spot mt end), 1 B (spot mtb end), -1 no fight
     static std::vector<std::string> GetAnubAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
