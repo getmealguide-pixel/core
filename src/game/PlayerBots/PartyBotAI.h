@@ -388,6 +388,15 @@ struct PartyBotPlanExtras
     uint8 grobbReachYd = 28;              // "grobbreach <yd>": a drop point wants a disease cleanser within this (Cure Disease 30 yd)
     uint8 grobbMarginYd = 3;              // "grobbmargin <yd>": a station / drop point is free when every cloud stays this far
     uint8 grobbPot = 2;                   // "naturepot off|pull|cd": Greater Nature Protection Potion: none / before the pull / + again when gone
+                                          //     (44 Grobbulus, 45 Anub'Rekhan)
+    // 45 Anub'Rekhan (plan line anubrekhan; half-ring kite, guards first, loose camps approved 2026-11-28; every value a panel control):
+    bool anub = false;                    // "anubrekhan": route kite at Locust Swarm, pack hunter, swarm walk, guard tanks, [Anub] log
+    uint8 anubKiteDelayS = 0;             // "anubkitedelay <s>": the MT starts the route this long after his swarm cast starts (0-3)
+    uint8 anubPackYd = 15;                // "anubpack <yd>": pack hunter drops Aspect of the Pack when he is this near the MT (0 = no Pack)
+    uint8 anubMeleeLeaveS = 0;            // "anubmeleeleave <s>": melee walk to spot swarm this long after the last swarm (0 = at his cast)
+    uint8 anubMeleeBackS = 0;             // "anubmeleeback <s>": melee wait this long after the swarm before they go back (0-10)
+    uint8 anubGapYd = 8;                  // "anubgap <yd>": bots apart on the camp spots ranged / healer (_b) (Impale lines)
+    uint8 anubGuardOt[3] = { 1, 2, 3 };   // "anubguards <ot> <ot> <ot>": OT numbers for guard 1 (east spawn), guard 2 (west), extra guards
     uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -1195,6 +1204,15 @@ public:
     void AddGrobbDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Poison Clouds (radius grows 2 -> 20 yd in 60 s)
     bool GetGrobbStation(float& x, float& y, float& z) const; // the station the tank he hits holds now (false = none / spot mt)
     static std::vector<std::string> GetGrobbAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
+    // 45 Anub'Rekhan (plan line anubrekhan): the MT runs the saved route mt k1..k4 mtb at Locust Swarm (side flips), a hunter of the
+    // MT's party runs along with Aspect of the Pack, everyone else waits on spot swarm, guard tanks hold their crypt guards; [Anub] lines.
+    bool IsAnubPlan() const;
+    bool UpdateAnub();                                   // true = tick used (route run, pack run, swarm walk, guard fetch / taunt)
+    bool IsAnubForbidden(Unit const* pTarget) const;     // him during the swarm for everyone but his target
+    bool GetAnubMtSpot(float& x, float& y, float& z) const; // side B: spot mtb (false = side A / none)
+    uint8 GetAnubGuardJob() const;                       // this tank's guard job: 1, 2, 3 (extra), 0 none
+    int8 GetAnubSide() const;                            // 0 A (spot mt end), 1 B (spot mtb end), -1 no fight
+    static std::vector<std::string> GetAnubAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1521,6 +1539,12 @@ public:
     uint32 m_grobbHopMs = 0;                      // when it last hopped
     uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
     ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
+    // 45 Anub'Rekhan
+    uint8 m_anubWalk = 0;                         // 0 none, 1 on / to spot swarm, 2 route run (MT), 3 pack run (hunter), 4 guard fetch
+    uint32 m_anubSeq = 0;                         // the swarm number it last reacted to
+    uint8 m_anubRouteIdx = 0;                     // route run: index of the point it runs to
+    uint32 m_anubMoveMs = 0;                      // last move order (refresh every 500 ms)
+    bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line

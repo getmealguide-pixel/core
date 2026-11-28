@@ -2548,7 +2548,7 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
         tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
-        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb || profile.extras.grobb))); // 43 Loatheb, 44 Grobbulus too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
+        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb || profile.extras.grobb || profile.extras.anub))); // 43 Loatheb, 44 Grobbulus, 45 Anub'Rekhan too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
@@ -6735,6 +6735,20 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         num("grobbmargin", ex.grobbMarginYd, 0, 10, "GROBB: Cloud margin yd");
         PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~GROBB: Nature pot");
     }
+    // 45 Anub'Rekhan (every tunable value a panel control): own panel page (label prefix "ANUB: ").
+    if (ex.anub)
+    {
+        static char const* const pots[] = { "off", "pull", "cd" };
+        num("anubkitedelay", ex.anubKiteDelayS, 0, 3, "ANUB: Kite delay s");
+        num("anubpack", ex.anubPackYd, 0, 30, "ANUB: Pack off yd (0=no)");
+        num("anubmeleeleave", ex.anubMeleeLeaveS, 0, 110, "ANUB: Melee leave s (0=cast)");
+        num("anubmeleeback", ex.anubMeleeBackS, 0, 10, "ANUB: Melee back s");
+        num("anubgap", ex.anubGapYd, 2, 10, "ANUB: Camp gap yd");
+        num("anubg1", ex.anubGuardOt[0], 1, 4, "ANUB: Guard 1 tank OT");
+        num("anubg2", ex.anubGuardOt[1], 1, 4, "ANUB: Guard 2 tank OT");
+        num("anubg3", ex.anubGuardOt[2], 1, 4, "ANUB: Extra guard OT");
+        PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~ANUB: Nature pot");
+    }
     // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
     if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
     {
@@ -6785,6 +6799,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     }
     if (ex.loatheb) // 43 Loatheb: spore groups and heal queue slots (Info view)
         for (std::string const& line : PartyBotAI::GetLoathebAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.anub) // 45 Anub'Rekhan: MT, pack hunter, guard tanks, route, spot gaps (Info view)
+        for (std::string const& line : PartyBotAI::GetAnubAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (ex.grobb) // 44 Grobbulus: who hops, follows, camps, cleanses (Info view)
         for (std::string const& line : PartyBotAI::GetGrobbAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
@@ -7617,6 +7634,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.grobb)
             for (std::string const& text : PartyBotAI::GetGrobbAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Grobbulus " + text);
+        // 45 Anub'Rekhan: MT, pack hunter, guard tanks, route length, spot gaps with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.anub)
+            for (std::string const& text : PartyBotAI::GetAnubAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Anub " + text);
         return true;
     }
 
@@ -7715,6 +7736,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 44 Grobbulus: the same lines as Show numbers.
             if (plan.extras.grobb)
                 for (std::string const& text : PartyBotAI::GetGrobbAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 45 Anub'Rekhan: the same lines as Show numbers (route length, spot gaps from the route, heal reach).
+            if (plan.extras.anub)
+                for (std::string const& text : PartyBotAI::GetAnubAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
@@ -8247,7 +8272,18 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             else if (key == "grobbdrop" && p.extras.grobb && range(15, 30)) { p.extras.grobbDropYd = uint8(number); shown = value + " yd"; }
             else if (key == "grobbreach" && p.extras.grobb && range(15, 30)) { p.extras.grobbReachYd = uint8(number); shown = value + " yd"; }
             else if (key == "grobbmargin" && p.extras.grobb && range(0, 10)) { p.extras.grobbMarginYd = uint8(number); shown = value + " yd"; }
-            else if (key == "naturepot" && p.extras.grobb && (value == "off" || value == "pull" || value == "cd"))
+            // 45 Anub'Rekhan (panel page ANUB).
+            else if (key == "anubkitedelay" && p.extras.anub && range(0, 3)) { p.extras.anubKiteDelayS = uint8(number); shown = value + " s"; }
+            else if (key == "anubpack" && p.extras.anub && range(0, 30)) { p.extras.anubPackYd = uint8(number); shown = number ? value + " yd" : std::string("off (no Pack)"); }
+            else if (key == "anubmeleeleave" && p.extras.anub && range(0, 110)) { p.extras.anubMeleeLeaveS = uint8(number); shown = number ? value + " s after a swarm" : std::string("at his cast"); }
+            else if (key == "anubmeleeback" && p.extras.anub && range(0, 10)) { p.extras.anubMeleeBackS = uint8(number); shown = value + " s"; }
+            else if (key == "anubgap" && p.extras.anub && range(2, 10)) { p.extras.anubGapYd = uint8(number); shown = value + " yd"; }
+            else if ((key == "anubg1" || key == "anubg2" || key == "anubg3") && p.extras.anub && range(1, 4))
+            {
+                p.extras.anubGuardOt[key[5] - '1'] = uint8(number);
+                shown = "OT" + value;
+            }
+            else if (key == "naturepot" && (p.extras.grobb || p.extras.anub) && (value == "off" || value == "pull" || value == "cd"))
             {
                 p.extras.grobbPot = value == "off" ? 0 : value == "pull" ? 1 : 2;
                 shown = value;
