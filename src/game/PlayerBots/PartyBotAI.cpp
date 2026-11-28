@@ -15092,6 +15092,14 @@ std::string PartyBotAI::GetRoleSpotName() const
             return "adds";
         if (m_gatherPhase && IsGatherTank())
             return "";
+        // 45 Anub'Rekhan (user 22:22: "spawn raid and aggro boss": camps / melee / guard spots lie inside his 55 yd aggro, the bots walked
+        // there after Add Raid): until he fights everyone but the MT stands on spot pre_raid.
+        if (m_planCache.anub && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT && me->GetMapId() == 533)
+        {
+            Creature const* pAnub = me->FindNearestCreature(15956, 150.0f, true);
+            if (pAnub && !pAnub->IsInCombat() && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "pre_raid"))
+                return "pre_raid";
+        }
         // 45 Anub'Rekhan: guard 1 + extra guard tanks on ot1, guard 2 on ot2, other off-tanks ot2 (backup); after a route run to end B
         // ranged / healers stand on ranged_b / healer_b (when saved).
         if (m_planCache.anub && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE)
@@ -15145,6 +15153,7 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
         // 45 Anub'Rekhan: both ends' camps, the MT's ends and ring (the swarm dodge uses no spot).
         if (m_planCache.anub)
         {
+            add(GetFightSpotName()); // melee / own spot (before the pull GetRoleSpotName is pre_raid)
             if (m_role == ROLE_RANGE_DPS || m_role == ROLE_HEALER)
             {
                 std::string const base = GetFightSpotName();
