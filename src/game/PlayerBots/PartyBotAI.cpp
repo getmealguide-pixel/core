@@ -39199,8 +39199,16 @@ static void TickAnubState(Creature* pBoss, PartyBotAnubState& st, uint32 now, Pl
         auto const freeTank = [&](Player* pPlayer)
         {
             PartyBotAI const* pAI = pPlayer ? dynamic_cast<PartyBotAI const*>(pPlayer->AI()) : nullptr;
-            return pAI && pPlayer->IsAlive() && pPlayer->IsInMap(pBoss) && isTank(pPlayer) && pAI->GetRole() == ROLE_TANK &&
-                pBoss->GetVictim() != pPlayer && !pAI->IsAnubGuardBusy();
+            if (!pAI || !pPlayer->IsAlive() || !pPlayer->IsInMap(pBoss) || !isTank(pPlayer) || pAI->GetRole() != ROLE_TANK ||
+                pBoss->GetVictim() == pPlayer)
+                return false;
+            // Crash 22:54 (IsAnubGuardBusy locks s_anubMutex, already held here): busy = a living guard of its job or on it, from st.
+            uint8 const job = pAI->GetAnubGuardJob();
+            for (auto const& entry : st.guards)
+                if (Creature const* pGuard = pBoss->GetMap()->GetCreature(entry.first))
+                    if (pGuard->IsAlive() && ((job && entry.second == job) || pGuard->GetVictim() == pPlayer))
+                        return false;
+            return true;
         };
         if (!freeTank(pKeep))
         {
