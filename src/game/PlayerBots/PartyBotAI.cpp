@@ -2306,6 +2306,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         {
             Creature* pPullBoss = FindWorldBossNear(me, 100.0f);
             mtSpotReached = pPullBoss && pPullBoss->IsInCombat() && IsBossOnMtSpot(pPullBoss);
+            // 45 Anub'Rekhan (user test 23:04: raid + healers idle ~10 s while the MT walked him to spot mt): released once he fights the MT.
+            if (!mtSpotReached && pPullBoss && pPullBoss->GetEntry() == 15956 && IsAnubPlan() && pPullBoss->IsInCombat() &&
+                pPullBoss->GetVictim() && GetSlotOf(GetTankSlots(), pPullBoss->GetVictim()) == PB_TANK_SLOT_MT)
+                mtSpotReached = true;
         }
         if (mtSpotReached)
         {
@@ -8601,8 +8605,9 @@ bool PartyBotAI::UpdateTankDuty()
     // 42 Gluth: the chow tanks never build threat on him (their chows would follow them into his 15 yd eating range).
     // 45 Anub'Rekhan (user try 11:02: "crypt guard killing the raid while the tanks hit Anub"): a guard tank whose crypt guard lives
     // never leaves it for backup threat on him.
+    // 45 Anub'Rekhan (user test 23:05: OT3 / OT4 kept "backup threat" on him in the swarm and died at x4-5): only the MT hits him.
     if (mySlot != PB_TANK_SLOT_NONE && IsNefBossTank() && (mySlot == PB_TANK_SLOT_MT || (!IsKtAddFighting() && !IsNothMtOnly())) && !ktNotFront &&
-        GetGluthJob(me) != 2 && !IsAnubGuardBusy())
+        GetGluthJob(me) != 2 && !IsAnubGuardBusy() && !(mySlot != PB_TANK_SLOT_MT && IsAnubPlan()))
         if (Unit* pBoss = FindTauntImmuneBossFighting())
         {
             if (pVictim != pBoss)
@@ -39688,7 +39693,7 @@ bool PartyBotAI::UpdateAnub()
 
     // 2c. Free tanks (not the MT, no guard of its own to hold, not the scarab tank of a gather; user test 22:58: "tanks don't grab
     // trash when they aggro raid"): take the nearest scarab / guard that hits a non-tank: taunt in reach, else run to it and hit it.
-    if (m_role == ROLE_TANK && pVictim != me && !IsAnubGuardBusy() && !gatherTank)
+    if (m_role == ROLE_TANK && pVictim != me && !IsAnubGuardBusy() && !gatherTank && !swarmPhase) // swarm: the dodge (user test 23:05)
     {
         PartyBotTankSlotMap const& tankSlots = GetTankSlots();
         Creature* pLoose = nullptr;
