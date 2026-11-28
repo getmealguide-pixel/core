@@ -642,6 +642,13 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
     // 43 Loatheb (Corrupted Mind): nothing helpful except the queue heal (and totems right after it); see IsLoathebHelpBlocked.
     if (IsLoathebHelpBlocked(pSpellEntry))
         return false;
+    // 44 Grobbulus: no Disease Cleansing Totem (its 20 yd pulse would cure an injection carrier in the camp = explosion there); no
+    // dispel on a carrier before it stands on its drop point (all cure paths: plan dispel and SelectDispelTarget).
+    if (pSpellEntry->Id == 8170 && IsGrobbPlan())
+        return false;
+    if (pTarget && pTarget->IsPlayer() && pSpellEntry->HasEffect(SPELL_EFFECT_DISPEL) &&
+        IsGrobbCleanseBlocked(static_cast<Player const*>(pTarget)))
+        return false;
     // 43 Loatheb (try 19:39, spore 3: three 3 s Shadow Bolts, the spore crawled away meanwhile, Bloom on nobody): on a spore no spell
     // with a cast over 1.5 s, no channel, no damage-over-time without a direct part.
     if (pTarget && pTarget->GetTypeId() == TYPEID_UNIT && pTarget->GetEntry() == 16286 &&
@@ -2081,6 +2088,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 43 Loatheb plan (line loatheb): heal queue (healers), spore trips, melee bandage step-out; [Loatheb] log lines.
     if (UpdateLoatheb())
         return;
+    // 44 Grobbulus plan (line grobbulus): station hops, injection drop walk, melee to the camp; [Grobb] log lines.
+    if (UpdateGrobb())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2870,7 +2880,7 @@ void PartyBotAI::StartOnSpotPullWait()
     // to spot ranged at B-Go, inside his ~23 yd patrol aggro, and pulled him 4.6 s later): a non-tank with a prepare spot waits there
     // like on a hide spot and walks to its fight spot once he is on the MT on spot mt.
     // 41 Maexxna: the same (everyone but the MT waits on pre_raid).
-    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()) && !GetPrepareSpotName().empty())
+    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan()) && !GetPrepareSpotName().empty())
     {
         std::string const name = GoToPrepareSpot(); // a move order keeps the wait
         m_pullWaitOnHide = true;
@@ -4273,6 +4283,7 @@ void PartyBotAI::CollectGroundDangers(std::vector<PartyBotGroundDanger>& dangers
     AddTwinsDangers(dangers); // 2026-11-19 Twin Emperors: Explode bugs (15 yd, 3 s)
     AddSapphDangers(dangers); // 34 Sapphiron: Blizzard npcs and the trail they walk
     AddFhmDangers(dangers);   // 36 Four Horsemen: Blaumeux's Void Zones (creature 16697, 3 yd, drift slowly)
+    AddGrobbDangers(dangers); // 44 Grobbulus: Poison Clouds (creature 16363, 2 -> 20 yd in 60 s)
     // 35 Kel'Thuzad (test 16:56:32: one Shadow Fissure under the held stack killed 6, 84-139k each): creature 16129 (spell 27810 on a
     // random player, never his top threat) casts Void Blast 27812 3 s later, 5 yd (claude/KT_CHECKLIST.md): everyone steps out.
     if (IsKtPlan())
@@ -4326,7 +4337,7 @@ bool PartyBotAI::IsGoodFireEscapeSpot(float x, float y, float z) const
         if (Unit const* pVictim = me->GetVictim())
             return pVictim->GetDistance(x, y, z) <= PB_FIRE_RANGED_REACH && pVictim->IsWithinLOS(x, y, z);
     // 34 Sapphiron: melee and tanks step sideways along his melee reach (no step back in through the Chill they left).
-    if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && (IsSapphPlan() || IsFhmPlan())) // 36: Four Horsemen too
+    if ((m_role == ROLE_MELEE_DPS || m_role == ROLE_TANK) && (IsSapphPlan() || IsFhmPlan() || IsGrobbPlan())) // 36: Four Horsemen too, 44 Grobbulus
         if (Unit const* pVictim = me->GetVictim())
             return pVictim->GetDistance2d(x, y, SizeFactor::None) + 1.0f <= me->GetCombatReachToTarget(pVictim, false, 0.0f, true);
     return true;
@@ -4345,9 +4356,13 @@ bool PartyBotAI::UpdateGroundFire()
     bool const sapph = IsSapphPlan();
     bool const kt = IsKtPlan(); // 35 Kel'Thuzad: everyone steps out of a Shadow Fissure (AddKt dangers in CollectGroundDangers)
     bool const fhm = IsFhmPlan(); // 36 Four Horsemen: everyone steps out of a Void Zone, melee and tanks too (still in his reach)
-    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt && !fhm &&
+    // 44 Grobbulus (plan approved 2026-11-28, step-out = approved computed position): everyone steps out of a Poison Cloud (melee and
+    // off-tanks to a point in his reach), also after the kill while clouds live; the tank he hits hops stations and an injection carrier
+    // walks to its drop point instead (UpdateGrobb).
+    bool const grobb = IsGrobbPlan();
+    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt && !fhm && !grobb &&
         (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
-    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt && !fhm) || // 2026-11-17: only saved spots
+    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt && !fhm && !grobb) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -4378,7 +4393,13 @@ bool PartyBotAI::UpdateGroundFire()
         m_fireDodging = false;
     }
 
-    if (!me->IsInCombat() && !m_groupFighting)
+    if (grobb && (m_grobbWalk == 1 || (m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me &&
+        me->GetVictim()->GetEntry() == 15931)))
+    {
+        m_fireDodging = false;
+        return false;
+    }
+    if (!me->IsInCombat() && !m_groupFighting && !grobb)
         return false;
 
     std::vector<PartyBotGroundDanger> dangers;
@@ -4391,7 +4412,7 @@ bool PartyBotAI::UpdateGroundFire()
     // 34 Sapphiron: not him (25 yd reach: the walk would be 30+ yd; Chill does not hurt him): the tank only steps out of it itself.
     // 36 Four Horsemen (try 18:10: Blaumeux's tank "walks Lady Blaumeux out of Void Zone" 25 times in 30 s, two points back and forth:
     // she stayed in his reach and never followed): the tank only steps out of it itself (in reach, like Sapphiron).
-    Unit* pHeld = !sapph && !fhm && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
+    Unit* pHeld = !sapph && !fhm && !grobb && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
     if (!pFire && pHeld)
         pFire = GetGroundDangerAt(dangers, pHeld->GetPositionX(), pHeld->GetPositionY(), pHeld->GetPositionZ(), 0.0f);
     if (!pFire)
@@ -5176,6 +5197,10 @@ bool PartyBotAI::UpdateSurvival()
     // 43 Loatheb: the plan's own rules (lifepct, shadowpot / meleepot, bandagepct) instead of the generic ones below.
     if (IsLoathebPlan())
         return UpdateLoathebSurvival();
+    // 44 Grobbulus (naturepot cd): a new Greater Nature Protection Potion whenever the shield is gone (clouds, Slime Spray / Stream).
+    if (IsGrobbPlan() && m_planCache.grobbPot == 2 && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF &&
+        !me->HasAura(17546 /* Greater Nature Protection Potion shield */) && UseSupplyItem(PB_ITEM_NATURE_PROTECTION, "Grobbulus: nature shield again (naturepot cd)"))
+        return true;
 
     // Healing potion: warriors, rogues and tanks only, while hit and low.
     if (!me->GetAttackers().empty() && me->GetHealthPercent() < PB_POTION_HEALTH_PCT &&
@@ -5628,6 +5653,9 @@ void PartyBotAI::QueueConsumes(char const* why)
     // 43 Loatheb (shadowpot on): Greater Shadow Protection Potion before the pull (Doom); melee the nature one with meleepot nature.
     if (IsLoathebPlan() && !bossGo && m_planCache.loathPot)
         m_consumeQueue.push_back(m_planCache.meleeNature && m_role == ROLE_MELEE_DPS ? PB_ITEM_NATURE_PROTECTION : PB_ITEM_SHADOW_PROTECTION);
+    // 44 Grobbulus (naturepot pull|cd): Greater Nature Protection Potion before the pull (clouds, Slime Spray, Slime Stream).
+    if (IsGrobbPlan() && !bossGo && m_planCache.grobbPot)
+        m_consumeQueue.push_back(PB_ITEM_NATURE_PROTECTION);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
 }
@@ -8093,6 +8121,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 43 Loatheb: a spore only for the group whose turn it is, once its members stand in 10 yd (never near his target).
     if (IsLoathebForbidden(pTarget))
         return true;
+    // 44 Grobbulus: melee / OT1 leave him while melee is off or the MT carries the injection.
+    if (IsGrobbForbidden(pTarget))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -9125,6 +9156,9 @@ bool PartyBotAI::CastPlanDispel(PartyBotPlanExtras const& extras)
             // 2026-11-18 17:2x (user, try 4 OOM: 86 Dispel Magic on Brood Power debuffs that came back at once): plan line
             // nodispel: a member whose only removable harmful auras are listed there is skipped.
             if (!extras.noDispelAuras.empty() && !HasDispellableAuraBesides(pMember, mask, extras.noDispelAuras))
+                continue;
+            // 44 Grobbulus: Mutating Injection only once its carrier stands on its drop point with nobody near (UpdateGrobb).
+            if (IsGrobbCleanseBlocked(pMember))
                 continue;
             if ((extras.sapph || extras.noth) && IsSapphDispelClaimed(pMember->GetObjectGuid(), me->GetObjectGuid()))
                 continue; // 34: another decurser has it (40 Noth: same claim, up to 20 curses at once)
@@ -10915,6 +10949,41 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("meleepot needs shadow or nature");
         }
+        else if (key == "grobbulus")
+            profile.extras.grobb = true; // 44: Grobbulus rules (creature, aura and spot names are fixed in the code; no arguments)
+        else if (key == "grobbmelee" || key == "grobbcleanse" || key == "grobbleave") // 44 Grobbulus switches
+        {
+            bool on = true;
+            onOff(in, on, key.c_str());
+            (key == "grobbmelee" ? profile.extras.grobbMelee : key == "grobbcleanse" ? profile.extras.grobbCleanse :
+                profile.extras.grobbMtLeave) = on;
+        }
+        else if (key == "grobbdrop" || key == "grobbreach" || key == "grobbmargin") // 44 Grobbulus numbers (ranges as the panel)
+        {
+            int value = -1;
+            in >> value;
+            PartyBotPlanExtras& ex = profile.extras;
+            struct { char const* name; uint8* field; int low, high; } const rows[] = {
+                { "grobbdrop", &ex.grobbDropYd, 15, 30 }, { "grobbreach", &ex.grobbReachYd, 15, 30 }, { "grobbmargin", &ex.grobbMarginYd, 0, 10 } };
+            for (auto const& row : rows)
+                if (key == row.name)
+                {
+                    if (value >= row.low && value <= row.high)
+                        *row.field = uint8(value);
+                    else
+                        problem(key + " needs " + std::to_string(row.low) + " to " + std::to_string(row.high));
+                }
+        }
+        else if (key == "naturepot") // 44 Grobbulus: Greater Nature Protection Potion off / before the pull / + again when gone
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (word == "off" || word == "pull" || word == "cd")
+                profile.extras.grobbPot = word == "off" ? 0 : word == "pull" ? 1 : 2;
+            else
+                problem("naturepot needs off, pull or cd");
+        }
         else if (key == "feigntrap") // 42: feigntrap off = no automatic Feign Death + Frost Trap of hunters (no line: on)
         {
             bool on = true;
@@ -11458,6 +11527,13 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   bandage (out of the Poison Aura) for it. raidheal <pct> (0 = off): spare queue heals (his target above lqbelow, 4+\n"
             "#   healers ready) on the lowest member below pct. sporechase on: the spore group walks after its crawling spore. healdmgmana <pct>:\n"
             "#   healers cast damage spells only above this mana. [Loatheb] lines.\n"
+            "# grobbulus: Grobbulus. The tank he hits holds him on station spots mt, st2..st7 (a ring round the camp) and hops to the\n"
+            "#   next free one at each Poison Cloud on him or a cloud on the tank (free: every cloud grobbmargin <yd> away on arrival +\n"
+            "#   10 s). An injection carrier walks to a drop point on the ring behind him (out of the clouds, grobbdrop <yd> from everyone,\n"
+            "#   a disease cleanser within grobbreach <yd>); grobbcleanse on: cleansed only there. grobbmelee on: melee + OT1 fight him\n"
+            "#   (never in his front); off: camp (spot melee), slimes only. grobbleave on: melee + OT1 walk to spot melee while the MT\n"
+            "#   carries the injection. naturepot off|pull|cd: Greater Nature Protection Potion before the pull (cd: again when gone).\n"
+            "#   Everyone steps out of clouds. [Grobb] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -11751,6 +11827,18 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "raidheal " << uint32(ex.raidHealPct) << '\n';
         file << "sporechase " << (ex.sporeChase ? "on" : "off") << '\n';
         file << "healdmgmana " << uint32(ex.healDmgMana) << '\n';
+    }
+    if (ex.grobb)
+    {
+        static char const* const pots[] = { "off", "pull", "cd" };
+        file << "grobbulus\n";
+        file << "grobbmelee " << (ex.grobbMelee ? "on" : "off") << '\n';
+        file << "grobbcleanse " << (ex.grobbCleanse ? "on" : "off") << '\n';
+        file << "grobbleave " << (ex.grobbMtLeave ? "on" : "off") << '\n';
+        file << "grobbdrop " << uint32(ex.grobbDropYd) << '\n';
+        file << "grobbreach " << uint32(ex.grobbReachYd) << '\n';
+        file << "grobbmargin " << uint32(ex.grobbMarginYd) << '\n';
+        file << "naturepot " << pots[ex.grobbPot < 3 ? ex.grobbPot : 2] << '\n';
     }
     if (ex.feignTrapOff)
         file << "feigntrap off\n";
@@ -14834,6 +14922,9 @@ void PartyBotAI::GoToRoleSpot()
     }
     float x = pSpot->x, y = pSpot->y, z = pSpot->z;
     std::string where = GetOwnSpotPoint(*pSpot, x, y, z);
+    // 44 Grobbulus: spot mt = station 1 only before the first hop; then the station he is held on now.
+    if (name == "mt" && m_role == ROLE_TANK && GetGrobbStation(x, y, z))
+        where = " (Grobbulus: the station he is held on now)";
     // 2026-11-18 22:1x (self-test 5 22:02:40: the fear cover OT1 stood on its saved spot on the raid side, he turned there and his
     // Shadow Flame killed 12; user item 3: "OT spots on the MT's side so Nefarian still faces over the edge if he turns to an OT"):
     // fearcast plans, phase 2 (not the side / gather phase): OT1 - the fear cover tank - stands on spot mt (its centre) behind the
@@ -15195,7 +15286,7 @@ std::string PartyBotAI::GetPrepareSpotName() const
     if (IsGluthPlan() && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && FindSpot(spots, "mt"))
         return "mt";
     // 42 Gluth (aggro 49 yd, no sight check): the same.
-    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
@@ -15267,7 +15358,7 @@ void PartyBotAI::LeavePrepareHold(char const* why)
     // 2026-11-17 (user Chromaggus: "when Chromaggus attacks the MT on spot mt, OT1 walks to the OT1 spot"): on a lever plan an
     // off-tank stays on its prepare (hide) spot; its off-tank wait walks it to its spot then (UpdateOffTankDelay).
     // 41 Maexxna: off-tanks wait on pre_raid the same way (her 40 yd aggro covers their spots next to the MT).
-    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan()))
+    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan()))
     {
         m_prepareHold = true;
         return;
@@ -19449,7 +19540,7 @@ bool PartyBotAI::UpdateTankPullShot(Unit* pBoss, float sinceStart)
     // 37 (test 13:13:35-13:14:25: the MT waited 60 s with him standing 31 yd away, "trash near him: Living Poison"): the instance's
     // frogger waves (instance_naxxramas.cpp EVENT_SUMMON_FROGGER_WAVE, 3 every 6 s, 13 s life) cross his walk end. Creatures on the
     // plan's ignore line (never attacked) do not block a pull either (only Nefarian has another ignore line; his pull is no shot).
-    bool const patchPull = IsPatchPlan();
+    bool const patchPull = IsPatchPlan() || IsGrobbPlan(); // 44 Grobbulus: Maggots / Rats on his patrol too
     for (Unit* pOther : enemies)
         if (pOther != pBoss && pOther->IsAlive() && !pOther->IsInCombat() && pOther->IsCreature() && !pOther->IsPet() &&
             !(patchPull && pOther->GetCreatureType() == CREATURE_TYPE_CRITTER) && !IsPlanIgnored(pOther))
@@ -35475,10 +35566,13 @@ static std::map<ObjectGuid, PartyBotGluthState> s_gluth; // guarded by s_gluthMu
 
 // Threat timer mode (plan line threatmode timer): the reason damage dealers stop now, nullptr = none (Gluth events, TickGluthState).
 static char const* GetLoathebDpsStop(Creature const* pBoss, uint32 now); // 43 (Loatheb section below)
+static char const* GetGrobbDpsStop(Creature const* pBoss, uint32 now);   // 44 (Grobbulus section below)
 char const* PartyBotAI::GetDpsStopReason(Creature const* pBoss) const
 {
     if (pBoss && pBoss->GetEntry() == 16011) // 43 Loatheb: he turned to a non-tank
         return GetLoathebDpsStop(pBoss, WorldTimer::getMSTime());
+    if (pBoss && pBoss->GetEntry() == 15931) // 44 Grobbulus: he turned to a non-tank
+        return GetGrobbDpsStop(pBoss, WorldTimer::getMSTime());
     if (!pBoss || pBoss->GetEntry() != PB_GLUTH_ENTRY)
         return nullptr;
     uint32 const now = WorldTimer::getMSTime();
@@ -37366,4 +37460,942 @@ bool PartyBotAI::UpdateLoathebSurvival()
         return true;
     char const* bandageWhy = "";
     return ShouldBandage(bandageWhy) && StartBandage(bandageWhy);
+}
+
+// ===================================================================================================================================
+// 44 Grobbulus (plan line grobbulus; tactic A "station ring" approved by the user 2026-11-28; facts: PROJECT_STATE "GROBBULUS BRIEF
+// CHECKED", boss_grobbulus.cpp, DB 5464). The raid stands in a camp (spots ranged / healer / melee / ot2) in the middle of the lower
+// floor; the tank he hits holds him on one of the saved stations (spot mt = station 1, st2..st7) around it and hops to the next free
+// one whenever a Poison Cloud appears at him (every 15 s, summoned within 3 yd of him) or a cloud reaches the tank. A cloud (npc 16363,
+// aura 28158 cast once at its spawn) hurts 1110-1290 nature every second for 60 s, radius 2 -> 20 yd (script: 18 * elapsed / 60 s + 2):
+// with 7 stations he comes back to one after 105 s. Mutating Injection 28169 (disease, 10 s, random player): the carrier (not the tank
+// he hits) walks to a drop point on the ring behind him (outside every cloud as it will be on arrival, grobbdrop yd from everyone,
+// 22 yd from the station he holds and the next 3, a disease cleanser within grobbreach yd when possible) and is cleansed only there
+// (grobbcleanse); its Mutagen Explosion (physical 3570-4830, /2.25 when cleansed) hits 20 yd round it and a cloud comes there. The MT
+// carrying it keeps tanking; melee + OT1 walk to the camp (grobbleave) and the cleanse waits until nobody is within grobbdrop yd of
+// him. Slime Spray (45 deg cone at his target) spawns a Fallout Slime per player hit: Random Aggro, kill line 16290 first; OT1 and
+// melee never stand in his front. Slime Stream comes when his target is out of his reach 1.5 s: the hop is a straight run, he chases.
+// Clouds are ground dangers for everyone (step-out; the tank he hits only hops); also after the kill while they live.
+// ===================================================================================================================================
+#define PB_GROBB_MAP 533
+#define PB_GROBB_ENTRY 15931
+#define PB_GROBB_CLOUD 16363
+#define PB_GROBB_SLIME 16290
+#define PB_GROBB_CLOUD_AURA 28158         // the cloud's Poison aura (60 s; triggers 28241 every 1 s)
+#define PB_GROBB_INJECTION 28169          // Mutating Injection (10 s, disease)
+#define PB_GROBB_STREAM 28137             // Slime Stream (aura on the players it hits, 3 s)
+#define PB_GROBB_SEARCH 200.0f            // the room is ~115 x 100 yd
+#define PB_GROBB_TICK_MS 250
+#define PB_GROBB_BOSS_CLOUD_YD 7.0f       // a new cloud this near him is his own (summon radius 3 yd, he may be walking)
+#define PB_GROBB_STAND_YD 5.0f            // he stands about this far from his tank, toward where he came from
+#define PB_GROBB_STATION_FREE_YD 22.0f    // a drop point keeps this far from the station he holds and the next 4 (a cloud grows to 20)
+#define PB_GROBB_UPCOMING 5               // .. those stations (try 01:17: drop clouds on st6 / st7 blocked them 45-60 s later -> 58 yd hops
+                                          //    across the camp, Slime Spray on the raid): every station he reaches within 75 s
+#define PB_GROBB_HOP_MIN_MS 5000          // a tank never hops twice within this (one 26 yd run + his arrival)
+#define PB_GROBB_HOP_STAY_MS 10000        // a station is free when every cloud stays clear of it this long after the arrival
+#define PB_GROBB_RUN_YDS 7.0f             // run speed (yd/s) for walk times
+#define PB_GROBB_DROP_RECHECK_MS 1000
+#define PB_GROBB_EXPLOSION_YD 20.0f       // Mutagen Explosion radius (spell radius index 9)
+#define PB_GROBB_FRONT_ARC (M_PI_F * 4.0f / 9.0f) // 80 deg: OT1 / melee step out of his front (Slime Spray cone 45 deg)
+static char const* const s_grobbStationNames[] = { "mt", "st2", "st3", "st4", "st5", "st6", "st7" };
+
+struct PartyBotGrobbCloud
+{
+    float x, y, z;
+    uint32 ageMs;                         // since the cloud's aura started
+};
+
+struct PartyBotGrobbStation
+{
+    std::string name;
+    float x, y, z;
+};
+
+struct PartyBotGrobbState
+{
+    uint32 tickMs = 0, fightStartMs = 0;
+    uint8 station = 0;                    // index into the saved stations (mt, st2, ..), shared by whichever tank holds him
+    uint32 cloudSeq = 0, lastCloudMs = 0; // his own clouds seen
+    std::set<ObjectGuid> clouds, slimes;
+    std::map<ObjectGuid, uint32> injLeftMs; // carriers last tick -> injection ms left
+    std::set<ObjectGuid> ready;           // carriers whose cleanse is allowed now
+    bool streamOn = false;
+    ObjectGuid victim;
+    uint32 dpsStopUntilMs = 0;
+    char const* dpsStopWhy = nullptr;
+    uint32 cloudCheckMs = 0;
+    uint32 hops = 0, hopsBlocked = 0, injections = 0, cleansed = 0, expired = 0, explosionHits = 0, drops = 0, dropsNoCleanser = 0,
+        dropsFallback = 0, slimeCount = 0, streams = 0, nonTankTurns = 0, cloudSeconds = 0;
+    std::map<std::string, uint32> cloudSecondsBy;
+};
+static std::mutex s_grobbMutex;
+static std::map<ObjectGuid, PartyBotGrobbState> s_grobb;
+
+static float GetGrobbCloudRadius(uint32 ageMs)
+{
+    return 2.0f + 18.0f * float(std::min<uint32>(ageMs, 60000)) / 60000.0f;
+}
+
+// Living clouds (aura still on) within range of pCenter.
+static std::vector<PartyBotGrobbCloud> GetGrobbClouds(WorldObject const* pCenter, float range)
+{
+    std::vector<PartyBotGrobbCloud> result;
+    std::list<Creature*> clouds;
+    pCenter->GetCreatureListWithEntryInGrid(clouds, PB_GROBB_CLOUD, range);
+    for (Creature* pCloud : clouds)
+        if (pCloud->IsAlive())
+            if (SpellAuraHolder const* pHolder = pCloud->GetSpellAuraHolder(PB_GROBB_CLOUD_AURA))
+                result.push_back({ pCloud->GetPositionX(), pCloud->GetPositionY(), pCloud->GetPositionZ(),
+                    uint32(std::max(0, pHolder->GetAuraMaxDuration() - pHolder->GetAuraDuration())) });
+    return result;
+}
+
+// Smallest gap (yd) between a point and the clouds as they will be in aheadMs (negative = inside one).
+static float GetGrobbCloudGap(std::vector<PartyBotGrobbCloud> const& clouds, float x, float y, uint32 aheadMs)
+{
+    float gap = 1000.0f;
+    for (auto const& cloud : clouds)
+    {
+        if (cloud.ageMs + aheadMs >= 60000)
+            continue; // its aura is gone by then
+        gap = std::min(gap, std::hypot(x - cloud.x, y - cloud.y) - GetGrobbCloudRadius(cloud.ageMs + aheadMs));
+    }
+    return gap;
+}
+
+static std::vector<std::pair<Player*, PartyBotAI*>> GetGrobbBots(Group* pGroup, ObjectGuid leaderGuid)
+{
+    std::vector<std::pair<Player*, PartyBotAI*>> bots;
+    if (pGroup)
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pMember->AI()))
+                    if (pAI->GetLeaderGuid() == leaderGuid)
+                        bots.push_back({ pMember, pAI });
+    return bots;
+}
+
+// Live raid players (bots and you; GMs left out: never on his threat list) in the map of pRef.
+static std::vector<Player*> GetGrobbPlayers(Player* pRef)
+{
+    std::vector<Player*> players;
+    if (Group* pGroup = pRef->GetGroup())
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+                if (pMember->IsInMap(pRef) && pMember->IsAlive() && !pMember->IsGameMaster())
+                    players.push_back(pMember);
+    return players;
+}
+
+static std::vector<PartyBotGrobbStation> GetGrobbStations(std::vector<PartyBotSpot> const& spots)
+{
+    std::vector<PartyBotGrobbStation> stations;
+    for (char const* name : s_grobbStationNames)
+        if (PartyBotSpot const* pSpot = FindSpot(spots, name))
+            stations.push_back({ name, pSpot->x, pSpot->y, pSpot->z });
+    return stations;
+}
+
+static bool IsGrobbDiseaseCleanser(Player const* pPlayer)
+{
+    return pPlayer->GetClass() == CLASS_PRIEST || pPlayer->GetClass() == CLASS_SHAMAN || pPlayer->GetClass() == CLASS_PALADIN;
+}
+
+bool PartyBotAI::IsGrobbPlan() const
+{
+    if (me->GetMapId() != PB_GROBB_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.grobb;
+}
+
+void PartyBotAI::AddGrobbDangers(std::vector<PartyBotGroundDanger>& dangers) const
+{
+    if (!IsGrobbPlan())
+        return;
+    // 2 s ahead: a bot stepping out lands where the cloud is not about to grow over it.
+    for (auto const& cloud : GetGrobbClouds(me, PB_FIRE_SEARCH_RANGE + 20.0f))
+        dangers.push_back({ cloud.x, cloud.y, cloud.z, GetGrobbCloudRadius(cloud.ageMs + 2000), 60000 - std::min<uint32>(cloud.ageMs, 60000),
+            "Poison Cloud", false });
+}
+
+bool PartyBotAI::GetGrobbStation(float& x, float& y, float& z) const
+{
+    if (!IsGrobbPlan())
+        return false;
+    Creature const* pBoss = me->FindNearestCreature(PB_GROBB_ENTRY, PB_GROBB_SEARCH, true);
+    if (!pBoss || !pBoss->IsInCombat())
+        return false;
+    uint8 index = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_grobbMutex);
+        auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+        if (itr == s_grobb.end())
+            return false;
+        index = itr->second.station;
+    }
+    std::vector<PartyBotGrobbStation> const stations = GetGrobbStations(GetSpots(m_leaderGuid, me->GetMapId()));
+    if (stations.empty())
+        return false;
+    PartyBotGrobbStation const& station = stations[index % stations.size()];
+    x = station.x; y = station.y; z = station.z;
+    return true;
+}
+
+bool PartyBotAI::IsGrobbCleanseBlocked(Player const* pMember) const
+{
+    if (!pMember->HasAura(PB_GROBB_INJECTION) || !IsGrobbPlan())
+        return false;
+    if (!m_planCache.grobbCleanse)
+        return true;
+    std::lock_guard<std::mutex> lock(s_grobbMutex);
+    for (auto const& entry : s_grobb)
+        if (entry.second.ready.count(pMember->GetObjectGuid()))
+            return false;
+    return true;
+}
+
+bool PartyBotAI::IsGrobbForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() != PB_GROBB_ENTRY)
+        return false;
+    uint8 const slot = m_role == ROLE_TANK ? GetSlotOf(GetTankSlots(), me) : PB_TANK_SLOT_NONE;
+    bool const ot1 = slot == PB_TANK_SLOT_OT1;
+    if ((m_role != ROLE_MELEE_DPS && m_role != ROLE_TANK) || pTarget->GetVictim() == me || !IsGrobbPlan())
+        return false;
+    // Try 01:17 (OT2-OT4 left spot ot2 for him, stood in his cone and in the MT's injection explosion): camp off-tanks only kill slimes.
+    if (m_role == ROLE_TANK && slot != PB_TANK_SLOT_MT && !ot1)
+        return true;
+    if (m_role == ROLE_TANK && !ot1)
+        return false;
+    Unit const* pVictim = pTarget->GetVictim();
+    return !m_planCache.grobbMelee || (m_planCache.grobbMtLeave && pVictim && pVictim->HasAura(PB_GROBB_INJECTION));
+}
+
+// Threat timer mode: he turned to a non-tank (taunt immune: only threat brings him back) -> damage dealers stop dpsstop s.
+static char const* GetGrobbDpsStop(Creature const* pBoss, uint32 now)
+{
+    std::lock_guard<std::mutex> lock(s_grobbMutex);
+    auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+    if (itr == s_grobb.end() || !itr->second.dpsStopUntilMs || int32(itr->second.dpsStopUntilMs - now) <= 0)
+        return nullptr;
+    return itr->second.dpsStopWhy;
+}
+
+// Raid-wide state + [Grobb] lines. Caller holds s_grobbMutex.
+static void TickGrobbState(Creature* pBoss, PartyBotGrobbState& st, uint32 now, Player* pTicker, ObjectGuid leaderGuid,
+    PartyBotPlanExtras const& ex)
+{
+    Group* pGroup = pTicker->GetGroup();
+    std::vector<PartyBotGrobbStation> const stations = GetGrobbStations(PartyBotAI::GetSpots(leaderGuid, pTicker->GetMapId()));
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        std::string names;
+        for (auto const& station : stations)
+            names += (names.empty() ? "" : " ") + station.name;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] fight starts: stations %u (%s), melee on him %s, cleanse on the drop point %s, "
+            "melee leave while the MT carries it %s, drop %u yd from everyone, cleanser within %u yd, cloud margin %u yd, nature potion %s, "
+            "threat %s", uint32(stations.size()), names.empty() ? "NONE SAVED" : names.c_str(), ex.grobbMelee ? "on" : "off",
+            ex.grobbCleanse ? "on" : "off", ex.grobbMtLeave ? "on" : "off", uint32(ex.grobbDropYd), uint32(ex.grobbReachYd),
+            uint32(ex.grobbMarginYd), ex.grobbPot == 0 ? "off" : ex.grobbPot == 1 ? "pull" : "pull + again", ex.threatTimer ? "timer" : "auto");
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+    std::vector<Player*> const players = GetGrobbPlayers(pTicker);
+    char const* stationName = stations.empty() ? "-" : stations[st.station % stations.size()].name.c_str();
+
+    // Clouds: his own (at him) and injection clouds.
+    std::list<Creature*> clouds;
+    pBoss->GetCreatureListWithEntryInGrid(clouds, PB_GROBB_CLOUD, PB_GROBB_SEARCH);
+    std::set<ObjectGuid> alive;
+    for (Creature* pCloud : clouds)
+    {
+        if (!pCloud->IsAlive())
+            continue;
+        alive.insert(pCloud->GetObjectGuid());
+        if (!st.clouds.insert(pCloud->GetObjectGuid()).second)
+            continue;
+        float const atHim = pCloud->GetDistance2d(pBoss->GetPositionX(), pBoss->GetPositionY());
+        if (atHim <= PB_GROBB_BOSS_CLOUD_YD)
+        {
+            ++st.cloudSeq;
+            st.lastCloudMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: Poison Cloud %u at him (%.1f %.1f, %.1f yd off), he is at station %s, "
+                "%.0f%%", fightS, st.cloudSeq, pCloud->GetPositionX(), pCloud->GetPositionY(), atHim, stationName, pBoss->GetHealthPercent());
+        }
+        else
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: injection cloud at %.1f %.1f (%.1f yd from him)", fightS,
+                pCloud->GetPositionX(), pCloud->GetPositionY(), atHim);
+    }
+    for (auto itr = st.clouds.begin(); itr != st.clouds.end();)
+        itr = alive.count(*itr) ? std::next(itr) : st.clouds.erase(itr);
+
+    // Seconds in a cloud (once a second): who stood in one.
+    if (!st.cloudCheckMs || WorldTimer::getMSTimeDiff(st.cloudCheckMs, now) >= 1000)
+    {
+        st.cloudCheckMs = now;
+        std::vector<PartyBotGrobbCloud> const live = GetGrobbClouds(pBoss, PB_GROBB_SEARCH);
+        std::string inside;
+        for (Player* pPlayer : players)
+            if (GetGrobbCloudGap(live, pPlayer->GetPositionX(), pPlayer->GetPositionY(), 0) < pPlayer->GetObjectBoundingRadius())
+            {
+                ++st.cloudSeconds;
+                ++st.cloudSecondsBy[pPlayer->GetName()];
+                inside += (inside.empty() ? "" : ", ") + std::string(pPlayer->GetName());
+            }
+        if (!inside.empty())
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: in a cloud: %s", fightS, inside.c_str());
+    }
+
+    // Fallout Slimes (one per player the Slime Spray hit, at that player).
+    std::list<Creature*> slimes;
+    pBoss->GetCreatureListWithEntryInGrid(slimes, PB_GROBB_SLIME, PB_GROBB_SEARCH);
+    for (Creature* pSlime : slimes)
+        if (pSlime->IsAlive() && st.slimes.insert(pSlime->GetObjectGuid()).second)
+        {
+            ++st.slimeCount;
+            Player const* pNear = nullptr;
+            for (Player* pPlayer : players)
+                if (!pNear || pPlayer->GetDistance2d(pSlime) < pNear->GetDistance2d(pSlime))
+                    pNear = pPlayer;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: Fallout Slime %u (Slime Spray hit %s, %.1f yd from him)", fightS,
+                st.slimeCount, pNear ? pNear->GetName() : "?", pBoss->GetDistance2d(pSlime));
+        }
+
+    // Slime Stream: his target was out of his reach 1.5 s.
+    bool stream = false;
+    for (Player* pPlayer : players)
+        stream = stream || pPlayer->HasAura(PB_GROBB_STREAM);
+    if (stream && !st.streamOn)
+    {
+        ++st.streams;
+        Unit const* pVictim = pBoss->GetVictim();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: SLIME STREAM %u: his target %s %.1f yd from him (reach lost)", fightS,
+            st.streams, pVictim ? pVictim->GetName() : "nobody", pVictim ? pBoss->GetDistance(pVictim) : 0.0f);
+    }
+    st.streamOn = stream;
+
+    // His target.
+    Unit* pTarget = pBoss->GetVictim();
+    if (pTarget && pTarget->GetObjectGuid() != st.victim)
+    {
+        PartyBotTankSlotMap slots;
+        if (pGroup)
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        bool const isTank = slots.find(pTarget->GetObjectGuid()) != slots.end();
+        if (!st.victim.IsEmpty())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: he turns to %s (%s)", fightS, pTarget->GetName(), isTank ? "a tank" : "NOT A TANK");
+            if (!isTank)
+            {
+                ++st.nonTankTurns;
+                if (ex.threatTimer)
+                {
+                    st.dpsStopUntilMs = now + uint32(ex.dpsStopS) * IN_MILLISECONDS;
+                    st.dpsStopWhy = "Grobbulus on a non-tank";
+                }
+            }
+        }
+        st.victim = pTarget->GetObjectGuid();
+    }
+
+    // Injections: new carriers; ends (cleansed or expired) with the players the explosion reached.
+    std::set<ObjectGuid> carriers;
+    for (Player* pPlayer : players)
+        if (SpellAuraHolder const* pHolder = pPlayer->GetSpellAuraHolder(PB_GROBB_INJECTION))
+        {
+            carriers.insert(pPlayer->GetObjectGuid());
+            if (!st.injLeftMs.count(pPlayer->GetObjectGuid()))
+            {
+                ++st.injections;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: injection %u on %s%s (%.1f yd from him)", fightS, st.injections,
+                    pPlayer->GetName(), pPlayer == pTarget ? " (HIS TARGET)" : "", pBoss->GetDistance2d(pPlayer));
+            }
+            st.injLeftMs[pPlayer->GetObjectGuid()] = uint32(std::max(0, pHolder->GetAuraDuration()));
+        }
+    for (auto itr = st.injLeftMs.begin(); itr != st.injLeftMs.end();)
+    {
+        if (carriers.count(itr->first))
+        {
+            ++itr;
+            continue;
+        }
+        Player* pOld = ObjectAccessor::FindPlayer(itr->first);
+        bool const wasCleansed = itr->second > 600;
+        if (wasCleansed)
+            ++st.cleansed;
+        else
+            ++st.expired;
+        std::string hit;
+        uint32 hits = 0;
+        if (pOld)
+            for (Player* pPlayer : players)
+                if (pPlayer != pOld && pPlayer->IsWithinDist(pOld, PB_GROBB_EXPLOSION_YD))
+                {
+                    ++hits;
+                    hit += (hit.empty() ? "" : ", ") + std::string(pPlayer->GetName());
+                }
+        st.explosionHits += hits;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: injection on %s ends: %s (%.1f s left) at %.1f %.1f, %.1f yd from him; "
+            "explosion reached %u other%s%s%s", fightS, pOld ? pOld->GetName() : "?", wasCleansed ? "CLEANSED" : "expired",
+            itr->second / 1000.0f, pOld ? pOld->GetPositionX() : 0.0f, pOld ? pOld->GetPositionY() : 0.0f,
+            pOld ? pBoss->GetDistance2d(pOld) : 0.0f, hits, hits == 1 ? "" : "s", hits ? ": " : "", hit.c_str());
+        st.ready.erase(itr->first);
+        itr = st.injLeftMs.erase(itr);
+    }
+    for (auto itr = st.ready.begin(); itr != st.ready.end();)
+        itr = carriers.count(*itr) ? std::next(itr) : st.ready.erase(itr);
+    // The tank he hits carrying it: its cleanse is allowed once nobody else stands within grobbdrop yd.
+    if (pTarget && pTarget->IsPlayer() && carriers.count(pTarget->GetObjectGuid()) && !st.ready.count(pTarget->GetObjectGuid()))
+    {
+        bool clear = true;
+        for (Player* pPlayer : players)
+            if (pPlayer != pTarget && pPlayer->IsWithinDist(pTarget, float(ex.grobbDropYd)))
+                clear = false;
+        if (clear)
+        {
+            st.ready.insert(pTarget->GetObjectGuid());
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s (his target) carries the injection, nobody within %u yd: cleanse allowed",
+                fightS, pTarget->GetName(), uint32(ex.grobbDropYd));
+        }
+    }
+}
+
+// The drop point of an injection carrier: on the ring of stations (mean centre / radius) or 5 / 10 yd outside it, out of every
+// cloud on arrival + 3 s (margin), 22 yd from the station he holds and the next 3, grobbdrop yd from everyone else, reached before the
+// injection ends; a disease cleanser within grobbreach yd (in sight) wins, then the shortest walk. None: the point farthest from
+// everyone (still out of the clouds).
+static bool PickGrobbDropPoint(Player* me, PartyBotPlanExtras const& ex, Creature const* pBoss,
+    std::vector<PartyBotGrobbStation> const& stations, uint8 stationIndex, uint32 injLeftMs, float& outX, float& outY, float& outZ,
+    char const*& why)
+{
+    if (stations.size() < 3)
+    {
+        why = "fewer than 3 stations saved";
+        return false;
+    }
+    float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    for (auto const& station : stations)
+    {
+        cx += station.x; cy += station.y; cz += station.z;
+    }
+    cx /= stations.size(); cy /= stations.size(); cz /= stations.size();
+    float ring = 0.0f;
+    for (auto const& station : stations)
+        ring += std::hypot(station.x - cx, station.y - cy);
+    ring /= stations.size();
+    std::vector<PartyBotGrobbCloud> const clouds = GetGrobbClouds(pBoss, PB_GROBB_SEARCH);
+    std::vector<Player*> const players = GetGrobbPlayers(me);
+    size_t const n = stations.size();
+    bool found = false, foundFallback = false, bestCleanser = false;
+    float bestScore = -1e9f, fallbackScore = -1e9f, fbX = 0.0f, fbY = 0.0f, fbZ = 0.0f;
+    for (int deg = 0; deg < 360; deg += 6)
+        for (float offset : { 0.0f, 5.0f, 10.0f })
+        {
+            float const a = deg * M_PI_F / 180.0f;
+            float x = cx + (ring + offset) * std::cos(a), y = cy + (ring + offset) * std::sin(a), z = cz;
+            me->UpdateAllowedPositionZ(x, y, z);
+            if (std::fabs(z - cz) > 4.0f)
+                continue; // off the lower floor (ramp, walkway, wall)
+            float const walk = me->GetDistance2d(x, y);
+            uint32 const arriveMs = uint32(walk / PB_GROBB_RUN_YDS * IN_MILLISECONDS) + 1500;
+            if (GetGrobbCloudGap(clouds, x, y, arriveMs + 3000) < float(ex.grobbMarginYd) + me->GetObjectBoundingRadius())
+                continue;
+            bool stationOk = true;
+            for (size_t k = 0; k < PB_GROBB_UPCOMING && k < n; ++k)
+            {
+                PartyBotGrobbStation const& station = stations[(stationIndex + k) % n];
+                if (std::hypot(x - station.x, y - station.y) < PB_GROBB_STATION_FREE_YD)
+                    stationOk = false;
+            }
+            if (!stationOk)
+                continue;
+            float nearest = 1000.0f;
+            bool cleanser = false;
+            for (Player* pPlayer : players)
+            {
+                if (pPlayer == me || pPlayer->HasAura(PB_GROBB_INJECTION))
+                    continue;
+                float const d = pPlayer->GetDistance2d(x, y);
+                nearest = std::min(nearest, d);
+                if (IsGrobbDiseaseCleanser(pPlayer) && d <= float(ex.grobbReachYd) && pPlayer->IsWithinLOS(x, y, z + 2.0f))
+                    cleanser = true;
+            }
+            bool const inTime = arriveMs + 1000 < injLeftMs;
+            if (nearest >= float(ex.grobbDropYd) + 1.0f && inTime)
+            {
+                float const score = (cleanser ? 1000.0f : 0.0f) - walk;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestCleanser = cleanser;
+                    outX = x; outY = y; outZ = z;
+                    found = true;
+                }
+            }
+            else
+            {
+                float const score = (inTime ? 1000.0f : 0.0f) + nearest;
+                if (score > fallbackScore)
+                {
+                    fallbackScore = score;
+                    fbX = x; fbY = y; fbZ = z;
+                    foundFallback = true;
+                }
+            }
+        }
+    if (found)
+    {
+        why = bestCleanser ? "cleanser in reach" : "NO CLEANSER IN REACH (it expires there)";
+        return true;
+    }
+    if (foundFallback)
+    {
+        outX = fbX; outY = fbY; outZ = fbZ;
+        why = "FALLBACK: no point far enough from everyone or reached in time";
+        return true;
+    }
+    why = "no point on the ring out of the clouds";
+    return false;
+}
+
+bool PartyBotAI::UpdateGrobb()
+{
+    if (!IsGrobbPlan())
+    {
+        m_grobbWalk = 0;
+        return false;
+    }
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_GROBB_ENTRY, PB_GROBB_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+
+    // Shared state: fight over (summary), tick.
+    uint32 fightStartMs = 0, cloudSeq = 0;
+    uint8 stationIndex = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_grobbMutex);
+        for (auto itr = s_grobb.begin(); itr != s_grobb.end();)
+        {
+            Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+            if (pOld && pOld->IsAlive() && pOld->IsInCombat())
+            {
+                ++itr;
+                continue;
+            }
+            PartyBotGrobbState const& st = itr->second;
+            if (st.fightStartMs)
+            {
+                uint32 dead = 0, all = 0;
+                for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                {
+                    ++all;
+                    if (!bot.first->IsAlive())
+                        ++dead;
+                }
+                std::vector<std::pair<uint32, std::string>> worst;
+                for (auto const& entry : st.cloudSecondsBy)
+                    worst.push_back({ entry.second, entry.first });
+                std::sort(worst.rbegin(), worst.rend());
+                std::string top;
+                for (size_t i = 0; i < worst.size() && i < 5; ++i)
+                    top += (top.empty() ? "" : ", ") + worst[i].second + " " + std::to_string(worst[i].first) + " s";
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] fight over after %u s: %s (%.1f%%). His clouds %u, hops %u (no free station %u), "
+                    "injections %u (cleansed %u, expired %u; drop points %u, without a cleanser in reach %u, fallback %u; explosion hits on others "
+                    "%u), slimes %u, Slime Streams %u, he turned to a non-tank %u times, seconds in clouds %u (%s), dead bots %u of %u",
+                    WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                    !pOld || !pOld->IsAlive() ? "GROBBULUS IS DEAD" : "Grobbulus reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
+                    st.cloudSeq, st.hops, st.hopsBlocked, st.injections, st.cleansed, st.expired, st.drops, st.dropsNoCleanser, st.dropsFallback,
+                    st.explosionHits, st.slimeCount, st.streams, st.nonTankTurns, st.cloudSeconds, top.empty() ? "nobody" : top.c_str(), dead, all);
+            }
+            itr = s_grobb.erase(itr);
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotGrobbState& st = s_grobb[pBoss->GetObjectGuid()];
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_GROBB_TICK_MS)
+            {
+                st.tickMs = now;
+                TickGrobbState(pBoss, st, now, me, m_leaderGuid, ex);
+            }
+            fightStartMs = st.fightStartMs;
+            cloudSeq = st.cloudSeq;
+            stationIndex = st.station;
+        }
+    }
+    bool const fighting = pBoss && pBoss->IsInCombat() && me->IsInCombat() && me->IsAlive();
+    if (!fighting || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || IsPullWaiting() || HasSpotPull() ||
+        !m_grabBossGuid.IsEmpty())
+    {
+        if (m_grobbWalk && (!fighting || !me->IsAlive()))
+        {
+            m_grobbWalk = 0;
+            if (me->IsAlive())
+                GoToRoleSpot();
+        }
+        if (!fighting)
+        {
+            m_grobbHopSeq = 0;
+            m_grobbHopMs = 0;
+        }
+        return false;
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(fightStartMs, now) / IN_MILLISECONDS;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    std::vector<PartyBotGrobbStation> const stations = GetGrobbStations(spots);
+    Unit* pVictim = pBoss->GetVictim();
+
+    // Abolish Disease cures at once and then every 5 s for 20 s: its leftover would cure a later injection wherever the bot stands
+    // (explosion in the camp) -> the bot cancels it (its own buff) unless it carries one.
+    if (me->HasAura(552) && !me->HasAura(PB_GROBB_INJECTION))
+    {
+        me->RemoveAurasDueToSpell(552);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s cancels Abolish Disease (it would cure a later injection anywhere)", fightS,
+            me->GetName());
+    }
+    // A Disease Cleansing Totem put down before the fight: removed (its 20 yd pulse cures carriers in the camp).
+    if (me->GetClass() == CLASS_SHAMAN)
+        if (Totem* pTotem = me->GetTotem(TOTEM_SLOT_WATER))
+            if (pTotem->GetSpell() == 8170)
+            {
+                pTotem->UnSummon();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s removes its Disease Cleansing Totem", fightS, me->GetName());
+            }
+
+    // 1. The tank he hits: hop to the next free station at his new cloud or a cloud reaching the tank.
+    if (pVictim == me && m_role == ROLE_TANK)
+    {
+        m_grobbWalk = 0;
+        size_t const n = stations.size();
+        if (n < 3)
+            return false;
+        std::vector<PartyBotGrobbCloud> const clouds = GetGrobbClouds(pBoss, PB_GROBB_SEARCH);
+        // Try 01:43 (from +153 s hops every 3 s on "a cloud reached me", 36-47 yd runs: no swings, a damage dealer took him at +165 s,
+        // one run left him in the camp): the tank hops only at his own new cloud (an injection cloud on the tank counts: it lands at
+        // him), never because an edge touches it.
+        bool const newCloud = cloudSeq && cloudSeq != m_grobbHopSeq;
+        bool const onMe = false;
+        if (!newCloud || (m_grobbHopMs && WorldTimer::getMSTimeDiff(m_grobbHopMs, now) < PB_GROBB_HOP_MIN_MS))
+            return false;
+        uint8 const cur = uint8(stationIndex % n);
+        int best = -1, firstFree = -1;
+        float bestGap = -1000.0f, freeGap = 0.0f;
+        // Try 01:17 (hops st6 -> st2 58 yd, st2 -> st4 47 yd: he ran through the camp, his Slime Spray cone hit the raid, 15 slimes):
+        // only the next station or the one after it (along the ring, his cone points along it, away from the camp).
+        for (size_t step = 1; step <= 1 && step < n; ++step) // 01:43: +2 hops (47 yd) pass the camp edge too
+        {
+            size_t const idx = (cur + step) % n;
+            PartyBotGrobbStation const& station = stations[idx];
+            float const dist = me->GetDistance2d(station.x, station.y);
+            uint32 const aheadMs = uint32(dist / PB_GROBB_RUN_YDS * IN_MILLISECONDS) + PB_GROBB_HOP_STAY_MS;
+            // Where he will stand: PB_GROBB_STAND_YD from the station, toward where the tank comes from.
+            float const k = dist > 0.1f ? PB_GROBB_STAND_YD / dist : 0.0f;
+            float const standX = station.x + (me->GetPositionX() - station.x) * k, standY = station.y + (me->GetPositionY() - station.y) * k;
+            float const gap = std::min(GetGrobbCloudGap(clouds, station.x, station.y, aheadMs), GetGrobbCloudGap(clouds, standX, standY, aheadMs));
+            if (gap >= float(ex.grobbMarginYd) + 1.0f)
+            {
+                firstFree = int(idx);
+                freeGap = gap;
+                break;
+            }
+            if (gap > bestGap)
+            {
+                bestGap = gap;
+                best = int(idx);
+            }
+        }
+        bool const blocked = firstFree < 0;
+        int const next = blocked ? best : firstFree;
+        if (next < 0)
+            return false;
+        PartyBotGrobbStation const& target = stations[next];
+        {
+            std::lock_guard<std::mutex> lock(s_grobbMutex);
+            auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+            if (itr != s_grobb.end())
+            {
+                itr->second.station = uint8(next);
+                ++itr->second.hops;
+                if (blocked)
+                    ++itr->second.hopsBlocked;
+            }
+        }
+        m_grobbHopSeq = cloudSeq;
+        m_grobbHopMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s hops station %s -> %s (%s, %.1f yd, %s %.1f yd)", fightS, me->GetName(),
+            stations[cur].name.c_str(), target.name.c_str(), onMe ? "a cloud reached me" : "his new cloud", me->GetDistance2d(target.x, target.y),
+            blocked ? "NO FREE STATION, best gap" : "cloud gap", blocked ? bestGap : freeGap);
+        SetFollowMode(PB_FOLLOW_LOOSE);
+        SetHoldPosition(true);
+        m_holdMapId = me->GetMapId();
+        m_holdX = target.x; m_holdY = target.y; m_holdZ = target.z;
+        me->GetMotionMaster()->MovePoint(0, target.x, target.y, target.z, PathMoveFlags(target.x, target.y, target.z));
+        return true;
+    }
+
+    // 2. Injection on me (not his target): walk to my drop point, wait there; the cleanse is allowed once nobody is near.
+    if (SpellAuraHolder const* pInjection = me->GetSpellAuraHolder(PB_GROBB_INJECTION))
+    {
+        uint32 const left = uint32(std::max(0, pInjection->GetAuraDuration()));
+        bool const fresh = m_grobbWalk != 1;
+        bool repick = fresh;
+        if (!fresh && WorldTimer::getMSTimeDiff(m_grobbDropMs, now) >= PB_GROBB_DROP_RECHECK_MS)
+        {
+            m_grobbDropMs = now;
+            // A cloud about to cover the drop point: pick again.
+            repick = GetGrobbCloudGap(GetGrobbClouds(pBoss, PB_GROBB_SEARCH), m_grobbDropX, m_grobbDropY, 2000) < me->GetObjectBoundingRadius();
+        }
+        if (repick)
+        {
+            char const* why = "";
+            float x = 0.0f, y = 0.0f, z = 0.0f;
+            if (!PickGrobbDropPoint(me, ex, pBoss, stations, stationIndex, left, x, y, z, why))
+            {
+                if (fresh)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s: injection, NO DROP POINT (%s), stays", fightS, me->GetName(), why);
+                m_grobbWalk = 1;
+                m_grobbDropX = me->GetPositionX(); m_grobbDropY = me->GetPositionY(); m_grobbDropZ = me->GetPositionZ();
+                m_grobbDropMs = now;
+                return false;
+            }
+            if (fresh)
+            {
+                std::lock_guard<std::mutex> lock(s_grobbMutex);
+                auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+                if (itr != s_grobb.end())
+                {
+                    ++itr->second.drops;
+                    if (why[0] == 'N')
+                        ++itr->second.dropsNoCleanser;
+                    else if (why[0] == 'F')
+                        ++itr->second.dropsFallback;
+                }
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s: injection, %s drop point %.1f %.1f (%.1f yd away, %.1f s left, %s)", fightS,
+                me->GetName(), fresh ? "walks to" : "cloud coming, new", x, y, me->GetDistance2d(x, y), left / 1000.0f, why);
+            m_grobbWalk = 1;
+            m_grobbDropX = x; m_grobbDropY = y; m_grobbDropZ = z;
+            m_grobbDropMs = now;
+            if (me->IsNonMeleeSpellCasted(false, false, true))
+                me->InterruptNonMeleeSpells(false);
+            if (me->GetVictim())
+                me->AttackStop(true);
+            me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+            return true;
+        }
+        if (me->GetDistance2d(m_grobbDropX, m_grobbDropY) > 1.5f)
+        {
+            if (me->movespline->Finalized())
+                me->GetMotionMaster()->MovePoint(0, m_grobbDropX, m_grobbDropY, m_grobbDropZ, PathMoveFlags(m_grobbDropX, m_grobbDropY, m_grobbDropZ));
+            return true;
+        }
+        // On the drop point: the cleanse is allowed while nobody else is within grobbdrop yd.
+        bool clear = true;
+        for (Player* pPlayer : GetGrobbPlayers(me))
+            if (pPlayer != me && pPlayer->IsWithinDist(me, float(ex.grobbDropYd)))
+                clear = false;
+        std::lock_guard<std::mutex> lock(s_grobbMutex);
+        auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+        if (itr != s_grobb.end())
+        {
+            bool const was = itr->second.ready.count(me->GetObjectGuid()) != 0;
+            if (clear && !was)
+            {
+                itr->second.ready.insert(me->GetObjectGuid());
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s on its drop point, nobody within %u yd: cleanse %s (%.1f s left)", fightS,
+                    me->GetName(), uint32(ex.grobbDropYd), ex.grobbCleanse ? "allowed" : "off (grobbcleanse)", left / 1000.0f);
+            }
+            else if (!clear && was)
+                itr->second.ready.erase(me->GetObjectGuid());
+        }
+        return true; // stands still on the drop point
+    }
+    if (m_grobbWalk == 1)
+    {
+        m_grobbWalk = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s: injection gone, back to its duty", fightS, me->GetName());
+        GoToRoleSpot();
+        return false;
+    }
+
+    // 2b. Try 01:43 (cleansed 1 of 17: drop points 30-45 yd from every cleanser, injections expired, one near the camp hit 17): a
+    // carrier waiting on its drop point (cleanse allowed) that no priest / shaman reaches within 29 yd: the nearest cleanser walks to
+    // 26 yd of it (outside the 20 yd explosion), cures it and walks back to its spot.
+    if (ex.grobbCleanse && m_role == ROLE_HEALER && IsGrobbDiseaseCleanser(me))
+    {
+        SpellEntry const* pCure = me->GetClass() == CLASS_PRIEST ? m_spells.priest.pAbolishDisease :
+            me->GetClass() == CLASS_SHAMAN ? m_spells.shaman.pCureDisease : nullptr;
+        Player* pFor = nullptr;
+        if (pCure)
+        {
+            std::vector<ObjectGuid> ready;
+            {
+                std::lock_guard<std::mutex> lock(s_grobbMutex);
+                auto const itr = s_grobb.find(pBoss->GetObjectGuid());
+                if (itr != s_grobb.end())
+                    ready.assign(itr->second.ready.begin(), itr->second.ready.end());
+            }
+            std::vector<Player*> const players = GetGrobbPlayers(me);
+            for (ObjectGuid const& guid : ready)
+            {
+                Player* pCarrier = ObjectAccessor::FindPlayer(guid);
+                if (!pCarrier || pCarrier == me || !pCarrier->IsInMap(me) || pCarrier == pVictim)
+                    continue;
+                bool reached = false;
+                Player const* pNearest = nullptr;
+                for (Player* pPlayer : players)
+                {
+                    PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pPlayer->AI());
+                    if (!pAI || pAI->GetRole() != ROLE_HEALER || !IsGrobbDiseaseCleanser(pPlayer) || pPlayer->HasAura(PB_GROBB_INJECTION))
+                        continue;
+                    if (pPlayer->IsWithinDist(pCarrier, 29.0f) && pPlayer != me)
+                        reached = true;
+                    if (!pNearest || pPlayer->GetDistance(pCarrier) < pNearest->GetDistance(pCarrier))
+                        pNearest = pPlayer;
+                }
+                if ((!reached && pNearest == me) || (m_grobbWalk == 3 && m_grobbCureGuid == guid))
+                {
+                    pFor = pCarrier;
+                    break;
+                }
+            }
+        }
+        if (pFor)
+        {
+            if (m_grobbWalk != 3 || m_grobbCureGuid != pFor->GetObjectGuid())
+            {
+                m_grobbWalk = 3;
+                m_grobbCureGuid = pFor->GetObjectGuid();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s walks out to cure %s (no cleanser within 29 yd, %.1f yd away)", fightS,
+                    me->GetName(), pFor->GetName(), me->GetDistance(pFor));
+            }
+            if (me->IsWithinDist(pFor, 29.0f) && me->IsWithinLOSInMap(pFor) && !me->IsNonMeleeSpellCasted(false, false, true))
+            {
+                me->StopMoving();
+                if (DoCastSpell(pFor, pCure) == SPELL_CAST_OK)
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s cures %s from %.1f yd", fightS, me->GetName(), pFor->GetName(),
+                        me->GetDistance(pFor));
+                return true;
+            }
+            float const d = std::max(0.1f, me->GetDistance2d(pFor));
+            float const k = 26.0f / d;
+            float x = pFor->GetPositionX() + (me->GetPositionX() - pFor->GetPositionX()) * k;
+            float y = pFor->GetPositionY() + (me->GetPositionY() - pFor->GetPositionY()) * k, z = me->GetPositionZ();
+            me->UpdateAllowedPositionZ(x, y, z);
+            if (me->movespline->Finalized() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+                me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+            return true;
+        }
+        if (m_grobbWalk == 3)
+        {
+            m_grobbWalk = 0;
+            m_grobbCureGuid.Clear();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s cure walk over, back to its spot", fightS, me->GetName());
+            GoToRoleSpot();
+            return false;
+        }
+    }
+
+    // 3. Melee + OT1: to the camp (spot melee) while melee is off or the MT carries the injection; out of his front.
+    bool const ot1 = m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_OT1;
+    if (m_role != ROLE_MELEE_DPS && !ot1)
+        return false;
+    bool const mtCarries = ex.grobbMtLeave && pVictim && pVictim != me && pVictim->HasAura(PB_GROBB_INJECTION);
+    bool const leave = !ex.grobbMelee || mtCarries;
+    if (leave)
+    {
+        PartyBotSpot const* pCamp = FindSpot(spots, "melee");
+        if (!pCamp)
+            return false;
+        if (m_grobbWalk != 2)
+        {
+            m_grobbWalk = 2;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s walks to spot melee (%s)", fightS, me->GetName(),
+                mtCarries ? "the MT carries the injection" : "melee off (grobbmelee)");
+            if (me->GetVictim() && me->GetVictim()->GetEntry() == PB_GROBB_ENTRY)
+                me->AttackStop(true);
+        }
+        if (me->GetDistance2d(pCamp->x, pCamp->y) > 3.0f)
+        {
+            if (me->movespline->Finalized() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE)
+                me->GetMotionMaster()->MovePoint(0, pCamp->x, pCamp->y, pCamp->z, PathMoveFlags(pCamp->x, pCamp->y, pCamp->z));
+            return true;
+        }
+        return false; // in the camp: slimes only (he is forbidden)
+    }
+    if (m_grobbWalk == 2)
+    {
+        m_grobbWalk = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s back to him", fightS, me->GetName());
+    }
+    // OT1 has no saved spot (it follows him): it attacks him whenever it fights nothing else (backup threat for the MT).
+    if (ot1 && !me->GetVictim() && pVictim && pVictim != me && (!m_grobbSideMs || WorldTimer::getMSTimeDiff(m_grobbSideMs, now) >= 1500))
+    {
+        m_grobbSideMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s (OT1) attacks him (backup threat)", fightS, me->GetName());
+        AttackStart(pBoss);
+        return true;
+    }
+    // Out of his front (Slime Spray: 45 deg cone at his target, one slime per player hit): to his side, in his reach.
+    if (pVictim && pVictim != me && me->IsWithinDist(pBoss, 15.0f) && pBoss->HasInArc(me, PB_GROBB_FRONT_ARC) &&
+        (!m_grobbSideMs || WorldTimer::getMSTimeDiff(m_grobbSideMs, now) >= 1500))
+    {
+        m_grobbSideMs = now;
+        float const toMe = pBoss->GetAngle(me) - pBoss->GetOrientation();
+        float const side = std::sin(toMe) >= 0.0f ? 1.0f : -1.0f;
+        float const angle = pBoss->GetOrientation() + side * M_PI_F * 0.6f;
+        float const reach = std::max(1.0f, me->GetCombatReachToTarget(pBoss, false, 0.0f, true) - 1.5f);
+        float x = pBoss->GetPositionX() + reach * std::cos(angle), y = pBoss->GetPositionY() + reach * std::sin(angle), z = me->GetPositionZ();
+        me->UpdateAllowedPositionZ(x, y, z);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Grobb] +%u s: %s steps out of his front (Slime Spray cone) to his side", fightS, me->GetName());
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+        return true;
+    }
+    return false;
+}
+
+// Show numbers / Check: who does what.
+std::vector<std::string> PartyBotAI::GetGrobbAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::string> lines;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    PartyBotTankSlotMap slots;
+    if (pGroup)
+        ResolveTankSlots(pGroup, slots);
+    auto const who = [](std::pair<Player*, PartyBotAI*> const& bot)
+    {
+        return bot.second->GetClassNumberName() + " " + bot.first->GetName() + (bot.first->IsAlive() ? "" : " (dead)");
+    };
+    std::string mt, ot1, campTanks, melee, cleansers;
+    uint32 ranged = 0, healers = 0;
+    for (auto const& bot : bots)
+    {
+        auto const slot = slots.find(bot.first->GetObjectGuid());
+        CombatBotRoles const role = bot.second->GetRole();
+        if (role == ROLE_TANK && slot != slots.end() && slot->second == PB_TANK_SLOT_MT)
+            mt = who(bot);
+        else if (role == ROLE_TANK && slot != slots.end() && slot->second == PB_TANK_SLOT_OT1)
+            ot1 = who(bot);
+        else if (role == ROLE_TANK)
+            campTanks += (campTanks.empty() ? "" : ", ") + who(bot);
+        else if (role == ROLE_MELEE_DPS)
+            melee += (melee.empty() ? "" : ", ") + who(bot);
+        else if (role == ROLE_RANGE_DPS)
+            ++ranged;
+        else if (role == ROLE_HEALER)
+            ++healers;
+        if (role == ROLE_HEALER && IsGrobbDiseaseCleanser(bot.first))
+            cleansers += (cleansers.empty() ? "" : ", ") + who(bot);
+    }
+    lines.push_back("MT (hops the stations): " + (mt.empty() ? std::string("none") : mt));
+    lines.push_back(std::string("OT1 (") + (ex.grobbMelee ? "follows him, at his side" : "camp, slimes") + "): " +
+        (ot1.empty() ? std::string("none") : ot1));
+    lines.push_back(std::string("melee (") + (ex.grobbMelee ? "follow him, never in his front" : "camp, slimes only") + "): " +
+        (melee.empty() ? std::string("none") : melee));
+    lines.push_back("camp off-tanks (spot ot2, slimes): " + (campTanks.empty() ? std::string("none") : campTanks));
+    lines.push_back("camp: ranged " + std::to_string(ranged) + ", healers " + std::to_string(healers));
+    lines.push_back(std::string("injection cleansers (") + (ex.grobbCleanse ? "on the drop point only" : "off: it expires") + "): " +
+        (cleansers.empty() ? std::string("none") : cleansers));
+    return lines;
 }

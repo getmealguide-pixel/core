@@ -379,7 +379,16 @@ struct PartyBotPlanExtras
                                           //     lowest raid member below pct (0 = off: his target only)
     bool sporeChase = false;              // "sporechase on|off": the spore group walks after its crawling spore (stays within 5 yd)
     uint8 healDmgMana = 20;               // "healdmgmana <pct>": healers cast damage spells only above this mana (the rest is the queue heal's)
-    uint32 burstTimerSpell = 0;           // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
+    // 44 Grobbulus (plan line grobbulus, tactic A "station ring" approved 2026-11-28; every value a Boss Planner control):
+    bool grobb = false;                   // "grobbulus": station hops, injection drop + delayed cleanse, cloud step-out, [Grobb] log
+    bool grobbMelee = true;               // "grobbmelee on|off": melee + OT1 fight him (off: they stay in the camp and kill slimes)
+    bool grobbCleanse = true;             // "grobbcleanse on|off": cleanse the injection once he stands on his drop point (off: never)
+    bool grobbMtLeave = true;             // "grobbleave on|off": melee + OT1 walk to the camp while the MT carries the injection
+    uint8 grobbDropYd = 21;               // "grobbdrop <yd>": a drop point / a cleanse needs everyone else this far (explosion 20 yd)
+    uint8 grobbReachYd = 28;              // "grobbreach <yd>": a drop point wants a disease cleanser within this (Cure Disease 30 yd)
+    uint8 grobbMarginYd = 3;              // "grobbmargin <yd>": a station / drop point is free when every cloud stays this far
+    uint8 grobbPot = 2;                   // "naturepot off|pull|cd": Greater Nature Protection Potion: none / before the pull / + again when gone
+    uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
 
@@ -1177,6 +1186,15 @@ public:
     bool IsLoathebBandageBlocked() const;                // Doom on the bot (its hit would break the bandage)
     int8 GetLoathebSporeSide() const;                    // spore point of this Loatheb spawn: 0 a, 1 b, -1 unknown (boss script data)
     static std::vector<std::string> GetLoathebAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / panel
+    // 44 Grobbulus (plan line grobbulus): station hops of the tank he hits, injection walk to a drop point behind him + delayed
+    // cleanse, melee / OT1 leave while the MT carries it, Poison Clouds as growing ground dangers; [Grobb] log lines.
+    bool IsGrobbPlan() const;
+    bool UpdateGrobb();                                  // true = tick used (hop, drop walk / wait, melee walk to the camp)
+    bool IsGrobbForbidden(Unit const* pTarget) const;    // melee / OT1: him while slimes-only or the MT carries the injection
+    bool IsGrobbCleanseBlocked(Player const* pMember) const; // injection on a member that is not on its drop point yet
+    void AddGrobbDangers(std::vector<PartyBotGroundDanger>& dangers) const; // Poison Clouds (radius grows 2 -> 20 yd in 60 s)
+    bool GetGrobbStation(float& x, float& y, float& z) const; // the station the tank he hits holds now (false = none / spot mt)
+    static std::vector<std::string> GetGrobbAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1495,6 +1513,14 @@ public:
     bool m_loathebTripSoon = false;               // its group's spore trip runs or starts within PB_LOATHEB_NO_BANDAGE_MS (no bandage)
     bool m_loathebTripDue = false;                // its spore trip starts within PB_LOATHEB_TRIP_DUE_MS (no queue heal turn)
     ObjectGuid m_loathebDmgGuid;                  // healer damage target (log once per target)
+    // 44 Grobbulus
+    uint8 m_grobbWalk = 0;                        // 0 none, 1 injection drop walk / wait, 2 walk to the camp (melee / OT1), 3 cure walk
+    float m_grobbDropX = 0.0f, m_grobbDropY = 0.0f, m_grobbDropZ = 0.0f; // the drop point of its injection
+    uint32 m_grobbDropMs = 0;                     // when the drop point was picked (re-check every second)
+    uint32 m_grobbHopSeq = 0;                     // the boss cloud number of its last hop (tank he hits)
+    uint32 m_grobbHopMs = 0;                      // when it last hopped
+    uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
+    ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line

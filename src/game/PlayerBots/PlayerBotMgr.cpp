@@ -2548,7 +2548,7 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
         tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
-        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb))); // 43 Loatheb too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
+        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb || profile.extras.grobb))); // 43 Loatheb, 44 Grobbulus too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
@@ -6723,6 +6723,18 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         flag("bandagestep", ex.bandageStep, "LOATHEB: Melee step-out");
         flag("sporechase", ex.sporeChase, "LOATHEB: Spore follow");
     }
+    // 44 Grobbulus (user 2026-11-28: every tunable value a panel control, as on Loatheb): own panel page (label prefix "GROBB: ").
+    if (ex.grobb)
+    {
+        static char const* const pots[] = { "off", "pull", "cd" };
+        flag("grobbmelee", ex.grobbMelee, "GROBB: Melee on him");
+        flag("grobbleave", ex.grobbMtLeave, "GROBB: Melee leave MT inj");
+        flag("grobbcleanse", ex.grobbCleanse, "GROBB: Cleanse at drop");
+        num("grobbdrop", ex.grobbDropYd, 15, 30, "GROBB: Drop yd from all");
+        num("grobbreach", ex.grobbReachYd, 15, 30, "GROBB: Cleanser within yd");
+        num("grobbmargin", ex.grobbMarginYd, 0, 10, "GROBB: Cloud margin yd");
+        PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~GROBB: Nature pot");
+    }
     // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
     if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
     {
@@ -6773,6 +6785,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
     }
     if (ex.loatheb) // 43 Loatheb: spore groups and heal queue slots (Info view)
         for (std::string const& line : PartyBotAI::GetLoathebAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.grobb) // 44 Grobbulus: who hops, follows, camps, cleanses (Info view)
+        for (std::string const& line : PartyBotAI::GetGrobbAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (!plan.healMelee.empty())
     {
@@ -7598,6 +7613,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.loatheb)
             for (std::string const& text : PartyBotAI::GetLoathebAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Loatheb " + text);
+        // 44 Grobbulus: roles (MT, OT1, melee, camp, cleansers) with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.grobb)
+            for (std::string const& text : PartyBotAI::GetGrobbAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Grobbulus " + text);
         return true;
     }
 
@@ -7692,6 +7711,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 43 Loatheb: spore groups and heal queue (the same lines as Show numbers).
             if (plan.extras.loatheb)
                 for (std::string const& text : PartyBotAI::GetLoathebAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 44 Grobbulus: the same lines as Show numbers.
+            if (plan.extras.grobb)
+                for (std::string const& text : PartyBotAI::GetGrobbAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
@@ -8215,6 +8238,20 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 shown = value;
             }
             else if (key == "meleepot" && p.extras.loatheb && (value == "shadow" || value == "nature")) { p.extras.meleeNature = value == "nature"; shown = value; }
+            // 44 Grobbulus (panel page GROBB).
+            else if ((key == "grobbmelee" || key == "grobbcleanse" || key == "grobbleave") && p.extras.grobb && onOff)
+            {
+                (key == "grobbmelee" ? p.extras.grobbMelee : key == "grobbcleanse" ? p.extras.grobbCleanse : p.extras.grobbMtLeave) = value == "on";
+                shown = value;
+            }
+            else if (key == "grobbdrop" && p.extras.grobb && range(15, 30)) { p.extras.grobbDropYd = uint8(number); shown = value + " yd"; }
+            else if (key == "grobbreach" && p.extras.grobb && range(15, 30)) { p.extras.grobbReachYd = uint8(number); shown = value + " yd"; }
+            else if (key == "grobbmargin" && p.extras.grobb && range(0, 10)) { p.extras.grobbMarginYd = uint8(number); shown = value + " yd"; }
+            else if (key == "naturepot" && p.extras.grobb && (value == "off" || value == "pull" || value == "cd"))
+            {
+                p.extras.grobbPot = value == "off" ? 0 : value == "pull" ? 1 : 2;
+                shown = value;
+            }
             else if (key == "leverrogue" && p.extras.leverEntry && isNumber && range(1, 20))
             {
                 p.extras.leverRogue = uint32(number);
