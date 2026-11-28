@@ -2306,10 +2306,16 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         {
             Creature* pPullBoss = FindWorldBossNear(me, 100.0f);
             mtSpotReached = pPullBoss && pPullBoss->IsInCombat() && IsBossOnMtSpot(pPullBoss);
-            // 45 Anub'Rekhan (user test 23:04: raid + healers idle ~10 s while the MT walked him to spot mt): released once he fights the MT.
+            // 45 Anub'Rekhan (user test 23:04: raid idle ~10 s while the MT walked him to spot mt; test 23:10: released at once, he was
+            // dragged through the walking raid): released once he is on the MT within 10 yd of spot mt.
             if (!mtSpotReached && pPullBoss && pPullBoss->GetEntry() == 15956 && IsAnubPlan() && pPullBoss->IsInCombat() &&
                 pPullBoss->GetVictim() && GetSlotOf(GetTankSlots(), pPullBoss->GetVictim()) == PB_TANK_SLOT_MT)
-                mtSpotReached = true;
+            {
+                std::vector<PartyBotSpot> const pullSpots = GetSpots(m_leaderGuid, me->GetMapId());
+                for (PartyBotSpot const& spot : pullSpots)
+                    if (spot.name == "mt")
+                        mtSpotReached = pPullBoss->GetDistance2d(spot.x, spot.y) <= 10.0f;
+            }
         }
         if (mtSpotReached)
         {
