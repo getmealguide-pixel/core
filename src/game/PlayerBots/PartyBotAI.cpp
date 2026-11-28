@@ -39570,6 +39570,22 @@ bool PartyBotAI::UpdateAnub()
             }
             if (m_anubWalk == 5)
                 m_anubWalk = 0;
+            // User test 22:34 (guard tanked inside the raid stack): once it has its guard it walks it to its own spot (the guard follows
+            // it), then tanks it there.
+            if (pOwn && me->GetDistance2d(pOwn->x, pOwn->y) > 5.0f)
+            {
+                if (m_anubWalk != 6)
+                {
+                    m_anubWalk = 6;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s walks guard %u to spot %s (%.0f yd)", fightS, me->GetName(), uint32(job),
+                        pOwn->name.c_str(), me->GetDistance2d(pOwn->x, pOwn->y));
+                }
+                if (refresh)
+                    moveTo(pOwn->x, pOwn->y, pOwn->z);
+                return true;
+            }
+            if (m_anubWalk == 6)
+                m_anubWalk = 0;
             holdHere();
             if (me->GetVictim() != pGuard)
                 AttackStart(pGuard);
