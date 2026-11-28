@@ -39416,6 +39416,23 @@ bool PartyBotAI::UpdateAnub()
         };
         if (pGuard->GetVictim() == me)
         {
+            // Try 11:48 (guard 3 spawns at his spawn during the swarm: OT3 tanked it 25 yd from him, got pacified, the guard left it
+            // after 5 s and hit the raid): a guard tank within the swarm reach walks its guard out to its own spot (it follows).
+            PartyBotSpot const* pOwn = FindSpot(spots, GetRoleSpotName().c_str());
+            if (swarmPhase && pOwn && pBoss->GetDistance(me) <= PB_ANUB_SPOT_SAFE && me->GetDistance2d(pOwn->x, pOwn->y) > 3.0f)
+            {
+                if (m_anubWalk != 5)
+                {
+                    m_anubWalk = 5;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s walks guard %u out of the swarm to spot %s (%.0f yd from him)", fightS,
+                        me->GetName(), uint32(job), pOwn->name.c_str(), pBoss->GetDistance(me));
+                }
+                if (refresh)
+                    moveTo(pOwn->x, pOwn->y, pOwn->z);
+                return true;
+            }
+            if (m_anubWalk == 5)
+                m_anubWalk = 0;
             holdHere();
             if (me->GetVictim() != pGuard)
                 AttackStart(pGuard);
