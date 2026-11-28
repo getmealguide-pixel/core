@@ -39492,6 +39492,27 @@ bool PartyBotAI::UpdateAnub()
         pSwarm = FindSpot(spots, "swarm");
     if (!pSwarm)
         return false;
+    // Try 11:48 (MT dead in the swarm at end B, ticks 6.5-8k; ~15 heals in 20 s: the healers stood 39 yd from the end = most of the
+    // group out of heal range): a heal spot is used at most 34 yd from its end (on the line to the saved spot), so every healer of
+    // the group reaches the MT there and stays out of the swarm (30 yd + bodies).
+    PartyBotSpot healAt;
+    if (pSwarm->name == "heal_a" || pSwarm->name == "heal_b")
+        if (PartyBotSpot const* pEnd = FindSpot(spots, pSwarm->name == "heal_b" ? "mtb" : "mt"))
+        {
+            float const d = std::hypot(pSwarm->x - pEnd->x, pSwarm->y - pEnd->y);
+            if (d > 34.0f)
+            {
+                healAt = *pSwarm;
+                healAt.x = pEnd->x + (pSwarm->x - pEnd->x) * 34.0f / d;
+                healAt.y = pEnd->y + (pSwarm->y - pEnd->y) * 34.0f / d;
+                float z = me->GetMap()->GetHeight(healAt.x, healAt.y, pSwarm->z + 3.0f);
+                if (z > INVALID_HEIGHT && std::fabs(z - pSwarm->z) < 3.0f && !IsAnubSlimeAt(me->GetMap(), healAt.x, healAt.y, z))
+                {
+                    healAt.z = z;
+                    pSwarm = &healAt;
+                }
+            }
+        }
     bool const melee = m_role == ROLE_MELEE_DPS;
     uint32 const lastStartMs = swarmStartMs ? swarmStartMs : fightStartMs - 10000; // the first swarm comes 80 s, later ones 90 s after
     bool const leaveEarly = melee && ex.anubMeleeLeaveS && !swarmPhase && fightStartMs &&
