@@ -39405,17 +39405,27 @@ bool PartyBotAI::UpdateAnub()
             return false;
         }
         uint8 const job = guardJobs[pGuard->GetObjectGuid()];
+        // User try 11:2x ("tanks show their back to the mobs for 10-20 s, run 200 yd to their spot while it aggroes on dps"): a guard
+        // tank tanks its guard where it caught it and keeps hitting it; no walk back. Its hold point follows it, so the spot rule never
+        // pulls it away from the guard.
+        auto const holdHere = [this]()
+        {
+            SetHoldPosition(true);
+            m_holdMapId = me->GetMapId();
+            m_holdX = me->GetPositionX(); m_holdY = me->GetPositionY(); m_holdZ = me->GetPositionZ();
+        };
         if (pGuard->GetVictim() == me)
         {
+            holdHere();
             if (me->GetVictim() != pGuard)
                 AttackStart(pGuard);
             if (m_anubWalk == 4)
             {
                 m_anubWalk = 0;
-                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s has guard %u, back to its spot", fightS, me->GetName(), uint32(job));
-                GoToRoleSpot();
-                AttackStart(pGuard); // GoToRoleSpot (OrderHoldSpot) stopped the attack: keep hitting it (threat)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s has guard %u, tanks it where it is", fightS, me->GetName(), uint32(job));
             }
+            if (!me->CanReachWithMeleeAutoAttack(pGuard) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                me->GetMotionMaster()->MoveChase(pGuard, 1.0f, 0.0f);
             return false;
         }
         // Never into the swarm for a guard.
@@ -39433,6 +39443,7 @@ bool PartyBotAI::UpdateAnub()
                         me->Attack(pGuard, true);
                     return true;
                 }
+            holdHere();
             if (me->GetVictim() != pGuard)
                 AttackStart(pGuard);
             return false; // taunt on cooldown: hits it (threat) until the taunt is back
@@ -39443,8 +39454,12 @@ bool PartyBotAI::UpdateAnub()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s fetches guard %u (on %s, %.0f yd away)", fightS, me->GetName(), uint32(job),
                 pGuard->GetVictim() ? pGuard->GetVictim()->GetName() : "nobody", me->GetDistance(pGuard));
         }
-        if (refresh)
-            moveTo(pGuard->GetPositionX(), pGuard->GetPositionY(), pGuard->GetPositionZ());
+        // Runs at it with its weapon out (chase + attack), no gun: Heroic Strike / Sunder land the moment it is in reach.
+        holdHere();
+        if (me->GetVictim() != pGuard)
+            AttackStart(pGuard);
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            me->GetMotionMaster()->MoveChase(pGuard, 1.0f, 0.0f);
         return true;
     }
 
