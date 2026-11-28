@@ -1207,6 +1207,7 @@ public:
     // 45 Anub'Rekhan (plan line anubrekhan): the MT runs the saved route mt k1..k4 mtb at Locust Swarm (side flips), a hunter of the
     // MT's party runs along with Aspect of the Pack, everyone else waits on spot swarm, guard tanks hold their crypt guards; [Anub] lines.
     bool IsAnubPlan() const;
+    static uint8 GetSpotParty(Player const* pMember);    // party for party spots (p<n>, air<n>): see the Anub'Rekhan section
     bool UpdateAnub();                                   // true = tick used (route run, pack run, swarm walk, guard fetch / taunt)
     bool IsAnubForbidden(Unit const* pTarget) const;     // him during the swarm for everyone but his target
     bool GetAnubMtSpot(float& x, float& y, float& z) const; // side B: spot mtb (false = side A / none)
@@ -1545,6 +1546,7 @@ public:
     uint8 m_anubRouteIdx = 0;                     // route run: index of the point it runs to
     uint32 m_anubMoveMs = 0;                      // last move order (refresh every 500 ms)
     bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
+    uint32 m_anubSlimeMs = 0;                     // last slime step-out
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line

@@ -2277,6 +2277,14 @@ bool ChatHandler::HandlePartyBotRaidCommand(char* args)
         }
         std::string classWord = text.substr(0, text.find(' '));
         std::transform(classWord.begin(), classWord.end(), classWord.begin(), ::tolower);
+        // 45 Anub'Rekhan (user 2026-11-28 "move a hunter in"): "you group <n>" = the leader's own raid group (no bot), so a hunter
+        // can take the leader's slot in the main tank's party (Aspect of the Pack is a party aura).
+        if (classWord == "you")
+        {
+            if (wantedGroup >= 0)
+                groups["you"] = uint8(wantedGroup);
+            continue;
+        }
         std::vector<char> buffer(text.begin(), text.end());
         buffer.push_back(0);
         if (HandlePartyBotAddCommand(buffer.data()))
@@ -4148,6 +4156,30 @@ static void ApplyRaidLayout(Player* pLeader)
         while (file >> number >> sub)
             if (sub >= 1 && sub <= MAX_RAID_SUBGROUPS)
                 wanted[number] = uint8(sub - 1);
+    // 45: the roster's "you group <n>": the leader first (into a free slot, else a swap with a bot there that belongs elsewhere).
+    auto const you = wanted.find("you");
+    if (you != wanted.end() && pGroup->GetMemberGroup(pLeader->GetObjectGuid()) != you->second)
+    {
+        Player* pSwap = nullptr;
+        if (!pGroup->HasFreeSlotSubGroup(you->second))
+            for (auto const& bot : GetLeaderBots(pLeader))
+                if (pGroup->GetMemberGroup(bot.first->GetObjectGuid()) == you->second)
+                {
+                    auto const itr = wanted.find(bot.second->GetClassNumberName());
+                    if (itr == wanted.end() || itr->second != you->second)
+                    {
+                        pSwap = bot.first;
+                        break;
+                    }
+                }
+        if (pGroup->HasFreeSlotSubGroup(you->second))
+            pGroup->ChangeMembersGroup(pLeader, you->second);
+        else if (pSwap)
+            pGroup->SwapMembersSubGroups(pLeader, pSwap);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raid] %s: roster puts you in group %u: %s", pLeader->GetName(), uint32(you->second) + 1,
+            pGroup->GetMemberGroup(pLeader->GetObjectGuid()) == you->second ? (pSwap ? ("swapped with " + std::string(pSwap->GetName())).c_str() : "moved") :
+            "NOT MOVED (group full of bots that belong there)");
+    }
     MoveBotsToSubgroups(pLeader, [&wanted](Player const*, PartyBotAI const* pAI) -> int
     {
         auto const itr = wanted.find(pAI->GetClassNumberName());
