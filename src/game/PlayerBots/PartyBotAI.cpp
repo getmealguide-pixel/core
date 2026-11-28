@@ -16733,6 +16733,17 @@ bool PartyBotAI::UpdateThreatCap()
             why = "Mortal Wound swap: hands him over";
         else if (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS)
             why = GetDpsStopReason(pBoss);
+        // 45 Anub'Rekhan (user test 22:39: at +53 s melee warrior Yuy 34.2k > MT 30.7k, he turned to it; taunt immune, so a stop after
+        // the turn is too late): damage dealers stop at PB_ANUB_THREAT_STOP of the tank he hits, attack again below PB_ANUB_THREAT_GO.
+        if (!why && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && pBoss->GetEntry() == 15956 && IsAnubPlan())
+            if (Unit* pTank = pBoss->GetVictim())
+                if (pTank != me && GetSlotOf(GetTankSlots(), pTank) != PB_TANK_SLOT_NONE)
+                {
+                    float const tankThreat = pBoss->GetThreatManager().getThreat(pTank);
+                    float const mine = pBoss->GetThreatManager().getThreat(me);
+                    if (tankThreat > 0.0f && mine >= tankThreat * (m_threatCapped ? 0.80f : 0.90f))
+                        why = "Anub'Rekhan: 90% of his tank's threat (taunt immune), again below 80%";
+                }
         if (!why)
         {
             EndThreatCap("threat timer mode");
@@ -38599,6 +38610,13 @@ std::vector<std::string> PartyBotAI::GetGrobbAssignText(Group* pGroup, ObjectGui
 #define PB_ANUB_IMPALE_YD 45.0f
 #define PB_ANUB_IMPALE_HALF (M_PI_F / 12.0f) // half of the 30 deg cone
 #define PB_ANUB_HOT_HEALERS 2
+#define PB_ANUB_GATHER_MIN 3              // scarab gather (user 22:4x): starts at this many living corpse scarabs ..
+#define PB_ANUB_GATHER_MAX_MS 30000       // .. ends when none lives or after this long (then 5 s before the next one)
+#define PB_ANUB_GATHER_YD 10.0f           // Challenging Shout / Arcane Explosion radius
+#define PB_ANUB_CHALLENGING_SHOUT 1161
+#define PB_ANUB_HEAL_FROM_MT 36.0f        // swarm: healers stand this near the MT at most (heal range 40) ..
+#define PB_ANUB_PACK_FROM_MT 25.0f        // .. the pack hunter this near (Aspect of the Pack: 30 yd party aura) ..
+#define PB_ANUB_NEAR_MT_BOSS 36.0f        // .. both at least this far from him (swarm 30 yd + bodies)
 static char const* const s_anubRingNames[] = { "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8" };
 static float const s_anubGuardSpawn[3][2] = { { 3291.26f, -3502.08f }, { 3285.29f, -3446.64f }, { 3316.46f, -3476.23f } }; // CGs[0..2]
 
@@ -38629,6 +38647,9 @@ struct PartyBotAnubState
     std::map<ObjectGuid, uint32> guardHoldUntil; // guard -> damage dealers leave it until then (its Web reset the threat)
     std::set<ObjectGuid> webbed;          // players rooted by a Web last tick
     uint32 webs = 0, sideFixes = 0;
+    bool gather = false;                  // scarab gather on: everyone but the MT / guard tanks in the middle, one tank shouts
+    uint32 gatherStartMs = 0, gatherEndMs = 0, gathers = 0, shouts = 0;
+    ObjectGuid scarabTank;                // the tank of this gather
 };
 static std::mutex s_anubMutex;
 static std::map<ObjectGuid, PartyBotAnubState> s_anub;
@@ -38744,6 +38765,35 @@ static bool GetAnubDodgePoint(Map* pMap, Unit const* pBoss, Unit const* pBot, fl
     return false;
 }
 
+// User test 22:39 (swarm 2: every healer 39-52 yd from the MT on the dodge side, the MT got no heal and died at x5; the pack hunter
+// died 23 yd from him): healers / the pack hunter stand within maxFromMt of the MT and PB_ANUB_NEAR_MT_BOSS+ from him. Rings of
+// 12-32 yd round the MT every 20 deg, dry floor, line of sight to the MT; the point farthest from him wins (stays good longest),
+// ties by the walk. False: none found.
+static bool GetAnubNearMtPoint(Map* pMap, Unit const* pBoss, Unit const* pMt, Unit const* pBot, float maxFromMt, float& x, float& y, float& z)
+{
+    float best = -1000.0f;
+    for (float r = 12.0f; r <= maxFromMt + 0.1f; r += 6.0f)
+        for (int deg = 0; deg < 360; deg += 20)
+        {
+            float const a = deg * M_PI_F / 180.0f;
+            float const px = pMt->GetPositionX() + r * std::cos(a), py = pMt->GetPositionY() + r * std::sin(a);
+            float const fromBoss = pBoss->GetDistance2d(px, py);
+            if (fromBoss < PB_ANUB_NEAR_MT_BOSS)
+                continue;
+            float const pz = pMap->GetHeight(px, py, pMt->GetPositionZ() + 3.0f);
+            if (pz <= INVALID_HEIGHT || std::fabs(pz - pMt->GetPositionZ()) > 3.0f || IsAnubSlimeAt(pMap, px, py, pz) ||
+                !pMap->isInLineOfSight(px, py, pz + 2.0f, pMt->GetPositionX(), pMt->GetPositionY(), pMt->GetPositionZ() + 2.0f))
+                continue;
+            float const score = std::min(fromBoss, PB_ANUB_NEAR_MT_BOSS + 10.0f) - 0.2f * pBot->GetDistance2d(px, py);
+            if (score > best)
+            {
+                best = score;
+                x = px; y = py; z = pz;
+            }
+        }
+    return best > -1000.0f;
+}
+
 // Damage dealers leave a crypt guard right after its Web (threat reset) until its tank has it back.
 static bool IsAnubGuardHeld(Creature const* pGuard)
 {
@@ -38847,6 +38897,8 @@ bool PartyBotAI::IsAnubForbidden(Unit const* pTarget) const
         return false;
     if (m_anubWalk == 1 || m_anubWalk == 3)
         return true; // on its way to / on spot swarm, or running with the MT
+    if (m_anubWalk == 7 && m_role == ROLE_MELEE_DPS)
+        return true; // scarab gather: melee kill the scarabs in the middle
     Creature const* pBoss = static_cast<Creature const*>(pTarget);
     Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
     return pBoss->HasAura(PB_ANUB_SWARM) || (pCast && pCast->m_spellInfo->Id == PB_ANUB_SWARM);
@@ -39118,6 +39170,60 @@ static void TickAnubState(Creature* pBoss, PartyBotAnubState& st, uint32 now, Pl
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %u new corpse scarab%s (%u alive)", fightS, fresh, fresh == 1 ? "" : "s",
             uint32(aliveScarabs.size()));
     }
+
+    // Scarab gather (user 22:4x: "when scarabs come, gather all and Arcane Explosion, then go back spread"; "1 tank AoE taunt when all
+    // scarabs spawn and go to middle"): 3+ living scarabs outside the swarm -> everyone but the MT and the guard tanks walks to the
+    // hall's middle, one free tank (Challenging Shout ready first) shouts there, mages Arcane Explosion; none left (or 30 s) -> back.
+    uint32 const alive = uint32(aliveScarabs.size());
+    if (!st.gather && !phase && alive >= PB_ANUB_GATHER_MIN && (!st.gatherEndMs || WorldTimer::getMSTimeDiff(st.gatherEndMs, now) >= 5000))
+    {
+        st.gather = true;
+        st.gatherStartMs = now;
+        st.scarabTank.Clear();
+        ++st.gathers;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: SCARAB GATHER %u: %u scarabs alive, everyone to the middle", fightS, st.gathers, alive);
+    }
+    else if (st.gather && (phase || !alive || WorldTimer::getMSTimeDiff(st.gatherStartMs, now) >= PB_ANUB_GATHER_MAX_MS))
+    {
+        st.gather = false;
+        st.gatherEndMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: scarab gather %u over after %.1f s (%s, %u scarabs alive): back to the spread",
+            fightS, st.gathers, WorldTimer::getMSTimeDiff(st.gatherStartMs, now) / 1000.0f, phase ? "Locust Swarm" : !alive ? "all dead" : "30 s",
+            alive);
+    }
+    if (st.gather)
+    {
+        // The gather tank: kept while alive, free and not his target; else the free tank (no guard to hold, not his target) with
+        // Challenging Shout ready, else any free tank.
+        Player* pKeep = st.scarabTank.IsEmpty() ? nullptr : ObjectAccessor::FindPlayer(st.scarabTank);
+        auto const freeTank = [&](Player* pPlayer)
+        {
+            PartyBotAI const* pAI = pPlayer ? dynamic_cast<PartyBotAI const*>(pPlayer->AI()) : nullptr;
+            return pAI && pPlayer->IsAlive() && pPlayer->IsInMap(pBoss) && isTank(pPlayer) && pAI->GetRole() == ROLE_TANK &&
+                pBoss->GetVictim() != pPlayer && !pAI->IsAnubGuardBusy();
+        };
+        if (!freeTank(pKeep))
+        {
+            Player* pReady = nullptr;
+            Player* pAny = nullptr;
+            SpellEntry const* pShout = sSpellMgr.GetSpellEntry(PB_ANUB_CHALLENGING_SHOUT);
+            for (Player* pPlayer : players)
+            {
+                if (!freeTank(pPlayer))
+                    continue;
+                if (!pAny)
+                    pAny = pPlayer;
+                if (!pReady && pShout && pPlayer->HasSpell(PB_ANUB_CHALLENGING_SHOUT) && pPlayer->IsSpellReady(pShout))
+                    pReady = pPlayer;
+            }
+            Player* pPick = pReady ? pReady : pAny;
+            st.scarabTank = pPick ? pPick->GetObjectGuid() : ObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: scarab tank: %s%s", fightS, pPick ? pPick->GetName() : "NONE (no free tank)",
+                pPick && !pReady ? " (Challenging Shout not ready)" : "");
+        }
+    }
+    else
+        st.scarabTank.Clear();
 }
 
 bool PartyBotAI::UpdateAnub()
@@ -39135,7 +39241,8 @@ bool PartyBotAI::UpdateAnub()
     // Shared state: fight over (summary), tick, copy.
     uint32 fightStartMs = 0, swarmSeq = 0, swarmStartMs = 0, swarmEndMs = 0, kitedSeq = 0;
     uint8 side = 0;
-    bool swarmPhase = false;
+    bool swarmPhase = false, gather = false;
+    ObjectGuid scarabTankGuid;
     std::map<ObjectGuid, uint8> guardJobs;
     {
         std::lock_guard<std::mutex> lock(s_anubMutex);
@@ -39166,11 +39273,11 @@ bool PartyBotAI::UpdateAnub()
                     top += (top.empty() ? "" : ", ") + worst[i].second + " " + std::to_string(worst[i].first);
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] fight over after %u s: %s (%.1f%%). Swarms %u (route runs %u), MT stacks max %u, "
                     "swarm stack ticks %u (%s), Impales %u (players hit %u, lines with 2+ players %u), guards dead %u (on a non-tank %u "
-                    "times, Webs %u), scarabs %u, he turned to a non-tank %u times, side fixes %u, dead bots %u of %u",
+                    "times, Webs %u), scarabs %u (gathers %u, Challenging Shouts %u), he turned to a non-tank %u times, side fixes %u, dead bots %u of %u",
                     WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
                     !pOld || !pOld->IsAlive() ? "ANUB'REKHAN IS DEAD" : "Anub'Rekhan reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
                     st.swarms, st.kites, st.mtStackMax, st.stackTicks, top.empty() ? "nobody" : top.c_str(), st.impales, st.impaleHits,
-                    st.impaleMulti, st.guardsDead, st.guardTurns, st.webs, st.scarabCount, st.nonTankTurns, st.sideFixes, dead, all);
+                    st.impaleMulti, st.guardsDead, st.guardTurns, st.webs, st.scarabCount, st.gathers, st.shouts, st.nonTankTurns, st.sideFixes, dead, all);
             }
             itr = s_anub.erase(itr);
         }
@@ -39190,6 +39297,8 @@ bool PartyBotAI::UpdateAnub()
             kitedSeq = st.kitedSeq;
             side = st.side;
             guardJobs = st.guards;
+            gather = st.gather;
+            scarabTankGuid = st.scarabTank;
         }
     }
     // User try 10:38 ("they happily stand in slime", all attributes -90%): a bot in the slime walks to the nearest dry ground on its
@@ -39460,33 +39569,19 @@ bool PartyBotAI::UpdateAnub()
                             me->GetName(), pMt->GetName(), me->GetDistance(pMt));
             if (refresh)
             {
-                // User test 22:04 (the pack hunter ran to the MT's ring point, stood 21-25 yd from him in the swarm and died; Pack gone,
-                // he caught the MT): 18 yd ahead of the MT on its line to its ring point (Pack reaches 30 yd).
-                float x = pMt->GetPositionX(), y = pMt->GetPositionY(), z = pMt->GetPositionZ();
-                if (pMtAI->m_anubWalk == 2 && !pMtAI->m_anubToEnd)
+                // User test 22:39 (the pack hunter stood 23 yd from him in the swarm and died at x4, Pack gone, the MT died): a point
+                // within PB_ANUB_PACK_FROM_MT of the MT and PB_ANUB_NEAR_MT_BOSS+ from him, kept while it stays good.
+                bool const keep = pBoss->GetDistance2d(m_holdX, m_holdY) >= PB_ANUB_NEAR_MT_BOSS - 2.0f &&
+                    pMt->GetDistance2d(m_holdX, m_holdY) <= PB_ANUB_PACK_FROM_MT + 3.0f;
+                float x = m_holdX, y = m_holdY, z = m_holdZ;
+                if (keep || GetAnubNearMtPoint(me->GetMap(), pBoss, pMt, me, PB_ANUB_PACK_FROM_MT, x, y, z))
                 {
-                    std::vector<PartyBotAnubPoint> const ring = GetAnubRing(spots);
-                    if (!ring.empty())
-                    {
-                        PartyBotAnubPoint const& point = ring[pMtAI->m_anubRouteIdx % ring.size()];
-                        float const d = std::hypot(point.x - x, point.y - y);
-                        if (d > 1.0f)
-                        {
-                            float const ax = x + (point.x - x) * 18.0f / d, ay = y + (point.y - y) * 18.0f / d;
-                            float const az = me->GetMap()->GetHeight(ax, ay, z + 3.0f);
-                            if (az > INVALID_HEIGHT && std::fabs(az - z) < 3.0f && !IsAnubSlimeAt(me->GetMap(), ax, ay, az))
-                            {
-                                x = ax; y = ay; z = az;
-                            }
-                            else
-                            {
-                                x = point.x; y = point.y; z = point.z;
-                            }
-                        }
-                    }
+                    m_holdX = x; m_holdY = y; m_holdZ = z;
+                    if (me->GetDistance2d(x, y) > 2.0f)
+                        moveTo(x, y, z);
                 }
-                if (me->GetDistance2d(x, y) > 3.0f)
-                    moveTo(x, y, z);
+                else if (me->GetDistance2d(pMt) > 3.0f)
+                    moveTo(pMt->GetPositionX(), pMt->GetPositionY(), pMt->GetPositionZ()); // no point: runs with the MT
             }
             return true;
         }
@@ -39496,6 +39591,83 @@ bool PartyBotAI::UpdateAnub()
         me->RemoveAurasDueToSpell(PB_ANUB_PACK);
         m_anubWalk = 0;
         GoToRoleSpot();
+    }
+
+    // 2b. Scarab gather (TickAnubState): the gather tank and every non-tank walk to the hall's middle (the tank on it, the others
+    // within 5 yd: all inside its 10 yd Challenging Shout and the mages' Arcane Explosion); the tank shouts once 3+ scarabs are
+    // within 10 yd, mages Arcane Explosion 2+ scarabs within 10 yd (no guard / Anub in it), melee hit the nearest scarab. Over: back
+    // to the spread spots.
+    bool const gatherTank = gather && me->GetObjectGuid() == scarabTankGuid;
+    if (gather && !swarmPhase && (gatherTank || m_role != ROLE_TANK))
+    {
+        float const a = float(me->GetGUIDLow() % 12) * 30.0f * M_PI_F / 180.0f;
+        float const r = gatherTank ? 0.0f : 2.0f + float(me->GetGUIDLow() % 3) * 1.5f;
+        float const gx = PB_ANUB_HALL_X + r * std::cos(a), gy = PB_ANUB_HALL_Y + r * std::sin(a);
+        float gz = me->GetMap()->GetHeight(gx, gy, me->GetPositionZ() + 3.0f);
+        if (gz <= INVALID_HEIGHT)
+            gz = me->GetPositionZ();
+        if (m_anubWalk != 7)
+        {
+            m_anubWalk = 7;
+            m_anubGatherAe = false;
+            OrderHoldSpot(me->GetMapId(), gx, gy, gz);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s goes to the middle for the scarabs%s (%.0f yd)", fightS, me->GetName(),
+                gatherTank ? " (scarab tank)" : "", me->GetDistance2d(gx, gy));
+            moveTo(gx, gy, gz);
+            return true;
+        }
+        if (me->GetDistance2d(gx, gy) > 3.0f)
+        {
+            if (refresh)
+                moveTo(gx, gy, gz);
+            return true;
+        }
+        std::list<Creature*> gatherScarabs;
+        me->GetCreatureListWithEntryInGrid(gatherScarabs, PB_ANUB_SCARAB, PB_ANUB_GATHER_YD + 2.0f);
+        Creature* pNearest = nullptr;
+        uint32 count = 0;
+        for (Creature* pScarab : gatherScarabs)
+            if (pScarab->IsAlive() && me->IsWithinDist(pScarab, PB_ANUB_GATHER_YD))
+            {
+                ++count;
+                if (!pNearest || me->GetDistance(pScarab) < me->GetDistance(pNearest))
+                    pNearest = pScarab;
+            }
+        if (gatherTank && count >= PB_ANUB_GATHER_MIN)
+            for (auto const& pSpell : m_spellListTaunt)
+                if (pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(s_anubMutex);
+                        auto const itr = s_anub.find(pBoss->GetObjectGuid());
+                        if (itr != s_anub.end())
+                            ++itr->second.shouts;
+                    }
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s: %s on %u scarabs in the middle", fightS, me->GetName(),
+                        pSpell->SpellName[0].c_str(), count);
+                    return true;
+                }
+        if (me->GetClass() == CLASS_MAGE && count >= 2 && m_spells.mage.pArcaneExplosion && me->GetPowerPercent(POWER_MANA) >= 10.0f &&
+            !me->FindNearestCreature(PB_ANUB_GUARD, PB_ANUB_GATHER_YD + 2.0f, true) && pBoss->GetDistance(me) > PB_ANUB_GATHER_YD + 4.0f &&
+            CanTryToCastSpell(me, m_spells.mage.pArcaneExplosion) && DoCastSpell(me, m_spells.mage.pArcaneExplosion) == SPELL_CAST_OK)
+        {
+            if (!m_anubGatherAe)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s: Arcane Explosion on %u scarabs", fightS, me->GetName(), count);
+            m_anubGatherAe = true;
+            return true;
+        }
+        if (pNearest && (m_role == ROLE_MELEE_DPS || gatherTank) &&
+            (!me->GetVictim() || me->GetVictim()->GetEntry() != PB_ANUB_SCARAB || !me->GetVictim()->IsAlive()))
+            AttackStart(pNearest);
+        return false;
+    }
+    if (m_anubWalk == 7)
+    {
+        m_anubWalk = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s: scarab gather over, back to its spread spot", fightS, me->GetName());
+        GoToRoleSpot();
+        if (m_role == ROLE_TANK || swarmPhase)
+            return false;
     }
 
     // 3. Guard tanks: hold their crypt guard on their spot, taunt it back after a Web (threat reset). Other tanks (user test 22:04:
@@ -39674,7 +39846,20 @@ bool PartyBotAI::UpdateAnub()
         // Own offset round the far side: -30..+30 deg by guid, so the raid spreads instead of one line.
         float const offset = float(int32(me->GetGUIDLow() % 7) - 3) * 10.0f;
         float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (!GetAnubDodgePoint(me->GetMap(), pBoss, me, offset, x, y, z))
+        // User test 22:39 (healers 39-52 yd from the running MT, it died unhealed): in the swarm healers stand within
+        // PB_ANUB_HEAL_FROM_MT of the MT and PB_ANUB_NEAR_MT_BOSS+ from him (kept while still good); no such point: the far side dodge.
+        bool const nearMt = swarmPhase && m_role == ROLE_HEALER && mtIsTank;
+        bool const keepNearMt = nearMt && m_anubWalk == 1 && pBoss->GetDistance2d(m_holdX, m_holdY) >= PB_ANUB_NEAR_MT_BOSS - 2.0f &&
+            pMt->GetDistance2d(m_holdX, m_holdY) <= PB_ANUB_HEAL_FROM_MT + 2.0f;
+        if (keepNearMt)
+        {
+            x = m_holdX; y = m_holdY; z = m_holdZ;
+        }
+        else if (nearMt && GetAnubNearMtPoint(me->GetMap(), pBoss, pMt, me, PB_ANUB_HEAL_FROM_MT - 4.0f, x, y, z))
+        {
+            // near the MT
+        }
+        else if (!GetAnubDodgePoint(me->GetMap(), pBoss, me, offset, x, y, z))
         {
             if (m_anubWalk != 1)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s: NO DODGE POINT (he is %.0f yd away): stays", fightS, me->GetName(),

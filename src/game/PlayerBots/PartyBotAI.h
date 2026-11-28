@@ -1542,7 +1542,7 @@ public:
     uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
     ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
     // 45 Anub'Rekhan
-    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm dodge, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard dodge
+    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm dodge, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard out, 6 guard to spot, 7 scarab gather
     uint32 m_anubSeq = 0;                         // the swarm number it last reacted to
     uint8 m_anubRouteIdx = 0;                     // ring run: index of the ring point it runs to
     int8 m_anubDir = 1;                           // ring run: +1 = k1 -> k8, -1 = k8 -> k1
@@ -1550,6 +1550,7 @@ public:
     uint32 m_anubMoveMs = 0;                      // last move order (refresh every 500 ms)
     bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
     uint32 m_anubSlimeMs = 0;                     // last slime step-out
+    bool m_anubGatherAe = false;                  // scarab gather: first Arcane Explosion of this gather logged
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
