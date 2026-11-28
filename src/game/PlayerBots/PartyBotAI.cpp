@@ -39454,12 +39454,9 @@ bool PartyBotAI::UpdateAnub()
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s fetches guard %u (on %s, %.0f yd away)", fightS, me->GetName(), uint32(job),
                 pGuard->GetVictim() ? pGuard->GetVictim()->GetName() : "nobody", me->GetDistance(pGuard));
         }
-        // Runs at it with its weapon out (chase + attack), no gun: Heroic Strike / Sunder land the moment it is in reach.
-        holdHere();
-        if (me->GetVictim() != pGuard)
-            AttackStart(pGuard);
-        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
-            me->GetMotionMaster()->MoveChase(pGuard, 1.0f, 0.0f);
+        // Try 11:32 (the chase version needed 55 s to reach the guard; the point walk of try 11:09 took 3 s): walk to it.
+        if (refresh)
+            moveTo(pGuard->GetPositionX(), pGuard->GetPositionY(), pGuard->GetPositionZ());
         return true;
     }
 
