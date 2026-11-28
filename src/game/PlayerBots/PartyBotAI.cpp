@@ -781,6 +781,13 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
         std::list<Unit*> targets;
         me->GetEnemyListInRadiusAround(GetAreaCenter(me, pTarget, pSpellEntry), GetAreaRadius(pSpellEntry), targets);
 
+        // 45 Anub'Rekhan (user try 12:15: mages Blizzard the crypt guards next to them and die): damage dealers' area spells only on
+        // corpse scarabs - never when a crypt guard or Anub'Rekhan is in the area (their threat resets / random targets).
+        if (dps && IsAnubPlan())
+            for (auto const& pEnemy : targets)
+                if (pEnemy->GetEntry() == 16573 || pEnemy->GetEntry() == 15956)
+                    return false;
+
         for (auto const& pEnemy : targets)
         {
             if (!forced && pEnemy->HasBreakableByDamageCrowdControlAura())
@@ -21355,11 +21362,15 @@ void PartyBotAI::UpdateInCombatAI_Mage()
             }
         }
 
-        if (m_spells.mage.pBlizzard &&
+        // 45 Anub'Rekhan (user 12:2x "why Blizzard when not frost"): a fire mage (Combustion) casts Flamestrike instead of Blizzard
+        // on this plan (other plans unchanged: their kills used Blizzard).
+        SpellEntry const* pRain = m_spells.mage.pFlamestrike && me->HasSpell(11129 /* Combustion */) && IsAnubPlan() ?
+            m_spells.mage.pFlamestrike : m_spells.mage.pBlizzard;
+        if (pRain &&
            (me->GetEnemyCountInRadiusAround(pVictim, 10.0f) > 2) &&
-            CanTryToCastSpell(pVictim, m_spells.mage.pBlizzard))
+            CanTryToCastSpell(pVictim, pRain))
         {
-            if (DoCastSpell(pVictim, m_spells.mage.pBlizzard) == SPELL_CAST_OK)
+            if (DoCastSpell(pVictim, pRain) == SPELL_CAST_OK)
                 return;
         }
 
