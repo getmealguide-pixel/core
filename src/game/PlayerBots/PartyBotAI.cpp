@@ -11604,7 +11604,7 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   nearer end (spot mt = A, mtb = B). anubpack 1: a hunter of its party keeps Aspect of the Pack on for the run (0 = no Pack).\n"
             "#   Everyone else keeps away from him on the far side of the hall (melee anubmeleeleave <s> after the last swarm, 0 = at his\n"
             "#   cast; back anubmeleeback <s> after it); two priests / druids shield / HoT the MT first. Ranged / healer (end A) and\n"
-            "#   ranged_b / healer_b (end B): a half-ring fan round that end, one bearing per bot (Impale lines), never in the slime.\n"
+            "#   ranged_b / healer_b (end B): stacked behind him (anubgap yd apart; user 22:04), never in the slime.\n"
             "#   anubguards <ot> <ot> <ot>: off-tanks of guard 1 (spot ot1), guard 2 (ot2) and the extra guards (ot1); they taunt back\n"
             "#   after every Web. naturepot as Grobbulus. [Anub] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
@@ -15516,8 +15516,6 @@ void PartyBotAI::SetDpsPause(bool on)
 }
 
 static bool IsAnubSlimeAt(Map* pMap, float x, float y, float z); // 45 Anub'Rekhan section
-static bool GetAnubFanPlace(Map* pMap, std::vector<PartyBotSpot> const& spots, PartyBotSpot const& camp, uint32 index, uint32 count,
-    float& x, float& y, float& z); // 45 Anub'Rekhan section
 // 28 stage 2 quick save. See the header.
 char const* PartyBotAI::CheckSpotPlace(Map* pMap, float cx, float cy, float cz, float x, float y, float& z)
 {
@@ -15668,19 +15666,6 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     auto const own = std::find(order.begin(), order.end(), me->GetGUIDLow());
     uint32 const index = uint32(own - order.begin());
     uint32 const count = std::max<uint32>(uint32(order.size()), index + 1);
-    // 45 Anub'Rekhan (user 2026-11-28 Plan 1: "the raid stands in a half ring around him", Impale = 30 deg line): the camps are a fan
-    // round their end, one bearing per bot.
-    if ((spot.name == "ranged" || spot.name == "healer" || spot.name == "ranged_b" || spot.name == "healer_b") && IsAnubPlan())
-    {
-        std::vector<PartyBotSpot> const planSpots = GetSpots(m_leaderGuid, me->GetMapId());
-        if (GetAnubFanPlace(me->GetMap(), planSpots, spot, index, count, x, y, z))
-        {
-            char text[64];
-            snprintf(text, sizeof(text), " fan place %u/%u round end %s", index + 1, count, spot.name.size() > 2 &&
-                spot.name.compare(spot.name.size() - 2, 2, "_b") == 0 ? "B" : "A");
-            return text;
-        }
-    }
     char text[160];
 
     if (spot.style == PB_SPOT_SPREAD)
@@ -38573,9 +38558,9 @@ std::vector<std::string> PartyBotAI::GetGrobbAssignText(Group* pGroup, ObjectGui
 // 13159 = party aura 30 yd round the hunter, +30%) keeps Pack on for the whole run (anubpack 1). He ends on an inner circle (r ~27)
 // and his swarm sweeps the whole hall, so no fixed spot is safe: everyone else keeps 38+ yd from him on the far side of the hall
 // (user approved leaving the saved spots for this; melee earlier with anubmeleeleave, back anubmeleeback s after it); two priests /
-// druids put a shield / heal over time on the MT first. Ranged / healers stand in a half-ring fan round the end he is held on
-// (ranged / healer = end A, ranged_b / healer_b = end B; one bearing per bot: Impale = 30 deg line, 45 yd, random target, 3.9-5.1k
-// physical; bots are never thrown). Crypt Guards 16573 (204k, Web every 12 s: root 10 yd + THREAT RESET, enrage at 50%): the tanks of anubguards hold
+// druids put a shield / heal over time on the MT first. Ranged / healers stand stacked behind him (user 22:04: AoE on the
+// scarabs; ranged / healer = end A, ranged_b / healer_b = end B; Impale = 30 deg line, 45 yd, random target, 3.9-5.1k physical;
+// bots are never thrown). Crypt Guards 16573 (204k, Web every 12 s: root 10 yd + THREAT RESET, enrage at 50%): the tanks of anubguards hold
 // guard 1 (east spawn) on spot ot1, guard 2 (west) on ot2, the extra guard of each swarm (8 yd north of his spawn) on ot1, and
 // taunt back after every Web. Kill line guards > scarabs > him. [Anub] log lines + fight summary.
 // ===================================================================================================================================
@@ -38598,10 +38583,6 @@ std::vector<std::string> PartyBotAI::GetGrobbAssignText(Group* pGroup, ObjectGui
 #define PB_ANUB_DODGE_YD 38.0f            // swarm dodge: this far from him (33 yd reach + 5)
 #define PB_ANUB_DODGE_RMIN 12.0f          // swarm dodge: radius round the centre, clamped (the MT's ring is at ~41)
 #define PB_ANUB_DODGE_RMAX 32.0f
-#define PB_ANUB_FAN_HALF 70.0f            // camp fan: +-70 deg round the end's line to its camp spot (wider reaches the slime)
-#define PB_ANUB_FAN_RANGED_MIN 22.0f      // camp fan radius for ranged (the camp spot's distance from its end, clamped) ..
-#define PB_ANUB_FAN_RANGED_MAX 32.0f
-#define PB_ANUB_FAN_HEALER_LESS 6.0f      // .. healers this much nearer
 #define PB_ANUB_IMPALE_YD 45.0f
 #define PB_ANUB_IMPALE_HALF (M_PI_F / 12.0f) // half of the 30 deg cone
 #define PB_ANUB_HOT_HEALERS 2
@@ -38639,13 +38620,18 @@ struct PartyBotAnubState
 static std::mutex s_anubMutex;
 static std::map<ObjectGuid, PartyBotAnubState> s_anub;
 
-// The ring: k1..k8 in order (saved ones only), a closed loop.
+// The ring: k1..k8 in order (saved ones only), a closed loop. User test 22:04 (k1 saved 30 yd from the centre: the run went back past
+// him): a point outside 36-43 yd from the centre is left out (Check names it).
 static std::vector<PartyBotAnubPoint> GetAnubRing(std::vector<PartyBotSpot> const& spots)
 {
     std::vector<PartyBotAnubPoint> ring;
     for (char const* name : s_anubRingNames)
         if (PartyBotSpot const* pSpot = FindSpot(spots, name))
-            ring.push_back({ name, pSpot->x, pSpot->y, pSpot->z });
+        {
+            float const r = std::hypot(pSpot->x - PB_ANUB_HALL_X, pSpot->y - PB_ANUB_HALL_Y);
+            if (r >= PB_ANUB_RING_MIN && r <= PB_ANUB_RING_MAX)
+                ring.push_back({ name, pSpot->x, pSpot->y, pSpot->z });
+        }
     return ring;
 }
 
@@ -38717,48 +38703,6 @@ static bool IsAnubSlimeAt(Map* pMap, float x, float y, float z)
     GridMapLiquidData liquid;
     GridMapLiquidStatus const status = pMap->GetTerrain()->getLiquidStatus(x, y, z + 0.5f, MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME, &liquid);
     return (status & (LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER)) != 0;
-}
-
-// Ground on the floor of fromZ (3 yd), not in the slime, in sight of (fx fy fz).
-static bool IsAnubPlaceOk(Map* pMap, float fx, float fy, float fz, float x, float y, float& z)
-{
-    z = pMap->GetHeight(x, y, fz + 3.0f);
-    return z > INVALID_HEIGHT && std::fabs(z - fz) <= 3.0f && !IsAnubSlimeAt(pMap, x, y, z) &&
-        pMap->isInLineOfSight(fx, fy, fz + 2.0f, x, y, z + 2.0f);
-}
-
-// User 2026-11-28 Plan 1 (Impale: 30 deg line from him, 45 yd): a camp is a fan round its end (mt for ranged / healer, mtb for the
-// _b camps), +-PB_ANUB_FAN_HALF round the line from the end to the saved camp spot; ranged on the camp spot's distance (22-32 yd),
-// healers 6 yd nearer, shifted half a step so ranged and healers take different bearings. A place in the slime / off the floor /
-// out of sight of the end moves nearer the end (2 yd steps, down to 12 yd). No end saved: false (hex camp).
-static bool GetAnubFanPlace(Map* pMap, std::vector<PartyBotSpot> const& spots, PartyBotSpot const& camp, uint32 index, uint32 count,
-    float& x, float& y, float& z)
-{
-    bool const sideB = camp.name == "ranged_b" || camp.name == "healer_b";
-    bool const healer = camp.name == "healer" || camp.name == "healer_b";
-    PartyBotSpot const* pEnd = FindSpot(spots, sideB ? "mtb" : "mt");
-    if (!pEnd || !count)
-        return false;
-    float const toCamp = std::hypot(camp.x - pEnd->x, camp.y - pEnd->y);
-    float const base = toCamp > 1.0f ? std::atan2(camp.y - pEnd->y, camp.x - pEnd->x) :
-        std::atan2(PB_ANUB_HALL_Y - pEnd->y, PB_ANUB_HALL_X - pEnd->x);
-    float radius = std::min(PB_ANUB_FAN_RANGED_MAX, std::max(PB_ANUB_FAN_RANGED_MIN, toCamp));
-    if (healer)
-        radius -= PB_ANUB_FAN_HEALER_LESS;
-    float const span = 2.0f * PB_ANUB_FAN_HALF * M_PI_F / 180.0f;
-    float const step = span / count;
-    float const angle = base - span / 2.0f + step * (index + 0.5f) + (healer ? step / 2.0f : 0.0f);
-    for (float r = radius; r >= 12.0f; r -= 2.0f)
-    {
-        float const px = pEnd->x + r * std::cos(angle), py = pEnd->y + r * std::sin(angle);
-        float pz;
-        if (IsAnubPlaceOk(pMap, pEnd->x, pEnd->y, pEnd->z, px, py, pz))
-        {
-            x = px; y = py; z = pz;
-            return true;
-        }
-    }
-    return false;
 }
 
 // Swarm dodge (user approved 2026-11-28: bots leave their saved spots during the swarm): a point PB_ANUB_DODGE_YD+ from him on the far
@@ -39476,6 +39420,8 @@ bool PartyBotAI::UpdateAnub()
                             me->GetName(), pMt->GetName(), me->GetDistance(pMt));
             if (refresh)
             {
+                // User test 22:04 (the pack hunter ran to the MT's ring point, stood 21-25 yd from him in the swarm and died; Pack gone,
+                // he caught the MT): 18 yd ahead of the MT on its line to its ring point (Pack reaches 30 yd).
                 float x = pMt->GetPositionX(), y = pMt->GetPositionY(), z = pMt->GetPositionZ();
                 if (pMtAI->m_anubWalk == 2 && !pMtAI->m_anubToEnd)
                 {
@@ -39483,7 +39429,20 @@ bool PartyBotAI::UpdateAnub()
                     if (!ring.empty())
                     {
                         PartyBotAnubPoint const& point = ring[pMtAI->m_anubRouteIdx % ring.size()];
-                        x = point.x; y = point.y; z = point.z;
+                        float const d = std::hypot(point.x - x, point.y - y);
+                        if (d > 1.0f)
+                        {
+                            float const ax = x + (point.x - x) * 18.0f / d, ay = y + (point.y - y) * 18.0f / d;
+                            float const az = me->GetMap()->GetHeight(ax, ay, z + 3.0f);
+                            if (az > INVALID_HEIGHT && std::fabs(az - z) < 3.0f && !IsAnubSlimeAt(me->GetMap(), ax, ay, az))
+                            {
+                                x = ax; y = ay; z = az;
+                            }
+                            else
+                            {
+                                x = point.x; y = point.y; z = point.z;
+                            }
+                        }
                     }
                 }
                 if (me->GetDistance2d(x, y) > 3.0f)
@@ -39499,12 +39458,11 @@ bool PartyBotAI::UpdateAnub()
         GoToRoleSpot();
     }
 
-    // 3. Guard tanks: hold their crypt guard on their spot, taunt it back after a Web (threat reset). Other tanks: nothing here.
-    if (m_role == ROLE_TANK)
+    // 3. Guard tanks: hold their crypt guard on their spot, taunt it back after a Web (threat reset). Other tanks (user test 22:04:
+    // backup off-tanks stood 6-10 yd from him in the swarm and died): the swarm dodge below.
+    if (m_role == ROLE_TANK && GetAnubGuardJob())
     {
         uint8 const myJob = GetAnubGuardJob();
-        if (!myJob)
-            return false;
         PartyBotTankSlotMap slots;
         if (me->GetGroup())
             ResolveTankSlots(me->GetGroup(), slots);
@@ -39555,20 +39513,19 @@ bool PartyBotAI::UpdateAnub()
         if (pGuard->GetVictim() == me)
         {
             // Try 11:48 (guard 3 spawns at his spawn during the swarm: OT3 tanked it 25 yd from him, got pacified, the guard left it
-            // after 5 s and hit the raid): a guard tank he comes near during the swarm walks its guard (it follows) to its dodge point,
-            // 60 deg to one side of the raid's (guard 2 the other side: Cleave never reaches the raid).
-            float dx = 0.0f, dy = 0.0f, dz = 0.0f;
-            if (swarmPhase && pBoss->GetDistance(me) <= PB_ANUB_DODGE_YD + 2.0f &&
-                GetAnubDodgePoint(me->GetMap(), pBoss, me, job == 2 ? -60.0f : 60.0f, dx, dy, dz))
+            // after 5 s and hit the raid): a guard tank within the swarm reach walks its guard out to its own spot (it follows).
+            // User test 22:04 ("tank brings guard to raid"): never toward the raid's dodge side (the 2026-11-28 guard dodge removed).
+            PartyBotSpot const* pOwn = FindSpot(spots, GetRoleSpotName().c_str());
+            if (swarmPhase && pOwn && pBoss->GetDistance(me) <= PB_ANUB_SWARM_REACH + 3.0f && me->GetDistance2d(pOwn->x, pOwn->y) > 3.0f)
             {
                 if (m_anubWalk != 5)
                 {
                     m_anubWalk = 5;
-                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s walks guard %u away from the swarm to %.1f %.1f (%.0f yd from him)", fightS,
-                        me->GetName(), uint32(job), dx, dy, pBoss->GetDistance(me));
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s walks guard %u out of the swarm to spot %s (%.0f yd from him)", fightS,
+                        me->GetName(), uint32(job), pOwn->name.c_str(), pBoss->GetDistance(me));
                 }
                 if (refresh)
-                    moveTo(dx, dy, dz);
+                    moveTo(pOwn->x, pOwn->y, pOwn->z);
                 return true;
             }
             if (m_anubWalk == 5)
@@ -39760,18 +39717,22 @@ std::vector<std::string> PartyBotAI::GetAnubAssignText(Group* pGroup, ObjectGuid
     // Ring + ends (saved ones): every point 36-43 yd from the hall's centre (slime from 44), ring length.
     std::vector<PartyBotSpot> const spots = GetSpots(leaderGuid, PB_ANUB_MAP);
     std::vector<PartyBotAnubPoint> const ring = GetAnubRing(spots);
+    std::vector<PartyBotAnubPoint> saved;
+    for (char const* name : s_anubRingNames)
+        if (PartyBotSpot const* pSpot = FindSpot(spots, name))
+            saved.push_back({ name, pSpot->x, pSpot->y, pSpot->z });
     std::string names;
-    for (auto const& point : ring)
+    for (auto const& point : saved)
     {
         float const r = std::hypot(point.x - PB_ANUB_HALL_X, point.y - PB_ANUB_HALL_Y);
         char one[48];
-        snprintf(one, sizeof(one), "%s %.0f%s", point.name.c_str(), r, r < PB_ANUB_RING_MIN ? " TOO FAR IN" : r > PB_ANUB_RING_MAX ?
-            " TOO FAR OUT" : "");
+        snprintf(one, sizeof(one), "%s %.0f%s", point.name.c_str(), r, r < PB_ANUB_RING_MIN ? " TOO FAR IN (left out)" : r > PB_ANUB_RING_MAX ?
+            " TOO FAR OUT (left out)" : "");
         names += (names.empty() ? "" : ", ") + std::string(one);
     }
     char text[512];
-    snprintf(text, sizeof(text), "ring (yd from the centre, 36-43 ok): %s; %u of 8 saved, %.0f yd round%s", names.empty() ? "NONE SAVED" :
-        names.c_str(), uint32(ring.size()), GetAnubRingLength(ring), ring.size() < 8 ? " (SAVE ALL 8)" : "");
+    snprintf(text, sizeof(text), "ring (yd from the centre, 36-43 ok): %s; %u of 8 used, %.0f yd round%s", names.empty() ? "NONE SAVED" :
+        names.c_str(), uint32(ring.size()), GetAnubRingLength(ring), ring.size() < 8 ? " (SAVE THE MISSING / LEFT OUT ONES)" : "");
     lines.push_back(text);
     std::string ends;
     for (char const* name : { "mt", "mtb" })
