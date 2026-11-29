@@ -38663,6 +38663,7 @@ std::vector<std::string> PartyBotAI::GetGrobbAssignText(Group* pGroup, ObjectGui
 #define PB_ANUB_GATHER_MAX_MS 30000       // .. ends when none lives or after this long (then 5 s before the next one)
 #define PB_ANUB_GATHER_YD 10.0f           // Challenging Shout / Arcane Explosion radius
 #define PB_ANUB_CHALLENGING_SHOUT 1161
+#define PB_ANUB_SHOUT_GAP_MS 15000        // one Challenging Shout per scarab pack (10 min cooldown each; it holds them 6 s)
 #define PB_ANUB_PACK_FROM_MT 27.0f        // swarm: the pack hunter this near the MT at most (Aspect of the Pack: 30 yd party aura) ..
 #define PB_ANUB_NEAR_MT_BOSS 36.0f        // .. and at least this far from him (swarm 30 yd + bodies)
 static char const* const s_anubRingNames[] = { "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8" };
@@ -39792,7 +39793,20 @@ bool PartyBotAI::UpdateAnub()
                 GoToRoleSpot();
                 return true;
             }
-            if (!me->HasAura(PB_ANUB_PACK))
+            // User test 10:14 (guard 1's scarabs came out in the swarm and hit the running MT; Aspect of the Pack dazes a struck party
+            // member: it slowed to ~3 yd/s, he caught it, it died, he went to a warlock): while anything but him attacks the MT, no
+            // Pack (the MT keeps 7 yd/s); back on once it is clear.
+            bool addOnMt = false;
+            for (Unit const* pAttacker : pMt->GetAttackers())
+                if (pAttacker != pBoss && pAttacker->IsAlive() && pAttacker->GetVictim() == pMt)
+                    addOnMt = true;
+            if (addOnMt && me->HasAura(PB_ANUB_PACK))
+            {
+                me->RemoveAurasDueToSpell(PB_ANUB_PACK);
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s drops Aspect of the Pack: an add hits %s (Pack daze)", fightS,
+                    me->GetName(), pMt->GetName());
+            }
+            if (!addOnMt && !me->HasAura(PB_ANUB_PACK))
                 if (SpellEntry const* pPack = sSpellMgr.GetSpellEntry(PB_ANUB_PACK))
                     if (CanTryToCastSpell(me, pPack) && DoCastSpell(me, pPack) == SPELL_CAST_OK)
                         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s casts Aspect of the Pack (%s %.0f yd away)", fightS,
@@ -39888,7 +39902,13 @@ bool PartyBotAI::UpdateAnub()
                 if (!pNearest || me->GetDistance(pScarab) < me->GetDistance(pNearest))
                     pNearest = pScarab;
             }
-        if (gatherTank && count >= PB_ANUB_GATHER_MIN)
+        bool shoutTurn = false;
+        {
+            std::lock_guard<std::mutex> lock(s_anubMutex);
+            auto const itr = s_anub.find(pBoss->GetObjectGuid());
+            shoutTurn = itr != s_anub.end() && (!itr->second.lastShoutMs || WorldTimer::getMSTimeDiff(itr->second.lastShoutMs, now) >= PB_ANUB_SHOUT_GAP_MS);
+        }
+        if (gatherTank && count >= PB_ANUB_GATHER_MIN && shoutTurn)
             for (auto const& pSpell : m_spellListTaunt)
                 if (pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
                 {
@@ -39935,8 +39955,8 @@ bool PartyBotAI::UpdateAnub()
     if (m_role == ROLE_TANK && pVictim != me && !IsAnubGuardBusy() && !gatherTank)
     {
         // User 2026-11-29 ("offtanks ready to pick up scarabs with 1 aoe taunt each in a rotation"; Challenging Shout 1161: 10 min
-        // cooldown, blocked by the swarm's silence): a free tank with 3+ scarabs on non-tanks within 10 yd shouts, one tank per 8 s
-        // (the next ready tank takes the next pack).
+        // cooldown, blocked by the swarm's silence): a free tank with 3+ scarabs on non-tanks within 10 yd shouts, one tank per
+        // PB_ANUB_SHOUT_GAP_MS (test 10:14: all 4 off-tanks shouted the first pack within 12 s, none left for the swarm's scarabs).
         if (pRunner != me && !me->HasAuraType(SPELL_AURA_MOD_SILENCE))
         {
             std::list<Creature*> nearScarabs;
@@ -39952,7 +39972,7 @@ bool PartyBotAI::UpdateAnub()
                 {
                     std::lock_guard<std::mutex> lock(s_anubMutex);
                     auto const itr = s_anub.find(pBoss->GetObjectGuid());
-                    turn = itr != s_anub.end() && (!itr->second.lastShoutMs || WorldTimer::getMSTimeDiff(itr->second.lastShoutMs, now) >= 8000);
+                    turn = itr != s_anub.end() && (!itr->second.lastShoutMs || WorldTimer::getMSTimeDiff(itr->second.lastShoutMs, now) >= PB_ANUB_SHOUT_GAP_MS);
                 }
                 if (turn)
                     for (auto const& pSpell : m_spellListTaunt)
@@ -40308,6 +40328,17 @@ bool PartyBotAI::UpdateAnub()
             GetAnubSideName(side));
         GoToRoleSpot();
     }
+    // User test 10:14 ("they should just have a .attack on their target ... until its dead and then go to their saved melee spot"):
+    // melee without a living target take the next kill-order target at once (the spot rule would walk them to spot melee first);
+    // with nothing to hit they go to their spot as before.
+    if (m_role == ROLE_MELEE_DPS && !swarmPhase && !m_anubWalk && (!me->GetVictim() || !me->GetVictim()->IsAlive()))
+    {
+        char const* why = nullptr;
+        Unit* pNext = GetKillOrderTarget(why);
+        // not him while its threat hold (90% of his tank) is on: that stop + this start flipped every tick (test 09:34, Ehabexo)
+        if (pNext && !(pNext == pBoss && m_threatCapped))
+            AttackStart(pNext);
+    }
     return UpdateAnubWebPause(fightS);
 }
 
@@ -40329,6 +40360,10 @@ bool PartyBotAI::UpdateAnubWebPause(uint32 fightS)
             m_anubWalk = 0;
             m_anubPauseGuid.Clear();
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s: guard back on its tank, attacks again", fightS, me->GetName());
+            // User test 10:14 ("melee parkinson-run to their saved spot": with no target after the pause the spot rule walked them
+            // 20 yd back before the next pick): the same guard again at once.
+            if (pTarget && pTarget->IsAlive() && !me->GetVictim())
+                AttackStart(pTarget);
         }
         return false;
     }
