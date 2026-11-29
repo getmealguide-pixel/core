@@ -7775,7 +7775,8 @@ bool PartyBotAI::UpdateCombatRebirth()
         // Rebirth walk on this plan (a dead tank in Rebirth range is still taken).
         // 38 Thaddius (try 18:48: the walk-in point toward a tank dead on Feugen's platform lay in the air over his floor; both side
         // b druids took it for a floor spot and jumped down mid phase 1): no Rebirth walk either.
-        if (IsFhmPlan() || IsThadPlan())
+        // 46 Heigan (kill 12:17: druids Rojuy + Asu walked off plat toward dead OT1, died in an eruption / Mana Burn): no walk either.
+        if (IsFhmPlan() || IsThadPlan() || IsHeiganPlan())
             return false;
         {
             std::lock_guard<std::mutex> lock(s_rebirthMutex);
@@ -16210,6 +16211,10 @@ bool PartyBotAI::UpdateSpotGrab()
             return false;
         uint8 const mySlot = GetSlotOf(slots, me);
         if (mySlot == PB_TANK_SLOT_NONE || ktNotFront)
+            return false;
+        // 46 Heigan (kill 12:17: OT1 ran after him 3 times off its section spot and died in eruptions): an off-tank keeps its section
+        // spot (he stands on the MT next to it); the rescue run-out below (he is on a non-tank) stays.
+        if (mySlot != PB_TANK_SLOT_MT && IsHeiganPlan())
             return false;
         // 20b (user 2026-11-14 08:50, 09:45): a taunt-immune boss out of reach: every slotted tank runs
         // after him (08:43 test: OT1/OT2 held their spots and shot guns for 75 s while he killed the
@@ -41147,7 +41152,8 @@ bool PartyBotAI::UpdateHeigan()
             }
         }
     }
-    bool const fighting = pBoss && pBoss->IsInCombat() && me->IsInCombat() && me->IsAlive();
+    // A bot revived out of combat (Rebirth, Soulstone) in the room still follows the sections (kill 12:17: OT1 stood up where it died).
+    bool const fighting = pBoss && pBoss->IsInCombat() && me->IsAlive() && (me->IsInCombat() || me->IsWithinDist(pBoss, 120.0f));
     if (!fighting)
     {
         m_heiganPort = 0;
@@ -41293,6 +41299,7 @@ bool PartyBotAI::UpdateHeigan()
         float const gap3d = pBoss->GetDistance(pPlat->x, pPlat->y, pPlat->z, SizeFactor::None);
         float tx = 0.0f, ty = 0.0f;
         char const* why = nullptr;
+        bool between = false;
         if (gap3d < float(ex.heiganGapYd))
         {
             float const dx = me->GetPositionX() - pPlat->x, dy = me->GetPositionY() - pPlat->y, len = std::hypot(dx, dy);
@@ -41310,15 +41317,45 @@ bool PartyBotAI::UpdateHeigan()
             {
                 tx = bx + dx / len * 4.0f;
                 ty = by + dy / len * 4.0f;
+                between = true;
                 why = "to his platform side (dispel reach)";
             }
         }
         if (why)
         {
             float tz = me->GetPositionZ();
-            me->UpdateAllowedPositionZ(tx, ty, tz);
-            float const gapT = GetHeiganEruptGap(pts, tx, ty, v.nextSafe, false);
-            bool const ok = gapT >= PB_HEIGAN_CLEAR_YD && std::fabs(tz - me->GetPositionZ()) <= 3.0f && me->IsWithinLOS(tx, ty, tz);
+            auto const fits = [&](float x, float y, float& z)
+            {
+                z = me->GetPositionZ();
+                me->UpdateAllowedPositionZ(x, y, z);
+                return GetHeiganEruptGap(pts, x, y, v.nextSafe, false) >= PB_HEIGAN_CLEAR_YD && std::fabs(z - me->GetPositionZ()) <= 3.0f &&
+                    me->IsWithinLOS(x, y, z);
+            };
+            bool ok = fits(tx, ty, tz);
+            // Kill 12:17 (6 of 11 steps "not safe / not in sight"): the platform side also 25 / 50 deg either way, 3-5 yd from him.
+            if (!ok && between)
+            {
+                float const base = std::atan2(pPlat->y - by, pPlat->x - bx);
+                static float const turns[] = { 0.0f, 25.0f, -25.0f, 50.0f, -50.0f };
+                static float const dists[] = { 4.0f, 3.0f, 5.0f };
+                for (float turn : turns)
+                {
+                    for (float dist : dists)
+                    {
+                        float const a = base + turn * M_PI_F / 180.0f;
+                        float const x = bx + std::cos(a) * dist, y = by + std::sin(a) * dist;
+                        float z = 0.0f;
+                        if (fits(x, y, z))
+                        {
+                            tx = x; ty = y; tz = z;
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (ok)
+                        break;
+                }
+            }
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: MT %s %s: he is %.1f yd from plat%s", fightS, me->GetName(),
                 ok ? "steps" : "stays (step point not safe / not in sight)", gap3d, (std::string(", ") + why).c_str());
             if (ok)
