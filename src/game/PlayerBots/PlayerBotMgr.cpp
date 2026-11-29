@@ -5445,6 +5445,12 @@ static void UpdateBossProfiles(uint32 diff)
                     for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr && !groupFighting; ref = ref->next())
                         if (Player* pMember = ref->getSource())
                             groupFighting = pMember->IsInCombat();
+                // User 2026-11-29 20:31 (Razorgore, leader in GM mode: the fight "reset" 20 s in and the MT dropped the orb): a boss
+                // possessed by a group member (orb) is out of combat; with the leader no longer in combat as a GM nobody kept the
+                // fight on. A boss charmed by a group member = still fighting.
+                if (!groupFighting && pLeader->GetGroup() && !pBoss->GetCharmerGuid().IsEmpty() &&
+                    pLeader->GetGroup()->IsMember(pBoss->GetCharmerGuid()))
+                    groupFighting = true;
                 if (pBoss->IsInCombat())
                 {
                     state.fought = true;
