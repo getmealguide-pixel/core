@@ -6526,6 +6526,29 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
                 "then walks to the middle.", done.c_str(), pMt->GetName());
             return true;
         }
+        // 47 Gothik (plan line gothik): no tank pull (he stands on his balcony, 18 yd above the floor). The first live-side mage walks
+        // to spot pull and casts at him; his aggro puts the whole room in combat and shuts the combat gate (PartyBotAI::UpdateGothik).
+        if (profile.extras.gothik)
+        {
+            bool pullSpot = false;
+            for (PartyBotSpot const& spot : PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId()))
+                pullSpot = pullSpot || spot.name == "pull";
+            std::string const puller = PartyBotAI::GetGothikPullerName(pPlayer->GetGroup(), pPlayer->GetObjectGuid());
+            if (!pullSpot || puller.empty())
+            {
+                SendSysMessage(!pullSpot ? "Boss go: spot pull is not saved (Spots step)." :
+                    "Boss go: no living mage on the live side: nobody can pull Gothik.");
+                SetSentErrorMessage(true);
+                return false;
+            }
+            PartyBotPlanSwitches switches = PartyBotAI::GetPlanSwitches(pPlayer->GetObjectGuid());
+            switches.gothGo = true;
+            PartyBotAI::SetPlanSwitches(pPlayer->GetObjectGuid(), switches);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] %s: B-Go: %s walks to spot pull and casts at Gothik", pPlayer->GetName(), puller.c_str());
+            PSendSysMessage("Boss go: %s%s walks to spot pull and casts at Gothik. Everyone else stays on its side's spot.", done.c_str(),
+                puller.c_str());
+            return true;
+        }
         std::string reply;
         bool const ok = StartProfilePull(pPlayer, profile, pBoss, reply);
         PSendSysMessage("Boss go: %s%s", done.c_str(), reply.c_str());
@@ -6834,6 +6857,19 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         if (!ex.grobb && !ex.anub)
             PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~HEIGAN: Nature pot");
     }
+    // 47 Gothik (every tunable value a panel control): own panel page (label prefix "GOTHIK: ").
+    if (ex.gothik)
+    {
+        static char const* const live[] = { "rider", "dk", "trainee" };
+        static char const* const dead[] = { "trainee", "rider", "dk", "horse" };
+        num("gothdeadtanks", ex.gothDeadTanks, 1, 3, "GOTHIK: Dead tanks");
+        num("gothdeadheal", ex.gothDeadHeal, 2, 8, "GOTHIK: Dead healers");
+        PlanReply(pLeader, prefix + "gothhunters~choice~" + (ex.gothHuntersDead ? "dead" : "live") + "~dead,live~~GOTHIK: Hunters side");
+        num("gothhold", ex.gothHold, 0, 20, "GOTHIK: Ghost hold (0=off)");
+        PlanReply(pLeader, prefix + "gothlive~choice~" + live[ex.gothLiveFirst < 3 ? ex.gothLiveFirst : 0] + "~rider,dk,trainee~~GOTHIK: Live first");
+        PlanReply(pLeader, prefix + "gothdead~choice~" + dead[ex.gothDeadFirst < 4 ? ex.gothDeadFirst : 0] + "~trainee,rider,dk,horse~~GOTHIK: Dead first");
+        num("gothdpswait", ex.gothDpsWait, 0, 10, "GOTHIK: DPS wait tp s");
+    }
     // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
     if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
     {
@@ -6890,6 +6926,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             PlanReply(pLeader, infoPrefix + line);
     if (ex.heigan) // 46 Heigan: dancers, platform, cleansers, spot checks (Info view)
         for (std::string const& line : PartyBotAI::GetHeiganAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.gothik) // 47 Gothik: who stands on which side, puller, spot checks (Info view)
+        for (std::string const& line : PartyBotAI::GetGothikAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (ex.grobb) // 44 Grobbulus: who hops, follows, camps, cleanses (Info view)
         for (std::string const& line : PartyBotAI::GetGrobbAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
@@ -7730,6 +7769,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.heigan)
             for (std::string const& text : PartyBotAI::GetHeiganAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Heigan " + text);
+        // 47 Gothik: sides, puller, ghost hold, spot checks with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.gothik)
+            for (std::string const& text : PartyBotAI::GetGothikAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Gothik " + text);
         return true;
     }
 
@@ -7836,6 +7879,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 46 Heigan: the same lines as Show numbers (eruption gaps of every spot, dance walks, plat, mouth).
             if (plan.extras.heigan)
                 for (std::string const& text : PartyBotAI::GetHeiganAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 47 Gothik: the same lines as Show numbers (sides, puller, spots on the right side of the gate, pull reach).
+            if (plan.extras.gothik)
+                for (std::string const& text : PartyBotAI::GetGothikAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
@@ -8418,6 +8465,22 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             {
                 p.extras.heiganReturn = value == "platform" ? 1 : 0;
                 shown = value == "platform" ? std::string("mouth, then plat, then the raid") : std::string("mouth, step in after a tick");
+            }
+            // 47 Gothik (panel page GOTHIK).
+            else if (key == "gothdeadtanks" && p.extras.gothik && range(1, 3)) { p.extras.gothDeadTanks = uint8(number); shown = "OT1-OT" + value + " dead side"; }
+            else if (key == "gothdeadheal" && p.extras.gothik && range(2, 8)) { p.extras.gothDeadHeal = uint8(number); shown = value + " healers dead side"; }
+            else if (key == "gothhold" && p.extras.gothik && range(0, 20)) { p.extras.gothHold = uint8(number); shown = number ? "pause at " + value + " ghosts" : std::string("off"); }
+            else if (key == "gothdpswait" && p.extras.gothik && range(0, 10)) { p.extras.gothDpsWait = uint8(number); shown = value + " s"; }
+            else if (key == "gothhunters" && p.extras.gothik && (value == "dead" || value == "live")) { p.extras.gothHuntersDead = value == "dead"; shown = value + " side"; }
+            else if (key == "gothlive" && p.extras.gothik && (value == "rider" || value == "dk" || value == "trainee"))
+            {
+                p.extras.gothLiveFirst = value == "rider" ? 0 : value == "dk" ? 1 : 2;
+                shown = value + " first";
+            }
+            else if (key == "gothdead" && p.extras.gothik && (value == "trainee" || value == "rider" || value == "dk" || value == "horse"))
+            {
+                p.extras.gothDeadFirst = value == "trainee" ? 0 : value == "rider" ? 1 : value == "dk" ? 2 : 3;
+                shown = value + " first";
             }
             else if (key == "naturepot" && (p.extras.grobb || p.extras.anub || p.extras.heigan) && (value == "off" || value == "pull" || value == "cd"))
             {

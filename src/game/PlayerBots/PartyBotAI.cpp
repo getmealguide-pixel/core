@@ -2121,6 +2121,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 46 Heigan plan (line heigan): section dance by the eruption ticks, platform casters, tunnel return, MT step; [Heigan] log lines.
     if (UpdateHeigan())
         return;
+    // 47 Gothik plan (line gothik): pull mage, no walk across the shut gate, his side's tank taunts him; [Gothik] log lines.
+    if (UpdateGothik())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2646,6 +2649,7 @@ void PartyBotAI::UpdateAI(uint32 const diff)
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Mark] %s: leaves %s (%s%s)", me->GetName(), GetLogName(pVictim).c_str(),
                     IsUntouchableRazorgore(pVictim) ? "Razorgore while eggs stand" : IsMutatedPlayer(pVictim) ? "mutated player, never attacked" :
                     twinsWhy ? twinsWhy : IsFhmForbidden(pVictim) ? "Four Horsemen: not its corner's Horseman (or Zeliek for melee)" :
+                    IsGothikForbidden(pVictim) ? "Gothik: across the shut gate / immune / ghost hold / waits for his tank" :
                     pKiter ? "kited by " : "CC mark",
                     pKiter && !IsUntouchableRazorgore(pVictim) ? pKiter->GetName() : "");
                 me->AttackStop(true);
@@ -7776,7 +7780,8 @@ bool PartyBotAI::UpdateCombatRebirth()
         // 38 Thaddius (try 18:48: the walk-in point toward a tank dead on Feugen's platform lay in the air over his floor; both side
         // b druids took it for a floor spot and jumped down mid phase 1): no Rebirth walk either.
         // 46 Heigan (kill 12:17: druids Rojuy + Asu walked off plat toward dead OT1, died in an eruption / Mana Burn): no walk either.
-        if (IsFhmPlan() || IsThadPlan() || IsHeiganPlan())
+        // 47 Gothik: no walk either (the shut gate).
+        if (IsFhmPlan() || IsThadPlan() || IsHeiganPlan() || IsGothikPlan())
             return false;
         {
             std::lock_guard<std::mutex> lock(s_rebirthMutex);
@@ -7866,7 +7871,7 @@ bool PartyBotAI::UpdateHealerHeals()
 
     auto const consider = [&](Unit* pUnit, bool pet)
     {
-        if (!IsValidHealTarget(pUnit, 100.0f))
+        if (!IsValidHealTarget(pUnit, 100.0f) || IsGothikOffSide(pUnit)) // 47 Gothik: never across the shut gate
             return;
         float const pct = pUnit->GetHealthPercent();
         int32 const need = GetHealNeed(pUnit);
@@ -8208,6 +8213,10 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
         if (pVictim && pVictim->IsAlive() && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
             return true;
     }
+
+    // 47 Gothik: the other side of the shut gate, him on his balcony, ghosts for casters, the ghost hold, his tank's first seconds.
+    if (IsGothikForbidden(pTarget))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -11101,6 +11110,52 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 profile.extras.heiganGapYd = uint8(value);
         }
+        else if (key == "gothik")
+            profile.extras.gothik = true; // 47: Gothik rules (creature, gate and spot names are fixed in the code; no arguments)
+        else if (key == "gothdeadtanks" || key == "gothdeadheal" || key == "gothhold" || key == "gothdpswait")
+        {
+            struct { char const* name; uint8* value; uint32 lo, hi; } const nums[] = {
+                { "gothdeadtanks", &profile.extras.gothDeadTanks, 1, 3 }, { "gothdeadheal", &profile.extras.gothDeadHeal, 2, 8 },
+                { "gothhold", &profile.extras.gothHold, 0, 20 }, { "gothdpswait", &profile.extras.gothDpsWait, 0, 10 } };
+            for (auto const& num : nums)
+                if (key == num.name)
+                {
+                    uint32 value = 0;
+                    if (in >> value && value >= num.lo && value <= num.hi)
+                        *num.value = uint8(value);
+                    else
+                        problem(key + " needs a number " + std::to_string(num.lo) + "-" + std::to_string(num.hi));
+                }
+        }
+        else if (key == "gothhunters" || key == "gothlive" || key == "gothdead")
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            static char const* const live[] = { "rider", "dk", "trainee" };
+            static char const* const dead[] = { "trainee", "rider", "dk", "horse" };
+            bool ok = false;
+            if (key == "gothhunters" && (word == "dead" || word == "live"))
+            {
+                profile.extras.gothHuntersDead = word == "dead";
+                ok = true;
+            }
+            for (uint8 i = 0; key == "gothlive" && i < 3; ++i)
+                if (word == live[i])
+                {
+                    profile.extras.gothLiveFirst = i;
+                    ok = true;
+                }
+            for (uint8 i = 0; key == "gothdead" && i < 4; ++i)
+                if (word == dead[i])
+                {
+                    profile.extras.gothDeadFirst = i;
+                    ok = true;
+                }
+            if (!ok)
+                problem(key == "gothhunters" ? "gothhunters needs dead or live" : key == "gothlive" ? "gothlive needs rider, dk or trainee" :
+                    "gothdead needs trainee, rider, dk or horse");
+        }
         else if (key == "heiganp1" || key == "heiganreturn")
         {
             std::string word;
@@ -11699,6 +11754,14 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   plat (Mana Burn 28) and steps to his platform side (dispel reach). Dance: everyone on the section spots. Teleported bots\n"
             "#   walk tun1, tun2, tun3 to spot mouth and step in after the next tick (heiganreturn platform: via plat). Pets: imps only.\n"
             "#   naturepot as Grobbulus. [Heigan] lines.\n"
+            "# gothik: Gothik the Harvester. Sides by the combat gate (live = entrance side, dead = exit side). Dead side: OT1..OT<gothdeadtanks>,\n"
+            "#   every melee, the hunters (gothhunters dead) and <gothdeadheal> healers (shamans, druids, priests); everyone else live.\n"
+            "#   Spots: sidea_tank / sidea (live tanks + melee / ranged + healers), sideb_tank / sideb (dead), pull. B-Go: the first live\n"
+            "#   mage casts at him from spot pull. While the gate is shut nobody attacks, heals or walks to the other side. Live damage\n"
+            "#   dealers pause on live adds held by a tank while gothhold <n> ghosts live (0 = off). Gothik down: the first tank of his\n"
+            "#   side taunts him after each teleport, its damage dealers wait for that (at most gothdpswait <s>). Kill order: gothlive\n"
+            "#   <first> (rider, dk, trainee), gothdead <first> (trainee, rider, dk, horse); Gothik first on his side. Gate open: casters\n"
+            "#   Gothik then live adds, melee + hunters the ghosts first. [Gothik] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -12017,6 +12080,19 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         if (!ex.grobb && !ex.anub)
             file << "naturepot " << heiganPots[ex.grobbPot < 3 ? ex.grobbPot : 2] << '\n';
     }
+    if (ex.gothik)
+    {
+        static char const* const live[] = { "rider", "dk", "trainee" };
+        static char const* const dead[] = { "trainee", "rider", "dk", "horse" };
+        file << "gothik\n";
+        file << "gothdeadtanks " << uint32(ex.gothDeadTanks) << '\n';
+        file << "gothdeadheal " << uint32(ex.gothDeadHeal) << '\n';
+        file << "gothhunters " << (ex.gothHuntersDead ? "dead" : "live") << '\n';
+        file << "gothhold " << uint32(ex.gothHold) << '\n';
+        file << "gothlive " << live[ex.gothLiveFirst < 3 ? ex.gothLiveFirst : 0] << '\n';
+        file << "gothdead " << dead[ex.gothDeadFirst < 4 ? ex.gothDeadFirst : 0] << '\n';
+        file << "gothdpswait " << uint32(ex.gothDpsWait) << '\n';
+    }
     if (ex.grobb)
     {
         static char const* const pots[] = { "off", "pull", "cd" };
@@ -12321,6 +12397,8 @@ Unit* PartyBotAI::GetKillOrderTarget(char const*& reason) const
             if (entry.first == group)
                 order = entry.second;
     }
+    // 47 Gothik: the plan's own order per group and gate state (panel: live first / dead first).
+    GetGothikKillOrder(order);
     // 35 Kel'Thuzad after phase 1 (leftover adds; phase 1 uses GetKtP1Target): mages soldiers (16427) first; hunters + warlocks soul
     // weavers (16429) first. Each falls back to the other kind, abominations last.
     if (m_role == ROLE_RANGE_DPS && m_planCache.kt)
@@ -12656,7 +12734,7 @@ PartyBotPlanSwitches PartyBotAI::GetPlanSwitches(ObjectGuid leaderGuid)
 void PartyBotAI::SetPlanSwitches(ObjectGuid leaderGuid, PartyBotPlanSwitches const& switches)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
-    if (!switches.dpsPause && !switches.nuke && !switches.swapOff && !switches.ktGo) // 35: ktGo (Kel'Thuzad B-Go) too
+    if (!switches.dpsPause && !switches.nuke && !switches.swapOff && !switches.ktGo && !switches.gothGo) // 35: ktGo, 47: gothGo too
         s_planSwitches.erase(leaderGuid);
     else
         s_planSwitches[leaderGuid] = switches;
@@ -15147,7 +15225,10 @@ void PartyBotAI::GoToRoleSpot()
     // his aggro and step in like on the hidecast plans.
     bool const offTankStepIn = m_role == ROLE_TANK && name != "mt" &&
         (!stepExtras.hideCastSpells.empty() || stepExtras.phase2Entry || stepExtras.sapph);
-    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS;
+    // 47 Gothik (user test 13:28: "tanks doesnt move from their spot so mob that passes them rapes the raid"; Spectral Horses killed
+    // 5 dead-side healers): on this plan the tanks are free in a fight (they pick up loose adds; the walk guard keeps them off the
+    // other side of the shut gate).
+    m_homeHoldInFight = m_homeSpot && m_role != ROLE_MELEE_DPS && !(m_role == ROLE_TANK && stepExtras.gothik);
     m_roleSpotLeash = (m_role == ROLE_MELEE_DPS || offTankStepIn) && !m_homeSpot;
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Spot] %s: walks to spot %s%s (%.1f yd)%s", me->GetName(), name.c_str(), where.c_str(),
         me->GetDistance(x, y, z, SizeFactor::None), !m_homeSpot ? (m_roleSpotLeash ? ", melee leash" : "") :
@@ -15179,6 +15260,9 @@ std::string PartyBotAI::GetRoleSpotName() const
         // 38 Thaddius: wait / side / tank spots, the jump to his floor, land spots after phase 1.
         if (m_planCache.thadStalagg)
             return GetThadSpotName();
+        // 47 Gothik: its side's spot (the pull mage: spot pull after B-Go until he fights).
+        if (m_planCache.gothik && me->GetMapId() == 533)
+            return GetGothikSpotName();
         // 2026-11-18 14:5x (user, try 1: melee walked back to the raid spot between hits); 17:5x (user, try 5: "remove the leash
         // for drakes; sides only decide where bots stand, not what they kill"): in the fight melee have no spot in phase 1 (free on
         // any drake); before it they wait on their side's raid spot (15:0x user: "why are melee following me").
@@ -15504,6 +15588,8 @@ bool PartyBotAI::IsMeleeHealer() const
 // healers. Tanks, ranged, the other healers and players are the raid-side healers' job.
 bool PartyBotAI::IsHealTargetAllowed(Unit const* pTarget) const
 {
+    if (IsGothikOffSide(pTarget)) // 47 Gothik: never across the shut gate
+        return false;
     if (pTarget == me || !IsMeleeHealer())
         return true;
     Player const* pPlayer = pTarget->ToPlayer();
@@ -15530,6 +15616,9 @@ std::string PartyBotAI::GetPrepareSpotName() const
     // 42 Gluth (aggro 49 yd, no sight check): the same.
     if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
+    // 47 Gothik: Get in position = its side's spot (the dead side walks through the open gate before the pull).
+    if (IsGothikPlan())
+        return GetGothikSpotName();
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
         candidates.push_back("pre_" + GetNumberName()); // 28: own prepare spot by role number
@@ -15960,8 +16049,10 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
 // 25: a tank holding its home spot (corner) fights only enemies within PB_TANK_LEASH of the spot.
 bool PartyBotAI::IsOutsideTankArea(Unit const* pUnit) const
 {
+    // 47 Gothik (user test 13:29: the MT left Gothik 4x "more than 20 yd from its spot", he killed casters): no tank leash on this plan
+    // (the walk guard keeps tanks off the other side of the shut gate).
     return m_role == ROLE_TANK && m_homeSpot && m_holdPosition && pUnit->GetMapId() == m_holdMapId &&
-        pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH;
+        pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH && !IsGothikPlan();
 }
 
 // 25 (user 2026-11-15): a home spot is held only while nothing is to be fought (no target, no attack order, no
@@ -16593,6 +16684,8 @@ bool PartyBotAI::UpdateBossCurse()
     if (GetTwinsView(twinsView))
         pBoss = twinsView.pCaster;
     if (!pBoss || !pBoss->IsInCombat() || !pBoss->GetVictim() || !IsValidHostileTarget(pBoss))
+        return false;
+    if (IsGothikForbidden(pBoss)) // 47 Gothik: not on his balcony (immune), not across the shut gate
         return false;
     if (SpellAuraHolder const* pHolder = pBoss->GetSpellAuraHolder(pCurse->Id))
         if (pHolder->GetAuraDuration() > 4000)
@@ -41499,6 +41592,697 @@ std::vector<std::string> PartyBotAI::GetHeiganAssignText(Group* pGroup, ObjectGu
             gap < PB_HEIGAN_CLEAR_YD ? " UNSAFE (7 needed: further into the tunnel)" : "",
             FindSpot(spots, "tun1") ? (FindSpot(spots, "tun2") ? (FindSpot(spots, "tun3") ? "tun1-tun3" : "tun1-tun2") : "tun1") : "none (direct walk)");
         lines.push_back(text);
+    }
+    return lines;
+}
+
+// 47 Gothik the Harvester (plan line gothik; user picked 2026-11-29: guide split, kill on arrival + ghost hold, his side hits him; gear
+// GL4). Facts (boss_gothik.cpp, instance_naxxramas.cpp, DB 5875; NAXX_REST_CHECKLIST.md section 8): the combat gate 181170 (y -3360.78)
+// splits the room: live side y <= gate (the entrance side), dead side beyond. The gate is open before the pull and shuts at his aggro
+// (zone combat, Immune All on the balcony 18 yd up). Speech 4 x 5 s: fewer than 10 alive players on a side (within 100 yd of the gate)
+// = he resets. Live adds 16124/16125/16126 (waves 24-224 s) threat only the live side; each dead one comes back as a ghost (16127/16148/
+// 16150 + horse 16149, immune to all magic) on the dead side. He lands at 274 s on the live side (2692 -3399), teleports sides 15 s later,
+// then every 15-20 s (threat reset, nearest +300); the gate opens below 30%, at his 4th side teleport, with a side empty or at his death.
+#define PB_GOTH_MAP 533
+#define PB_GOTH_ENTRY 16060
+#define PB_GOTH_GATE 181170
+#define PB_GOTH_GATE_X 2692.07f
+#define PB_GOTH_GATE_Y -3360.78f
+#define PB_GOTH_GATE_Z 267.5f
+#define PB_GOTH_HOME_X 2642.14f
+#define PB_GOTH_HOME_Y -3386.96f
+#define PB_GOTH_HOME_Z 285.49f
+#define PB_GOTH_IMMUNE 29230
+#define PB_GOTH_SEARCH 200.0f
+#define PB_GOTH_TICK_MS 500
+#define PB_GOTH_ROOM_YD 100.0f   // the script counts only players within 100 yd of the gate
+#define PB_GOTH_SIDE_MIN 10      // the script resets him with fewer alive players on a side at a speech tick
+
+static uint32 const s_gothLive[3] = { 16126, 16125, 16124 };          // rider, deathknight, trainee (guide order)
+static uint32 const s_gothDead[4] = { 16127, 16150, 16148, 16149 };   // trainee, rider, deathknight, horse (guide order)
+static char const* const s_gothSideName[2] = { "live", "dead" };
+
+static int8 GetGothSideAt(float y) { return y <= PB_GOTH_GATE_Y ? 0 : 1; }
+static bool IsGothLiveAdd(uint32 entry) { return entry == 16124 || entry == 16125 || entry == 16126; }
+static bool IsGothGhost(uint32 entry) { return entry == 16127 || entry == 16148 || entry == 16149 || entry == 16150; }
+
+struct PartyBotGothikState
+{
+    ObjectGuid bossGuid, gateGuid;
+    uint32 tickMs = 0, fightStartMs = 0;
+    bool gateClosed = false, gateSeen = false;
+    uint32 gateClosedMs = 0, gateOpenMs = 0;
+    std::string gateReason;
+    bool landed = false;
+    uint32 landedMs = 0;
+    int8 bossSide = -1;
+    uint32 bossSideMs = 0, teleports = 0;
+    uint32 ghosts = 0, liveAdds = 0, maxGhosts = 0, liveSeen = 0, ghostSeen = 0;
+    std::set<ObjectGuid> seen;
+    bool hold = false;
+    uint32 holdStartMs = 0, holdTotalMs = 0, holds = 0;
+    uint8 speechLogged = 0;
+    uint32 wrongSide = 0;
+};
+static std::mutex s_gothMutex;
+static std::map<uint32, PartyBotGothikState> s_goth; // by instance id
+
+struct PartyBotGothikView
+{
+    bool fighting = false, gateClosed = false, landed = false, hold = false;
+    int8 bossSide = -1;
+    uint32 bossSideMs = 0, ghosts = 0, fightStartMs = 0, teleports = 0;
+};
+
+static PartyBotGothikView GetGothikView(Player const* pMe)
+{
+    PartyBotGothikView v;
+    std::lock_guard<std::mutex> lock(s_gothMutex);
+    auto const itr = s_goth.find(pMe->GetInstanceId());
+    if (itr == s_goth.end() || !itr->second.fightStartMs)
+        return v;
+    PartyBotGothikState const& st = itr->second;
+    v.fighting = true;
+    v.gateClosed = st.gateClosed;
+    v.landed = st.landed;
+    v.hold = st.hold;
+    v.bossSide = st.bossSide;
+    v.bossSideMs = st.bossSideMs;
+    v.ghosts = st.ghosts;
+    v.fightStartMs = st.fightStartMs;
+    v.teleports = st.teleports;
+    return v;
+}
+
+// Alive players (bots and you) per side the way the script counts them: not feigning, within 100 yd of the gate, not on the gate line.
+static void CountGothSides(Map* pMap, uint32& live, uint32& dead)
+{
+    live = dead = 0;
+    for (auto const& ref : pMap->GetPlayers())
+    {
+        Player const* p = ref.getSource();
+        if (!p || !p->IsAlive() || p->IsFeigningDeathSuccessfully())
+            continue;
+        if (p->GetDistance(PB_GOTH_GATE_X, PB_GOTH_GATE_Y, PB_GOTH_GATE_Z, SizeFactor::None) > PB_GOTH_ROOM_YD || std::fabs(p->GetPositionY() - PB_GOTH_GATE_Y) < 0.5f)
+            continue;
+        ++(GetGothSideAt(p->GetPositionY()) ? dead : live);
+    }
+}
+
+// The tank that takes Gothik on a side: the lowest tank slot alive standing on that side.
+static Player* GetGothSideTank(Group* pGroup, PartyBotTankSlotMap const& slots, int8 side)
+{
+    Player* pBest = nullptr;
+    uint8 bestSlot = 0;
+    if (pGroup)
+        for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+            if (Player* pMember = itr->getSource())
+            {
+                uint8 const slot = PartyBotAI::GetSlotOf(slots, pMember);
+                if (slot == PB_TANK_SLOT_NONE || !pMember->IsAlive() || GetGothSideAt(pMember->GetPositionY()) != side)
+                    continue;
+                if (!pBest || slot < bestSlot)
+                {
+                    pBest = pMember;
+                    bestSlot = slot;
+                }
+            }
+    return pBest;
+}
+
+// Raid-wide state + [Gothik] lines. Caller holds s_gothMutex.
+static void TickGothikState(Creature* pBoss, PartyBotGothikState& st, uint32 now, Player* pMe, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    Map* pMap = pMe->GetMap();
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        uint32 counts[2] = { 0, 0 }, wrong = 0;
+        std::string wrongNames;
+        for (auto const& bot : GetGrobbBots(pMe->GetGroup(), leaderGuid))
+        {
+            int8 const want = PartyBotAI::GetGothikAssignedSide(pMe->GetGroup(), leaderGuid, bot.first, ex);
+            int8 const at = GetGothSideAt(bot.first->GetPositionY());
+            ++counts[at];
+            if (want >= 0 && want != at)
+            {
+                ++wrong;
+                wrongNames += (wrongNames.empty() ? "" : ", ") + std::string(bot.first->GetName()) + " (wants " + s_gothSideName[want] + ")";
+            }
+        }
+        st.wrongSide = wrong;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] fight starts: bots live side %u, dead side %u; on the wrong side %u%s%s. Ghost hold %s, "
+            "dps wait after a teleport %u s", counts[0], counts[1], wrong, wrong ? ": " : "", wrongNames.c_str(),
+            ex.gothHold ? (std::to_string(ex.gothHold) + " ghosts").c_str() : "off", uint32(ex.gothDpsWait));
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+
+    // The combat gate (ready = shut).
+    GameObject* pGate = st.gateGuid.IsEmpty() ? nullptr : pMap->GetGameObject(st.gateGuid);
+    if (!pGate)
+        if ((pGate = pBoss->FindNearestGameObject(PB_GOTH_GATE, 150.0f)))
+            st.gateGuid = pGate->GetObjectGuid();
+    bool const closed = pGate && pGate->GetGoState() == GO_STATE_READY;
+    if (closed && !st.gateClosed)
+    {
+        st.gateClosed = true;
+        st.gateSeen = true;
+        st.gateClosedMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: combat gate SHUT", fightS);
+    }
+    else if (!closed && st.gateClosed)
+    {
+        st.gateClosed = false;
+        st.gateOpenMs = now;
+        uint32 live = 0, dead = 0;
+        CountGothSides(pMap, live, dead);
+        st.gateReason = !pBoss->IsAlive() ? "his death" : pBoss->GetHealthPercent() < 30.0f ? "below 30%" : st.teleports >= 4 ? "4th side teleport" :
+            (!live || !dead) ? "a side has nobody alive" : (live <= 1 || dead <= 1) ? "a side wiped (the script skips feigning players)" : "unknown";
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: combat gate OPEN (%s; Gothik %.0f%%, %u side teleports, alive live %u / dead %u): "
+            "casters Gothik + live adds, melee + hunters the ghosts", fightS, st.gateReason.c_str(), pBoss->GetHealthPercent(), st.teleports, live, dead);
+    }
+    else if (!pGate && !st.gateSeen && fightS == 2)
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: combat gate object %u NOT FOUND near him: side rules off", fightS, PB_GOTH_GATE);
+
+    // Speech ticks (5, 10, 15, 20 s): the script's side count (fewer than 10 = he resets).
+    if (st.speechLogged < 4 && fightS >= 5u * (st.speechLogged + 1u))
+    {
+        ++st.speechLogged;
+        uint32 live = 0, dead = 0;
+        CountGothSides(pMap, live, dead);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: speech check %u: alive live %u, dead %u%s", fightS, uint32(st.speechLogged), live, dead,
+            live < PB_GOTH_SIDE_MIN || dead < PB_GOTH_SIDE_MIN ? " - FEWER THAN 10: HE RESETS" : " (10 needed on each)");
+    }
+
+    // Landing and side teleports.
+    // On the floor only (test 13:29: Immune All ends before the teleport; the side was read on his balcony, "on nobody").
+    if (!st.landed && fightS > 20 && !pBoss->HasAura(PB_GOTH_IMMUNE) && pBoss->GetPositionZ() < PB_GOTH_HOME_Z - 10.0f)
+    {
+        st.landed = true;
+        st.landedMs = now;
+        st.bossSide = GetGothSideAt(pBoss->GetPositionY());
+        st.bossSideMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: landed on the %s side (%.1f %.1f), on %s; ghosts %u, live adds %u", fightS,
+            s_gothSideName[st.bossSide], pBoss->GetPositionX(), pBoss->GetPositionY(),
+            pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody", st.ghosts, st.liveAdds);
+    }
+    else if (st.landed && pBoss->IsAlive())
+    {
+        int8 const side = GetGothSideAt(pBoss->GetPositionY());
+        if (side != st.bossSide)
+        {
+            st.bossSide = side;
+            st.bossSideMs = now;
+            ++st.teleports;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: side teleport %u to the %s side (%.0f%%, gate %s)", fightS, st.teleports,
+                s_gothSideName[side], pBoss->GetHealthPercent(), st.gateClosed ? "shut" : "open");
+        }
+    }
+
+    // Adds: alive counts, new ones (waves / ghosts).
+    uint32 ghosts = 0, liveAdds = 0, newLive = 0, newGhosts = 0;
+    std::map<std::string, uint32> newNames;
+    for (uint32 entry : { 16124u, 16125u, 16126u, 16127u, 16148u, 16149u, 16150u })
+    {
+        std::list<Creature*> found;
+        pBoss->GetCreatureListWithEntryInGrid(found, entry, PB_GOTH_SEARCH);
+        for (Creature* pAdd : found)
+        {
+            if (!pAdd->IsAlive())
+                continue;
+            bool const ghost = IsGothGhost(entry);
+            ++(ghost ? ghosts : liveAdds);
+            if (st.seen.insert(pAdd->GetObjectGuid()).second)
+            {
+                ++(ghost ? newGhosts : newLive);
+                ++newNames[pAdd->GetName()];
+            }
+        }
+    }
+    st.liveSeen += newLive;
+    st.ghostSeen += newGhosts;
+    st.ghosts = ghosts;
+    st.liveAdds = liveAdds;
+    st.maxGhosts = std::max(st.maxGhosts, ghosts);
+    if (newLive)
+    {
+        std::string text;
+        for (auto const& entry : newNames)
+            text += (text.empty() ? "" : ", ") + entry.first + " " + std::to_string(entry.second);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: wave: %s; alive live adds %u, ghosts %u", fightS, text.c_str(), liveAdds, ghosts);
+    }
+
+    // Ghost hold (live damage dealers pause on live adds a tank holds).
+    bool const hold = ex.gothHold && st.gateClosed && ghosts >= ex.gothHold;
+    if (hold != st.hold)
+    {
+        st.hold = hold;
+        if (hold)
+        {
+            st.holdStartMs = now;
+            ++st.holds;
+        }
+        else if (st.holdStartMs)
+            st.holdTotalMs += WorldTimer::getMSTimeDiff(st.holdStartMs, now);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: ghost hold %s (%u ghosts alive, hold at %u; live adds %u)", fightS,
+            hold ? "ON: live damage dealers pause on adds a tank holds" : "off", ghosts, uint32(ex.gothHold), liveAdds);
+    }
+}
+
+bool PartyBotAI::IsGothikPlan() const
+{
+    if (me->GetMapId() != PB_GOTH_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.gothik;
+}
+
+int8 PartyBotAI::GetGothikAssignedSide(Group* pGroup, ObjectGuid leaderGuid, Player const* pMember, PartyBotPlanExtras const& ex)
+{
+    if (!pGroup || !pMember)
+        return -1;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    PartyBotAI const* pMine = nullptr;
+    for (auto const& bot : bots)
+        if (bot.first == pMember)
+            pMine = bot.second;
+    if (!pMine)
+        return -1;
+    PartyBotTankSlotMap const& slots = pMine->GetTankSlots();
+    uint8 const slot = GetSlotOf(slots, pMember);
+    if (slot != PB_TANK_SLOT_NONE)
+        return slot >= PB_TANK_SLOT_OT1 && slot < PB_TANK_SLOT_OT1 + ex.gothDeadTanks ? 1 : 0;
+    switch (pMine->GetRole())
+    {
+        case ROLE_MELEE_DPS: return 1;
+        case ROLE_RANGE_DPS: return pMember->GetClass() == CLASS_HUNTER && ex.gothHuntersDead ? 1 : 0;
+        case ROLE_HEALER: break;
+        default: return 0;
+    }
+    // Healers: the first gothdeadheal of shamans (Chain Heal), druids, priests, paladins, by class number.
+    auto const order = [](uint8 cls) { return cls == CLASS_SHAMAN ? 0 : cls == CLASS_DRUID ? 1 : cls == CLASS_PRIEST ? 2 : 3; };
+    std::vector<std::tuple<int, uint32, uint32, Player const*>> healers;
+    for (auto const& bot : bots)
+        if (bot.second->GetRole() == ROLE_HEALER && GetSlotOf(slots, bot.first) == PB_TANK_SLOT_NONE)
+            healers.emplace_back(order(bot.first->GetClass()), bot.second->GetClassNumber(), bot.first->GetGUIDLow(), bot.first);
+    std::sort(healers.begin(), healers.end());
+    for (size_t i = 0; i < healers.size() && i < ex.gothDeadHeal; ++i)
+        if (std::get<3>(healers[i]) == pMember)
+            return 1;
+    return 0;
+}
+
+// The pull mage: the living mage with the lowest class number (mages are always on the live side).
+std::string PartyBotAI::GetGothikPullerName(Group* pGroup, ObjectGuid leaderGuid)
+{
+    Player const* pBest = nullptr;
+    uint32 bestNumber = 0;
+    for (auto const& bot : GetGrobbBots(pGroup, leaderGuid))
+        if (bot.first->GetClass() == CLASS_MAGE && bot.first->IsAlive() && (!pBest || bot.second->GetClassNumber() < bestNumber))
+        {
+            pBest = bot.first;
+            bestNumber = bot.second->GetClassNumber();
+        }
+    return pBest ? pBest->GetName() : "";
+}
+
+std::string PartyBotAI::GetGothikSpotName() const
+{
+    if (!IsGothikPlan())
+        return "";
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotGothikView const v = GetGothikView(me);
+    // B-Go: the pull mage on spot pull until he fights.
+    if (!v.fighting && GetPlanSwitches(m_leaderGuid).gothGo && FindSpot(spots, "pull") &&
+        GetGothikPullerName(me->GetGroup(), m_leaderGuid) == me->GetName())
+        return "pull";
+    int8 side = m_gothSide >= 0 ? m_gothSide : GetGothikAssignedSide(me->GetGroup(), m_leaderGuid, me, m_planCache);
+    if (v.gateClosed)
+        side = GetGothSideAt(me->GetPositionY()); // nobody crosses the shut gate: the spot of the side it stands on
+    if (side < 0)
+        return "";
+    bool const front = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS;
+    std::string const name = side ? (front ? "sideb_tank" : "sideb") : (front ? "sidea_tank" : "sidea");
+    return FindSpot(spots, name.c_str()) ? name : "";
+}
+
+bool PartyBotAI::IsGothikOffSide(Unit const* pUnit) const
+{
+    if (!pUnit || pUnit == me || !IsGothikPlan())
+        return false;
+    PartyBotGothikView const v = GetGothikView(me);
+    return v.gateClosed && GetGothSideAt(pUnit->GetPositionY()) != GetGothSideAt(me->GetPositionY());
+}
+
+bool PartyBotAI::IsGothikForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || !IsGothikPlan())
+        return false;
+    uint32 const entry = pTarget->GetEntry();
+    if (entry == PB_GOTH_ENTRY && pTarget->HasAura(PB_GOTH_IMMUNE))
+        return true; // on his balcony: immune to everything
+    PartyBotGothikView const v = GetGothikView(me);
+    if (!v.fighting)
+        return false;
+    int8 const mySide = GetGothSideAt(me->GetPositionY());
+    if (v.gateClosed && GetGothSideAt(pTarget->GetPositionY()) != mySide)
+        return true; // the other side of the shut gate
+    bool const caster = (m_role == ROLE_RANGE_DPS && me->GetClass() != CLASS_HUNTER) || m_role == ROLE_HEALER;
+    if (caster && IsGothGhost(entry))
+        return true; // ghosts are immune to all magic
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Unit const* pVictim = pTarget->GetVictim();
+    bool const victimTank = pVictim && pVictim->IsAlive() && GetSlotOf(slots, pVictim) != PB_TANK_SLOT_NONE;
+    if (entry == PB_GOTH_ENTRY)
+    {
+        if (m_role == ROLE_TANK)
+        {
+            // Only his side's Gothik tank (and a tank he hits) takes him; the others keep the adds.
+            if (pVictim != me && victimTank)
+            {
+                Player const* pSideTank = GetGothSideTank(me->GetGroup(), slots, GetGothSideAt(pTarget->GetPositionY()));
+                if (pSideTank != me)
+                    return true;
+            }
+            return false;
+        }
+        // Gate open: melee + hunters kill the ghosts first.
+        if (!v.gateClosed && (m_role == ROLE_MELEE_DPS || me->GetClass() == CLASS_HUNTER) && v.ghosts)
+            return true;
+        // After his teleport his side's damage dealers wait until a tank has him (at most gothdpswait s).
+        if (v.gateClosed && v.landed && !victimTank &&
+            WorldTimer::getMSTimeDiff(v.bossSideMs, WorldTimer::getMSTime()) < uint32(m_planCache.gothDpsWait) * IN_MILLISECONDS)
+            return true;
+        return false;
+    }
+    // Ghost hold: live damage dealers pause on live adds a tank holds.
+    if (v.hold && IsGothLiveAdd(entry) && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && mySide == 0 && victimTank)
+        return true;
+    return false;
+}
+
+// Kill order (damage dealers): Gothik first on his side; casters then the live adds (gothlive first, guide order), never ghosts; melee +
+// hunters the ghosts of their side (gothdead first, guide order) then the live adds. Gate open: melee + hunters ghosts, Gothik, live adds.
+bool PartyBotAI::GetGothikKillOrder(std::vector<uint32>& order) const
+{
+    if (!IsGothikPlan())
+        return false;
+    PartyBotPlanExtras const& ex = m_planCache;
+    std::vector<uint32> live(s_gothLive, s_gothLive + 3), dead(s_gothDead, s_gothDead + 4);
+    if (ex.gothLiveFirst > 0 && ex.gothLiveFirst < 3)
+        std::rotate(live.begin(), live.begin() + ex.gothLiveFirst, live.begin() + ex.gothLiveFirst + 1);
+    if (ex.gothDeadFirst > 0 && ex.gothDeadFirst < 4)
+        std::rotate(dead.begin(), dead.begin() + ex.gothDeadFirst, dead.begin() + ex.gothDeadFirst + 1);
+    order.clear();
+    bool const physical = m_role == ROLE_MELEE_DPS || me->GetClass() == CLASS_HUNTER;
+    PartyBotGothikView const v = GetGothikView(me);
+    if (!physical)
+    {
+        order.push_back(PB_GOTH_ENTRY);
+        order.insert(order.end(), live.begin(), live.end());
+        return true;
+    }
+    if (v.fighting && !v.gateClosed && v.landed)
+    {
+        order.insert(order.end(), dead.begin(), dead.end());
+        order.push_back(PB_GOTH_ENTRY);
+        order.insert(order.end(), live.begin(), live.end());
+        return true;
+    }
+    order.push_back(PB_GOTH_ENTRY);
+    if (GetGothSideAt(me->GetPositionY()) == 1)
+    {
+        order.insert(order.end(), dead.begin(), dead.end());
+        order.insert(order.end(), live.begin(), live.end());
+    }
+    else
+    {
+        order.insert(order.end(), live.begin(), live.end());
+        order.insert(order.end(), dead.begin(), dead.end());
+    }
+    return true;
+}
+
+bool PartyBotAI::UpdateGothik()
+{
+    if (!IsGothikPlan())
+    {
+        m_gothSide = -1;
+        return false;
+    }
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_GOTH_ENTRY, PB_GOTH_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    uint32 const instanceId = me->GetInstanceId();
+
+    // Shared state: fight over (summary), tick.
+    {
+        std::lock_guard<std::mutex> lock(s_gothMutex);
+        auto const itr = s_goth.find(instanceId);
+        if (itr != s_goth.end())
+        {
+            Creature const* pOld = itr->second.bossGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(itr->second.bossGuid);
+            if (!pOld || !pOld->IsAlive() || !pOld->IsInCombat())
+            {
+                PartyBotGothikState const& st = itr->second;
+                if (st.fightStartMs)
+                {
+                    uint32 dead[2] = { 0, 0 }, all[2] = { 0, 0 };
+                    for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                    {
+                        int8 const side = GetGothikAssignedSide(me->GetGroup(), m_leaderGuid, bot.first, ex);
+                        uint8 const s = side == 1 ? 1 : 0;
+                        ++all[s];
+                        if (!bot.first->IsAlive())
+                            ++dead[s];
+                    }
+                    uint32 const holdMs = st.holdTotalMs + (st.hold && st.holdStartMs ? WorldTimer::getMSTimeDiff(st.holdStartMs, now) : 0);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] fight over after %u s: %s (%.1f%%). Landed %s, side teleports %u, gate opened %s (%s), "
+                        "live adds %u, ghosts %u (most alive at once %u), ghost holds %u (%u s), bots on the wrong side at the pull %u, dead bots live %u of %u, "
+                        "dead side %u of %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                        !pOld || !pOld->IsAlive() ? "GOTHIK IS DEAD" : "Gothik reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
+                        st.landed ? ("at +" + std::to_string(WorldTimer::getMSTimeDiff(st.fightStartMs, st.landedMs) / IN_MILLISECONDS) + " s").c_str() : "never",
+                        st.teleports, st.gateOpenMs ? ("at +" + std::to_string(WorldTimer::getMSTimeDiff(st.fightStartMs, st.gateOpenMs) / IN_MILLISECONDS) +
+                        " s").c_str() : "never", st.gateReason.empty() ? "-" : st.gateReason.c_str(), st.liveSeen, st.ghostSeen, st.maxGhosts, st.holds,
+                        holdMs / IN_MILLISECONDS, st.wrongSide, dead[0], all[0], dead[1], all[1]);
+                }
+                s_goth.erase(itr);
+            }
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotGothikState& st = s_goth[instanceId];
+            st.bossGuid = pBoss->GetObjectGuid();
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_GOTH_TICK_MS)
+            {
+                st.tickMs = now;
+                TickGothikState(pBoss, st, now, me, m_leaderGuid, ex);
+            }
+        }
+    }
+
+    bool const fighting = pBoss && pBoss->IsInCombat();
+    if (!fighting || m_gothSide < 0)
+        m_gothSide = GetGothikAssignedSide(me->GetGroup(), m_leaderGuid, me, ex);
+
+    // B-Go: the pull mage walks to spot pull and casts at him; his aggro ends the job.
+    PartyBotPlanSwitches switches = GetPlanSwitches(m_leaderGuid);
+    if (switches.gothGo && fighting)
+    {
+        switches.gothGo = false;
+        SetPlanSwitches(m_leaderGuid, switches);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] pulled (%s: he fights, gate shuts)", me->GetName());
+    }
+    else if (switches.gothGo && pBoss && me->IsAlive() && GetGothikPullerName(me->GetGroup(), m_leaderGuid) == me->GetName())
+    {
+        std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+        PartyBotSpot const* pPull = FindSpot(spots, "pull");
+        if (!pPull)
+            return false;
+        if (m_roleSpotName != "pull")
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] %s: pull mage walks to spot pull (%.1f yd)", me->GetName(),
+                me->GetDistance2d(pPull->x, pPull->y));
+            GoToRoleSpot();
+            return true;
+        }
+        // Still walking: the normal spot-hold walker moves it (user 13:19: returning true here blocked that walker, the mage never moved).
+        if (me->GetDistance2d(pPull->x, pPull->y) > 2.0f || !me->movespline->Finalized())
+            return false;
+        if (me->IsNonMeleeSpellCasted(false))
+            return true;
+        for (SpellEntry const* pSpell : { m_spells.mage.pFrostbolt, m_spells.mage.pFireball })
+            if (pSpell && CanTryToCastSpell(pBoss, pSpell) && DoCastSpell(pBoss, pSpell) == SPELL_CAST_OK)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] %s: casts %s at Gothik from spot pull (%.1f yd)", me->GetName(),
+                    pSpell->SpellName[0].c_str(), me->GetDistance(pBoss, SizeFactor::None));
+                return true;
+            }
+        if (!m_gothPullLogMs || WorldTimer::getMSTimeDiff(m_gothPullLogMs, now) > 5000)
+        {
+            m_gothPullLogMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] %s: cannot cast at Gothik from spot pull (%.1f yd, sight %s): move spot pull nearer "
+                "his balcony", me->GetName(), me->GetDistance(pBoss, SizeFactor::None), me->IsWithinLOSInMap(pBoss) ? "yes" : "no");
+        }
+        return true;
+    }
+
+    if (!fighting || !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    PartyBotGothikView const v = GetGothikView(me);
+    if (!v.fighting)
+        return false;
+    uint32 const fightS = WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS;
+    int8 const mySide = GetGothSideAt(me->GetPositionY());
+
+    // Nobody walks across the shut gate (chase, heal range, follow): stop and back to its own side's spot.
+    if (v.gateClosed && !me->movespline->Finalized())
+    {
+        auto const dest = me->movespline->FinalDestination();
+        if (GetGothSideAt(dest.y) != mySide)
+        {
+            me->StopMoving();
+            if (!m_gothGuardLogMs || WorldTimer::getMSTimeDiff(m_gothGuardLogMs, now) > 2000)
+            {
+                m_gothGuardLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: %s: walk across the shut gate stopped (to %.1f %.1f; target %s)", fightS,
+                    me->GetName(), dest.x, dest.y, me->GetVictim() ? GetLogName(me->GetVictim()).c_str() : "none");
+            }
+            GoToRoleSpot();
+            return true;
+        }
+    }
+
+    // Its spot changed (pull done, gate shut on the other side): walk there.
+    std::string const want = GetRoleSpotName();
+    if (!want.empty() && want != m_roleSpotName && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), want.c_str()))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: %s -> spot %s", fightS, me->GetName(), want.c_str());
+        GoToRoleSpot();
+        return m_roleSpotName == want;
+    }
+
+    // Gothik down, gate shut: the first tank of his side takes him after each teleport.
+    if (m_role == ROLE_TANK && v.landed && v.gateClosed && v.bossSide == mySide && pBoss->GetVictim() != me &&
+        GetGothSideTank(me->GetGroup(), GetTankSlots(), mySide) == me)
+    {
+        Unit* pVictim = pBoss->GetVictim();
+        if (!pVictim || GetSlotOf(GetTankSlots(), pVictim) == PB_TANK_SLOT_NONE)
+        {
+            for (SpellEntry const* pSpell : m_spellListTaunt)
+                if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pBoss, pSpell) && DoCastSpell(pBoss, pSpell) == SPELL_CAST_OK)
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: %s taunts Gothik off %s (%u ms after he came to the %s side)", fightS,
+                        me->GetName(), pVictim ? pVictim->GetName() : "nobody", WorldTimer::getMSTimeDiff(v.bossSideMs, now), s_gothSideName[mySide]);
+                    return true;
+                }
+            if (me->GetVictim() != pBoss)
+            {
+                if (!m_gothTauntLogMs || WorldTimer::getMSTimeDiff(m_gothTauntLogMs, now) > 3000)
+                {
+                    m_gothTauntLogMs = now;
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Gothik] +%u s: %s walks to Gothik (%.1f yd, on %s, taunt not ready / out of reach)", fightS,
+                        me->GetName(), me->GetDistance(pBoss, SizeFactor::None), pVictim ? pVictim->GetName() : "nobody");
+                }
+                AttackStart(pBoss);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Show numbers / Check / Info view: who stands on which side, the pull mage, spot checks.
+std::vector<std::string> PartyBotAI::GetGothikAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::string> lines;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    if (bots.empty())
+    {
+        lines.push_back("no bots in the raid (Add Raid)");
+        return lines;
+    }
+    PartyBotTankSlotMap const& slots = bots.front().second->GetTankSlots();
+    for (int8 side = 0; side < 2; ++side)
+    {
+        std::string tanks, healers;
+        uint32 melee = 0, hunters = 0, casters = 0, total = 0;
+        for (auto const& bot : bots)
+        {
+            if (GetGothikAssignedSide(pGroup, leaderGuid, bot.first, ex) != side)
+                continue;
+            ++total;
+            uint8 const slot = GetSlotOf(slots, bot.first);
+            if (slot != PB_TANK_SLOT_NONE || bot.second->GetRole() == ROLE_TANK)
+                tanks += (tanks.empty() ? "" : ", ") + std::string(bot.first->GetName()) + (slot != PB_TANK_SLOT_NONE ? " " + GetTankSlotName(slot) : "");
+            else if (bot.second->GetRole() == ROLE_HEALER)
+                healers += (healers.empty() ? "" : ", ") + std::string(bot.first->GetName());
+            else if (bot.second->GetRole() == ROLE_MELEE_DPS)
+                ++melee;
+            else if (bot.first->GetClass() == CLASS_HUNTER)
+                ++hunters;
+            else
+                ++casters;
+        }
+        char text[1024];
+        snprintf(text, sizeof(text), "%s side (%s): %u bots%s - tanks %s; melee %u, hunters %u, casters %u; healers %s", side ? "Dead" : "Live",
+            side ? "sideb_tank / sideb" : "sidea_tank / sidea", total, total < PB_GOTH_SIDE_MIN + 1 ? " (TOO FEW: 10 alive needed at the speech)" : "",
+            tanks.empty() ? "NONE" : tanks.c_str(), melee, hunters, casters, healers.empty() ? "NONE" : healers.c_str());
+        lines.push_back(text);
+    }
+    std::string const puller = GetGothikPullerName(pGroup, leaderGuid);
+    std::vector<PartyBotSpot> const spots = GetSpots(leaderGuid, PB_GOTH_MAP);
+    {
+        char text[512];
+        PartyBotSpot const* pPull = FindSpot(spots, "pull");
+        if (pPull)
+        {
+            float const d = std::sqrt((pPull->x - PB_GOTH_HOME_X) * (pPull->x - PB_GOTH_HOME_X) + (pPull->y - PB_GOTH_HOME_Y) * (pPull->y - PB_GOTH_HOME_Y) +
+                (pPull->z - PB_GOTH_HOME_Z) * (pPull->z - PB_GOTH_HOME_Z));
+            snprintf(text, sizeof(text), "Pull: %s casts from spot pull, %.1f yd from Gothik's balcony spot%s", puller.empty() ? "NO LIVING MAGE" : puller.c_str(), d,
+                d > 35.0f ? " - TOO FAR (Fireball 35, Frostbolt 30)" : d > 30.0f ? " (Fireball only: Frostbolt 30)" : "");
+        }
+        else
+            snprintf(text, sizeof(text), "Pull: %s casts from spot pull - spot pull NOT SAVED", puller.empty() ? "NO LIVING MAGE" : puller.c_str());
+        lines.push_back(text);
+    }
+    for (char const* name : { "sidea_tank", "sidea", "sideb_tank", "sideb", "pull" })
+    {
+        PartyBotSpot const* pSpot = FindSpot(spots, name);
+        char text[256];
+        if (!pSpot)
+        {
+            snprintf(text, sizeof(text), "spot %s: not saved", name);
+            lines.push_back(text);
+            continue;
+        }
+        int8 const want = std::string(name).compare(0, 5, "sideb") == 0 ? 1 : 0;
+        float const gap = pSpot->y - PB_GOTH_GATE_Y;
+        float const room = std::sqrt((pSpot->x - PB_GOTH_GATE_X) * (pSpot->x - PB_GOTH_GATE_X) + gap * gap + (pSpot->z - PB_GOTH_GATE_Z) * (pSpot->z - PB_GOTH_GATE_Z));
+        snprintf(text, sizeof(text), "spot %s: %s side, %.0f yd from the gate line, %.0f yd from the gate%s%s", name, s_gothSideName[GetGothSideAt(pSpot->y)],
+            std::fabs(gap), room, GetGothSideAt(pSpot->y) != want ? " - WRONG SIDE" : std::fabs(gap) < 3.0f ? " - TOO NEAR THE GATE LINE" : "",
+            room > PB_GOTH_ROOM_YD ? " - OVER 100 YD: NOT COUNTED (he resets)" : "");
+        lines.push_back(text);
+    }
+    static char const* const liveNames[] = { "Rider", "Deathknight", "Trainee" };
+    static char const* const deadNames[] = { "Trainee", "Rider", "Deathknight", "Horse" };
+    char text[256];
+    snprintf(text, sizeof(text), "Ghost hold %s; live first %s, dead first %s; damage dealers wait %u s for his tank after a teleport",
+        ex.gothHold ? ("at " + std::to_string(ex.gothHold) + " ghosts").c_str() : "off", liveNames[ex.gothLiveFirst < 3 ? ex.gothLiveFirst : 0],
+        deadNames[ex.gothDeadFirst < 4 ? ex.gothDeadFirst : 0], uint32(ex.gothDpsWait));
+    lines.push_back(text);
+    {
+        std::lock_guard<std::mutex> lock(s_gothMutex);
+        auto const itr = s_goth.find(bots.front().first->GetInstanceId());
+        if (itr != s_goth.end() && itr->second.fightStartMs)
+        {
+            PartyBotGothikState const& st = itr->second;
+            snprintf(text, sizeof(text), "Now: gate %s, Gothik %s, side teleports %u, live adds %u, ghosts %u, ghost hold %s", st.gateClosed ? "shut" : "open",
+                st.landed ? (std::string("on the ") + s_gothSideName[st.bossSide < 0 ? 0 : st.bossSide] + " side").c_str() : "on his balcony", st.teleports,
+                st.liveAdds, st.ghosts, st.hold ? "ON" : "off");
+            lines.push_back(text);
+        }
     }
     return lines;
 }

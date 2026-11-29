@@ -404,6 +404,16 @@ struct PartyBotPlanExtras
     uint8 heiganP1 = 0;                   // "heiganp1 melee|all": phase 1 dancers: tanks + melee (casters on spot plat) / everyone
     uint8 heiganReturn = 0;               // "heiganreturn mouth|platform": teleported: tunnel mouth, step in after a tick (platform: via plat)
     uint8 heiganGapYd = 30;               // "heigangap <yd>": phase 1: the MT keeps him this far (3D centre) from spot plat (Mana Burn 28)
+    // 47 Gothik the Harvester (plan line gothik; user picked 2026-11-29: guide split, kill + ghost hold, his side hits him; every value
+    // a panel control):
+    bool gothik = false;                  // "gothik": live / dead side split by the combat gate, side rules, pull, ghost hold, [Gothik] log
+    uint8 gothDeadTanks = 2;              // "gothdeadtanks <n>": tanks on the dead side (OT1..OTn; the MT and the rest live) (1-3)
+    uint8 gothDeadHeal = 5;               // "gothdeadheal <n>": healers on the dead side (shamans, druids, priests in this order) (2-8)
+    bool gothHuntersDead = true;          // "gothhunters dead|live": hunters on the dead side (physical damage on the ghosts)
+    uint8 gothHold = 6;                   // "gothhold <n>": live damage dealers pause on live adds held by a tank while n+ ghosts live (0 = off)
+    uint8 gothLiveFirst = 0;              // "gothlive rider|dk|trainee": live kill order starts with this add (then the guide order)
+    uint8 gothDeadFirst = 0;              // "gothdead trainee|rider|dk|horse": dead kill order starts with this ghost (then the guide order)
+    uint8 gothDpsWait = 3;                // "gothdpswait <s>": after his teleport his side's damage dealers wait until a tank has him (at most s)
     uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -481,6 +491,7 @@ struct PartyBotPlanSwitches
     bool nuke = false;                    // damage dealers ignore the threat cap and the hide spots
     bool swapOff = false;                 // tank rotation (profile tankswap) off
     bool ktGo = false;                    // 35 Kel'Thuzad: B-Go pressed: the MT steps into the start trigger
+    bool gothGo = false;                  // 47 Gothik: B-Go pressed: the pull mage walks to spot pull and casts at him
 };
 
 enum PartyBotSweepState : uint8 { PB_SWEEP_NONE, PB_SWEEP_RUNNING, PB_SWEEP_DONE, PB_SWEEP_INCOMPLETE };
@@ -1231,6 +1242,17 @@ public:
     std::string GetHeiganSpotName() const;               // its spot now ("" = the normal rules)
     bool IsHeiganCastBlocked(SpellEntry const* pSpellEntry) const; // a cast that would still run at its next section walk
     static std::vector<std::string> GetHeiganAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
+    // 47 Gothik the Harvester (plan line gothik): live / dead side split by the combat gate, nothing crosses the shut gate, B-Go pull by
+    // a live mage, ghost hold, his side's tank taunts him after each teleport, gate-open merge; [Gothik] log lines.
+    bool IsGothikPlan() const;
+    bool UpdateGothik();
+    std::string GetGothikSpotName() const;               // its side spot ("" = the normal rules)
+    bool IsGothikForbidden(Unit const* pTarget) const;   // other side while the gate is shut, immune Gothik, pace hold, ghosts for casters
+    bool IsGothikOffSide(Unit const* pUnit) const;       // gate shut and the unit stands on the other side of it
+    bool GetGothikKillOrder(std::vector<uint32>& order) const; // the plan's order for this bot (false = not this plan)
+    static int8 GetGothikAssignedSide(Group* pGroup, ObjectGuid leaderGuid, Player const* pMember, PartyBotPlanExtras const& ex); // 0 live, 1 dead
+    static std::string GetGothikPullerName(Group* pGroup, ObjectGuid leaderGuid);
+    static std::vector<std::string> GetGothikAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1578,6 +1600,11 @@ public:
     uint32 m_heiganPortTick = 0;                  // the tick number when it reached the mouth / plat (it steps on after the next one)
     uint32 m_heiganStepTick = 0;                  // MT: the tick number of its last step (once per section)
     uint32 m_heiganGuardTick = 0;                 // pre-tick step back: logged for this tick number
+    // 47 Gothik
+    int8 m_gothSide = -1;                         // assigned side (0 live, 1 dead), fixed while he fights
+    uint32 m_gothPullLogMs = 0;                   // pull mage: last "cannot cast" line
+    uint32 m_gothGuardLogMs = 0;                  // last "stopped a walk across the gate" line
+    uint32 m_gothTauntLogMs = 0;                  // last taunt attempt line
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
