@@ -6598,6 +6598,12 @@ bool Unit::CanDetectStealthOf(Unit const* target, float distance, bool* alert) c
     if (HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_PENDING_STUNNED))
         return false;
 
+    // Playerbot 20a (user 2026-11-13, restored by the user 2026-11-29 after the 11-16 removal broke the Broodlord trap sweep): NPCs never
+    // detect a stealthed rogue bot, not even on contact. Bot rogues cannot sneak around wandering mobs like a player would.
+    if (!IsCharmerOrOwnerPlayerOrPlayerItself() && target->IsPlayer() && target->GetClass() == CLASS_ROGUE &&
+        static_cast<Player const*>(target)->IsBot())
+        return false;
+
     if (distance < 1.5f) // collision
         return true;
 
