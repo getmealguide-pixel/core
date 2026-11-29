@@ -39869,9 +39869,26 @@ bool PartyBotAI::UpdateAnub()
     bool const packHunter = me->GetClass() == CLASS_HUNTER && ex.anubPackYd && mtIsTank && GetAnubPackHunter(pMt) == me;
     if (gather && !swarmPhase && !packHunter && (gatherTank || m_role != ROLE_TANK))
     {
+        // User test 10:26 ("scarabs spawn during guards and they do not even aoe until guard is dead"; the hall centre is 13 yd from
+        // the guard spots: mages held Arcane Explosion 13 s for guard 2 within 12 yd, a shout there pulled the enraged guard into the
+        // stack and it killed a warlock): the gather point is the middle of the saved half moon (24-27 yd from the guard spots, 27
+        // from him); no half moon saved: the hall centre.
+        float cx = PB_ANUB_HALL_X, cy = PB_ANUB_HALL_Y;
+        if (PartyBotSpot const* pCamp = FindSpot(spots, "ranged"))
+            if (!pCamp->points.empty())
+            {
+                cx = cy = 0.0f;
+                for (PartyBotSpotPoint const& point : pCamp->points)
+                {
+                    cx += point.x;
+                    cy += point.y;
+                }
+                cx /= float(pCamp->points.size());
+                cy /= float(pCamp->points.size());
+            }
         float const a = float(me->GetGUIDLow() % 12) * 30.0f * M_PI_F / 180.0f;
         float const r = gatherTank ? 0.0f : 2.0f + float(me->GetGUIDLow() % 3) * 1.5f;
-        float const gx = PB_ANUB_HALL_X + r * std::cos(a), gy = PB_ANUB_HALL_Y + r * std::sin(a);
+        float const gx = cx + r * std::cos(a), gy = cy + r * std::sin(a);
         float gz = me->GetMap()->GetHeight(gx, gy, me->GetPositionZ() + 3.0f);
         if (gz <= INVALID_HEIGHT)
             gz = me->GetPositionZ();
@@ -39908,7 +39925,9 @@ bool PartyBotAI::UpdateAnub()
             auto const itr = s_anub.find(pBoss->GetObjectGuid());
             shoutTurn = itr != s_anub.end() && (!itr->second.lastShoutMs || WorldTimer::getMSTimeDiff(itr->second.lastShoutMs, now) >= PB_ANUB_SHOUT_GAP_MS);
         }
-        if (gatherTank && count >= PB_ANUB_GATHER_MIN && shoutTurn)
+        // never with a guard in the shout's reach (it taunts everything within 10 yd: test 10:26)
+        bool const guardNear = me->FindNearestCreature(PB_ANUB_GUARD, PB_ANUB_GATHER_YD + 2.0f, true) != nullptr;
+        if (gatherTank && count >= PB_ANUB_GATHER_MIN && shoutTurn && !guardNear)
             for (auto const& pSpell : m_spellListTaunt)
                 if (pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(me, pSpell) && DoCastSpell(me, pSpell) == SPELL_CAST_OK)
                 {
@@ -39957,7 +39976,8 @@ bool PartyBotAI::UpdateAnub()
         // User 2026-11-29 ("offtanks ready to pick up scarabs with 1 aoe taunt each in a rotation"; Challenging Shout 1161: 10 min
         // cooldown, blocked by the swarm's silence): a free tank with 3+ scarabs on non-tanks within 10 yd shouts, one tank per
         // PB_ANUB_SHOUT_GAP_MS (test 10:14: all 4 off-tanks shouted the first pack within 12 s, none left for the swarm's scarabs).
-        if (pRunner != me && !me->HasAuraType(SPELL_AURA_MOD_SILENCE))
+        if (pRunner != me && !me->HasAuraType(SPELL_AURA_MOD_SILENCE) &&
+            !me->FindNearestCreature(PB_ANUB_GUARD, PB_ANUB_GATHER_YD + 2.0f, true)) // a shout would pull a guard too (test 10:26)
         {
             std::list<Creature*> nearScarabs;
             me->GetCreatureListWithEntryInGrid(nearScarabs, PB_ANUB_SCARAB, PB_ANUB_GATHER_YD + 2.0f);
