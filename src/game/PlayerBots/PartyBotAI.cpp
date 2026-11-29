@@ -12775,10 +12775,10 @@ bool PartyBotAI::UpdateTranqShot()
             pHunter->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || !pHunter->IsSpellReady(pShot) ||
             pHunter->GetPower(POWER_MANA) < Spell::CalculatePowerCost(pShot, pHunter))
             return false;
-        SpellRangeEntry const* pRange = sSpellRangeStore.LookupEntry(pShot->rangeIndex);
-        float const dist = pHunter->GetDistance(pBoss);
         // 19:31 (one Tranquilizing Shot in a whole fight): the chosen hunter must really be able to cast it now.
-        return dist <= Spells::GetSpellMaxRange(pRange) && dist >= Spells::GetSpellMinRange(pRange) && pHunter->IsWithinLOSInMap(pBoss) &&
+        // 2026-11-29 (user: "hunters shoot but never tranq"; Multi-Shot hit Chromaggus at "42 yd"): range = the cast check below
+        // (edge distance, his big body counts), not the centre distance that refused every Frenzy.
+        return pHunter->IsWithinLOSInMap(pBoss) &&
             pAI->CanTryToCastSpell(pBoss, pShot) && !pHunter->HasGCD(pShot);
     };
     PartyBotAI const* pChosen = nullptr;
@@ -12822,7 +12822,7 @@ bool PartyBotAI::UpdateTranqShot()
                                 !pMember->IsWithinLOSInMap(pBoss) ? "no sight" : !pAI->CanTryToCastSpell(pBoss, pShot) ? "cast rules (range/state)" :
                                 "range";
                             char part[96];
-                            snprintf(part, sizeof(part), "%s%s %.0f yd: %s", reasons.empty() ? "" : "; ", pMember->GetName(), pMember->GetDistance(pBoss), why);
+                            snprintf(part, sizeof(part), "%s%s %.0f yd: %s", reasons.empty() ? "" : "; ", pMember->GetName(), pMember->GetCombatDistance(pBoss), why);
                             reasons += part;
                         }
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Tranq] NO HUNTER CAN SHOOT on %s's Frenzy: %s", GetLogName(pBoss).c_str(), reasons.c_str());
