@@ -1543,7 +1543,7 @@ public:
     uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
     ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
     // 45 Anub'Rekhan
-    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm middle, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard turn, 7 scarab gather, 8 Web pause
+    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm middle, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard turn, 6 guard to its spot, 7 scarab gather, 8 Web pause
     bool m_anubRunning = false;                   // ring run: moving (false = waiting, he is far enough behind)
     ObjectGuid m_anubPauseGuid;                   // Web pause: the guard it waits on
     float m_anubTx = 0.0f, m_anubTy = 0.0f, m_anubTz = 0.0f; // guard tank: the point it walks its guard to (guard faces away from the raid)

@@ -1930,6 +1930,21 @@ static void PausePartyBotsForPull(Group* pGroup, Player* pLeader, Player* pSkip,
                 // 2026-11-17 (Chromaggus lever plan): off-tanks stay where they wait (hidden) until he is on the MT on spot mt.
                 pAI->StartOffTankDelay(pBoss, !otHidden);
                 pAI->m_pullWaitUntilMtSpot = true;
+                // 45 Anub'Rekhan (user test 08:51: "off tanks are not moving right after the MT to grab the guards": they waited on
+                // pre_raid, 60+ yd from where the guards meet the MT): guard tanks 1 + 2 walk to spot pull with the MT at once (the
+                // guards run to him there; UpdateAnub taunts them in reach and walks them to the guard spots).
+                uint8 const anubJob = pAI->IsAnubPlan() ? pAI->GetAnubGuardJob() : 0;
+                if (anubJob == 1 || anubJob == 2)
+                {
+                    std::vector<PartyBotSpot> const anubSpots = PartyBotAI::GetSpots(pLeader->GetObjectGuid(), pMember->GetMapId());
+                    for (PartyBotSpot const& spot : anubSpots)
+                        if (spot.name == "pull")
+                        {
+                            pAI->OrderHoldSpot(pMember->GetMapId(), spot.x, spot.y, spot.z);
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] %s: guard tank %u walks to spot pull with the MT (%.0f yd)",
+                                pMember->GetName(), uint32(anubJob), pMember->GetDistance(spot.x, spot.y, spot.z, SizeFactor::None));
+                        }
+                }
                 continue;
             }
             pAI->StartOnSpotPullWait(); // own spot; melee on spot hidemelee (user 2026-11-17 12:3x)
