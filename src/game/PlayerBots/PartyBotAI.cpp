@@ -17723,7 +17723,8 @@ bool PartyBotAI::UpdateOffTankDelay()
         // 2026-11-29 Firemaw (user test 22:14:41: OT1's first Sunder 467 > MT 380 at +3 s, OT1 3 yd from him took him, Taunt
         // ping-pong, he never stood on spot boss): off-tanks start once the MT has 2000 threat (one Sunder cannot pass it) or 10 s.
         bool firemawMtAhead = true;
-        if (pBoss->GetEntry() == 11983 && WorldTimer::getMSTimeDiffToNow(m_otDelayStart) < 10000)
+        if ((pBoss->GetEntry() == 11983 || pBoss->GetEntry() == 14020 /* Chromaggus, same 23:09:03 OT3 276% at +0 s */) &&
+            WorldTimer::getMSTimeDiffToNow(m_otDelayStart) < 10000)
             if (Unit* pVictim = pBoss->GetVictim())
                 firemawMtAhead = pBoss->GetThreatManager().getThreat(pVictim) >= 2000.0f;
         if (pBoss->IsInCombat() && IsBossOnMtSpot(pBoss) && IsSapphMtAhead() && firemawMtAhead)
