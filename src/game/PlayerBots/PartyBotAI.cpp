@@ -17710,7 +17710,13 @@ bool PartyBotAI::UpdateOffTankDelay()
     else if (m_pullWaitUntilMtSpot)
     {
         // 2026-11-17 (plan line pull tank onspot): no timer, no threat lead; starts once the boss attacks the MT on spot mt.
-        if (pBoss->IsInCombat() && IsBossOnMtSpot(pBoss) && IsSapphMtAhead())
+        // 2026-11-29 Firemaw (user test 22:14:41: OT1's first Sunder 467 > MT 380 at +3 s, OT1 3 yd from him took him, Taunt
+        // ping-pong, he never stood on spot boss): off-tanks start once the MT has 2000 threat (one Sunder cannot pass it) or 10 s.
+        bool firemawMtAhead = true;
+        if (pBoss->GetEntry() == 11983 && WorldTimer::getMSTimeDiffToNow(m_otDelayStart) < 10000)
+            if (Unit* pVictim = pBoss->GetVictim())
+                firemawMtAhead = pBoss->GetThreatManager().getThreat(pVictim) >= 2000.0f;
+        if (pBoss->IsInCombat() && IsBossOnMtSpot(pBoss) && IsSapphMtAhead() && firemawMtAhead)
             end = IsSapphPlan() ? "boss on the MT on spot mt, the MT has his threat" : "boss on the MT on spot mt";
     }
     else if (m_otWalked && WorldTimer::getMSTimeDiffToNow(m_otDelayStart) > PB_OT_DELAY_TIMEOUT)
