@@ -4547,10 +4547,12 @@ static uint32 ClearPlanCreatures(Player* pLeader, PartyBotBossProfile const& pro
                 {
                     // 46 Heigan (user 2026-11-29 "trash keeps respawning, no way to prepare pull": the gauntlet bats / grubs come back
                     // after 30 s, maggots 60 s): on this plan a cleared creature stays dead 2 hours (this instance only).
-                    if (profile.extras.heigan)
+                    // 2026-11-29 Broodlord (test 21:55: the whelps, 30 s respawn, were back before Boss Go): same 2 hours.
+                    bool const longDead = profile.extras.heigan || profile.entry == 12017;
+                    if (longDead)
                         pCreature->SetRespawnDelay(7200);
                     pLeader->DealDamage(pCreature, pCreature->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
-                    if (profile.extras.heigan)
+                    if (longDead)
                         pCreature->SetRespawnTime(7200);
                     ++killed;
                 }

@@ -20312,6 +20312,25 @@ bool PartyBotAI::UpdateSpotPull()
             // 42 Gluth (user 22:5x: "I moved the pull spot back, I assumed you would make him run and pull the boss"; the MT stood 56 yd
             // from him for 40 s): he never patrols, so the MT walks straight at him until his 49 yd aggro takes it (pull detected
             // above), then brings him to spot mt.
+            // 2026-11-29 Broodlord (user test 21:56: the MT stood 70 s on spot pull 42.1 yd from him, gun "not in range"): he never
+            // moves (user 22:0x: "he walks up to him after all traps are gone, hits him, then walks back"): no gun, the MT walks up
+            // and hits him (his 40 yd sight aggro usually takes it on the way; pull detected above, then back to spot mt).
+            if (m_spotPullTank && pBoss->GetEntry() == 12017 && !pBoss->IsInCombat())
+            {
+                if (me->CanReachWithMeleeAutoAttack(pBoss))
+                {
+                    me->SetFacingToObject(pBoss);
+                    me->Attack(pBoss, true);
+                }
+                else if (!me->IsMoving())
+                {
+                    me->GetMotionMaster()->MovePoint(0, pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ(),
+                        PathMoveFlags(pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ()));
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: walks up to %s (%.1f yd) to hit him", me->GetName(),
+                        GetLogName(pBoss).c_str(), me->GetDistance(pBoss, SizeFactor::None));
+                }
+                return true;
+            }
             if (m_spotPullTank && IsGluthPlan() && !pBoss->IsInCombat())
             {
                 if (!me->IsMoving())
