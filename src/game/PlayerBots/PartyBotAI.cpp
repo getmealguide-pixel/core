@@ -5780,7 +5780,9 @@ bool PartyBotAI::UpdateConsumes()
     // 2026-11-29 Broodlord (21:20:18 + 21:33:47-49): using an item breaks stealth. A stealthed bot, a trap-sweep / camp rogue and a
     // rogue under the stealth order keep their queue until that job ends (21:33:49: rogue2 ate Grilled Squid at its device, became
     // visible within 40 yd of Broodlord, his script pulled the whole raid in the middle of the sweep).
-    if (me->HasAuraType(SPELL_AURA_MOD_STEALTH) || HasDeviceJob() || IsCamping() || m_stealthOrder)
+    // 2026-11-29 Firemaw (22:23:32-41: a Consumes on order the same second as Boss Go re-queued the pulling MT; it drank 4 elixirs and
+    // sat down to eat Grilled Squid on the pull spot while Firemaw walked by): a bot with a pull job never uses consumables.
+    if (me->HasAuraType(SPELL_AURA_MOD_STEALTH) || HasDeviceJob() || IsCamping() || m_stealthOrder || HasSpotPull())
         return false;
     uint32 const itemId = m_consumeQueue.front();
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
