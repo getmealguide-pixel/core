@@ -38694,6 +38694,7 @@ struct PartyBotAnubState
     bool gather = false;                  // scarab gather on: everyone but the MT / guard tanks in the middle, one tank shouts
     uint32 gatherStartMs = 0, gatherEndMs = 0, gathers = 0, shouts = 0;
     ObjectGuid scarabTank;                // the tank of this gather
+    bool kiteHold = false;                // swarm start .. he is held on his end again: nobody but his tank hits him (user 2026-11-29)
 };
 static std::mutex s_anubMutex;
 static std::map<ObjectGuid, PartyBotAnubState> s_anub;
@@ -38814,6 +38815,41 @@ static void GetAnubMiddleSlot(Map* pMap, Unit const* pBoss, Unit const* pBot, fl
     }
 }
 
+// User 2026-11-29 ("CENTER during kite and really help tank stay alive during kite"; test 09:04: healers in the middle point 40+ yd from
+// the running MT, it died unhealed): healers stand near the centre (<= 14 yd) on the MT's side: the dry point nearest the MT that is
+// PB_ANUB_NEAR_MT_BOSS+ from him, + 0-3 yd by guid so they do not stack on one spot. False: none (then the middle slot).
+static bool GetAnubHealerKitePoint(Map* pMap, Unit const* pBoss, Unit const* pMt, Unit const* pBot, float& x, float& y, float& z)
+{
+    float best = 1000.0f;
+    for (float r = 0.0f; r <= 14.1f; r += 3.5f)
+        for (int deg = 0; deg < 360; deg += 15)
+        {
+            float const a = deg * M_PI_F / 180.0f;
+            float const px = PB_ANUB_HALL_X + r * std::cos(a), py = PB_ANUB_HALL_Y + r * std::sin(a);
+            if (pBoss->GetDistance2d(px, py) < PB_ANUB_NEAR_MT_BOSS + 2.0f)
+                continue;
+            float const d = pMt->GetDistance2d(px, py);
+            if (d >= best)
+                continue;
+            float const pz = pMap->GetHeight(px, py, pBot->GetPositionZ() + 3.0f);
+            if (pz <= INVALID_HEIGHT || std::fabs(pz - pBot->GetPositionZ()) > 3.0f || IsAnubSlimeAt(pMap, px, py, pz))
+                continue;
+            best = d;
+            x = px; y = py; z = pz;
+        }
+    if (best >= 1000.0f)
+        return false;
+    float const a = float(pBot->GetGUIDLow() % 8) * 45.0f * M_PI_F / 180.0f;
+    float const r = float(pBot->GetGUIDLow() % 4);
+    float const ox = x + r * std::cos(a), oy = y + r * std::sin(a);
+    if (pBoss->GetDistance2d(ox, oy) >= PB_ANUB_NEAR_MT_BOSS)
+    {
+        x = ox;
+        y = oy;
+    }
+    return true;
+}
+
 // Guard tank place (user 2026-11-29 "offtanks take guard and have it face away from the raid"): 4 yd past its guard on the line from
 // the raid point (rx ry) through the guard (the guard turns to it, its Cleave front away from the raid). In the swarm
 // PB_ANUB_GUARD_SWARM_OUT out from the middle point, bearing away from him (OT1 +35, OT2 -35 deg). Dry floor, line of sight; else 3 yd
@@ -38889,6 +38925,15 @@ static bool IsAnubGuardHeld(Creature const* pGuard)
             return true;
     }
     return false;
+}
+
+// User 2026-11-29 ("dps nuke guard and not touch boss until he is stationary again"): from his swarm cast until his tank holds him on
+// his end again.
+static bool IsAnubKiteHold(Creature const* pBoss)
+{
+    std::lock_guard<std::mutex> lock(s_anubMutex);
+    auto const itr = s_anub.find(pBoss->GetObjectGuid());
+    return itr != s_anub.end() && itr->second.kiteHold;
 }
 
 bool PartyBotAI::IsAnubPlan() const
@@ -38986,7 +39031,7 @@ bool PartyBotAI::IsAnubForbidden(Unit const* pTarget) const
         return true; // scarab gather: melee kill the scarabs in the middle
     Creature const* pBoss = static_cast<Creature const*>(pTarget);
     Spell const* pCast = pBoss->GetCurrentSpell(CURRENT_GENERIC_SPELL);
-    return pBoss->HasAura(PB_ANUB_SWARM) || (pCast && pCast->m_spellInfo->Id == PB_ANUB_SWARM);
+    return pBoss->HasAura(PB_ANUB_SWARM) || (pCast && pCast->m_spellInfo->Id == PB_ANUB_SWARM) || IsAnubKiteHold(pBoss);
 }
 
 // Threat timer mode: he turned to a non-tank (taunt immune) -> damage dealers stop dpsstop s.
@@ -39046,6 +39091,7 @@ static void TickAnubState(Creature* pBoss, PartyBotAnubState& st, uint32 now, Pl
     bool const phase = casting || pBoss->HasAura(PB_ANUB_SWARM);
     if (phase && !st.swarmPhase)
     {
+        st.kiteHold = true;
         ++st.swarmSeq;
         ++st.swarms;
         st.swarmStartMs = now;
@@ -39065,6 +39111,12 @@ static void TickAnubState(Creature* pBoss, PartyBotAnubState& st, uint32 now, Pl
             GetAnubSideName(st.side), most.empty() ? "nobody" : most.c_str());
     }
     st.swarmPhase = phase;
+    // Kite hold fallback (his tank died on the way back, no end saved): ends 30 s after the swarm.
+    if (st.kiteHold && !phase && st.swarmEndMs && WorldTimer::getMSTimeDiff(st.swarmEndMs, now) >= 30000)
+    {
+        st.kiteHold = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: kite hold over (30 s after the swarm, he was not brought to his end)", fightS);
+    }
 
     // Try 10:38 (the side flipped at the run start, the runner died on the way, OT2 held him at end A while ranged / healers stood on
     // camp B 70 yd away): outside the swarm the side is the end he really stands nearer (spots mt / mtb). Only after the first swarm
@@ -39475,17 +39527,22 @@ bool PartyBotAI::UpdateAnub()
             moveTo(pUnit->GetPositionX(), pUnit->GetPositionY(), pUnit->GetPositionZ());
     };
 
-    // The swarm runner: the tank he hits; he on a non-tank (user test 08:51: at his swarm cast he turned to mage Xu for a moment, the MT
-    // took the middle walk, never ran the ring and brought him into the raid): the living MT-slot tank.
+    // The swarm runner: the living tank with the most threat on him. His swarm cast turns him to a random player for a moment (user test
+    // 08:51: mage Xu, the MT took the middle walk; test 09:18: off-tank Papo 48 yd away ran the ring, the MT stood and died), so never
+    // the target of that moment.
     Player* pRunner = nullptr;
-    if (pVictim && pVictim->IsPlayer() && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
-        pRunner = static_cast<Player*>(pVictim);
-    else
-        for (auto const& slot : GetTankSlots())
-            if (slot.second == PB_TANK_SLOT_MT)
-                if (Player* pSlotMt = ObjectAccessor::FindPlayer(slot.first))
-                    if (pSlotMt->IsAlive() && pSlotMt->IsInMap(me))
-                        pRunner = pSlotMt;
+    float runnerThreat = -1.0f;
+    for (auto const& slot : GetTankSlots())
+        if (Player* pTank = ObjectAccessor::FindPlayer(slot.first))
+            if (pTank->IsAlive() && pTank->IsInMap(me))
+            {
+                float const threat = pBoss->GetThreatManager().getThreat(pTank);
+                if (threat > runnerThreat)
+                {
+                    runnerThreat = threat;
+                    pRunner = pTank;
+                }
+            }
 
     // 1. The runner: at a new swarm (+anubkitedelay) run the ring until the swarm is over, then walk him to the nearer end.
     if (pRunner == me && m_role == ROLE_TANK)
@@ -39604,14 +39661,79 @@ bool PartyBotAI::UpdateAnub()
                         itr->second.side = toSide;
                 }
                 m_anubToEnd = true;
+                // User 2026-11-29 (raid in the centre during the kite, "half moon behind anub"): the walk back stays on the ring (never
+                // across the centre) the shorter way to the ring point nearest the end, then onto the end spot.
+                m_anubEndRing = false;
+                if (ring.size() >= 3)
+                {
+                    size_t const n = ring.size();
+                    size_t const endIdx = GetAnubNearestRingPoint(ring, pEnd->x, pEnd->y);
+                    size_t const here = GetAnubNearestRingPoint(ring, me->GetPositionX(), me->GetPositionY());
+                    if (here != endIdx)
+                    {
+                        size_t const fwd = (endIdx + n - here) % n, back = (here + n - endIdx) % n;
+                        m_anubDir = fwd <= back ? 1 : -1;
+                        m_anubEndIdx = uint8(endIdx);
+                        m_anubRouteIdx = uint8(here);
+                        m_anubEndRing = true;
+                        holdAt(ring[here].x, ring[here].y, ring[here].z);
+                        moveTo(ring[here].x, ring[here].y, ring[here].z);
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s walks him back on the ring %s -> %s (%u points), then onto the end",
+                            fightS, me->GetName(), ring[here].name.c_str(), ring[endIdx].name.c_str(), uint32(std::min(fwd, back)));
+                        return true;
+                    }
+                }
                 holdAt(pEnd->x, pEnd->y, pEnd->z);
                 moveTo(pEnd->x, pEnd->y, pEnd->z);
                 return true;
+            }
+            if (m_anubToEnd && m_anubEndRing)
+            {
+                size_t const n = ring.size();
+                if (n < 3)
+                    m_anubEndRing = false;
+                else if (me->GetDistance2d(m_holdX, m_holdY) <= PB_ANUB_POINT_REACHED)
+                {
+                    if (m_anubRouteIdx % n == m_anubEndIdx % n)
+                    {
+                        m_anubEndRing = false;
+                        PartyBotSpot const* pEnd = FindSpot(spots, side ? "mtb" : "mt");
+                        if (!pEnd)
+                            pEnd = FindSpot(spots, "mt");
+                        if (pEnd)
+                        {
+                            holdAt(pEnd->x, pEnd->y, pEnd->z);
+                            moveTo(pEnd->x, pEnd->y, pEnd->z);
+                        }
+                    }
+                    else
+                    {
+                        m_anubRouteIdx = uint8((m_anubRouteIdx + n + m_anubDir) % n);
+                        holdAt(ring[m_anubRouteIdx].x, ring[m_anubRouteIdx].y, ring[m_anubRouteIdx].z);
+                        moveTo(ring[m_anubRouteIdx].x, ring[m_anubRouteIdx].y, ring[m_anubRouteIdx].z);
+                    }
+                    return true;
+                }
+                else
+                {
+                    if (refresh)
+                        moveTo(m_holdX, m_holdY, m_holdZ);
+                    return true;
+                }
             }
             if (m_anubToEnd)
             {
                 if (me->GetDistance2d(m_holdX, m_holdY) <= PB_ANUB_POINT_REACHED)
                 {
+                    {
+                        std::lock_guard<std::mutex> lock(s_anubMutex);
+                        auto const itr = s_anub.find(pBoss->GetObjectGuid());
+                        if (itr != s_anub.end() && itr->second.kiteHold)
+                        {
+                            itr->second.kiteHold = false;
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: he stands on his end again: damage dealers may hit him", fightS);
+                        }
+                    }
                     m_anubWalk = 0;
                     m_anubToEnd = false;
                     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s holds him on end %s (%.1f s after his cast start)", fightS,
@@ -39957,6 +40079,18 @@ bool PartyBotAI::UpdateAnub()
             {
                 rx = pCamp->x;
                 ry = pCamp->y;
+                // the half moon (spread, user 2026-11-29): its middle
+                if (!pCamp->points.empty())
+                {
+                    rx = ry = 0.0f;
+                    for (PartyBotSpotPoint const& point : pCamp->points)
+                    {
+                        rx += point.x;
+                        ry += point.y;
+                    }
+                    rx /= float(pCamp->points.size());
+                    ry /= float(pCamp->points.size());
+                }
             }
             PartyBotSpot const* pOwn = swarmPhase ? nullptr : FindSpot(spots, GetRoleSpotName().c_str());
             if (pOwn && m_anubWalk != 5 && me->GetDistance2d(pOwn->x, pOwn->y) > (m_anubWalk == 6 ? PB_ANUB_POINT_REACHED : 10.0f))
@@ -40117,7 +40251,15 @@ bool PartyBotAI::UpdateAnub()
         // User 2026-11-29 ("raid in the middle so healers can reach and dps can reach with range"; wipe 23:16: healers chased the MT
         // into the slime and the swarm): everyone else stands round the middle point (hall centre shifted away from him, follows him).
         float x = 0.0f, y = 0.0f, z = 0.0f;
-        GetAnubMiddleSlot(me->GetMap(), pBoss, me, x, y, z);
+        // A healer keeps its kite point while it is still safe and in heal reach of the MT (it casts instead of walking every 2 s).
+        bool const healKite = swarmPhase && m_role == ROLE_HEALER && mtIsTank;
+        if (healKite && m_anubWalk == 1 && pBoss->GetDistance2d(m_holdX, m_holdY) >= PB_ANUB_NEAR_MT_BOSS &&
+            pMt->GetDistance2d(m_holdX, m_holdY) <= 37.0f)
+        {
+            x = m_holdX; y = m_holdY; z = m_holdZ;
+        }
+        else if (!(healKite && GetAnubHealerKitePoint(me->GetMap(), pBoss, pMt, me, x, y, z)))
+            GetAnubMiddleSlot(me->GetMap(), pBoss, me, x, y, z);
         if (m_anubWalk != 1)
         {
             m_anubWalk = 1;

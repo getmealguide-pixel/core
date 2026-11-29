@@ -8001,6 +8001,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // raid yet, the spread is saved at once as points for a full raid (40) around where you stand, nearest first.
             // 39 C'Thun (user 21:2x: "in room 1 save spot ... im gonna save 40 spots?!"): his spread spot is always saved at once around
             // where he stands (on the Eye), raid or not.
+            // 45 Anub'Rekhan (user 2026-11-29 "dps and healer half moon behind anub"): the half moon is always walked, raid or not (no
+            // raid yet: points for the plan's ranged + healers, 28 in raid_naxx, + 2).
+            if (!needed && planName == "anubrekhan")
+                needed = 30;
             if ((!needed && GetLeaderBots(pPlayer).empty()) || planName == "cthun")
             {
                 std::string skipped;

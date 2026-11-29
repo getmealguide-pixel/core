@@ -1551,6 +1551,8 @@ public:
     uint8 m_anubRouteIdx = 0;                     // ring run: index of the ring point it runs to
     int8 m_anubDir = 1;                           // ring run: +1 = k1 -> k8, -1 = k8 -> k1
     bool m_anubToEnd = false;                     // ring run: swarm over, walking him to the nearer end (mt / mtb)
+    bool m_anubEndRing = false;                   // walk back: still on the ring (never across the centre)
+    uint8 m_anubEndIdx = 0;                       // walk back: the ring point nearest the end
     uint32 m_anubMoveMs = 0;                      // last move order (refresh every 500 ms)
     bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
     uint32 m_anubSlimeMs = 0;                     // last slime step-out
