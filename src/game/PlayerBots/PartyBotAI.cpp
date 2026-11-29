@@ -17360,6 +17360,14 @@ bool PartyBotAI::UpdateThreatCap()
         if (patchHold)
             bossLoose = true;
     }
+    // 2026-11-29 Chromaggus (23:03: MT died, new tank Sab 2242 threat, every DPS 18-56k = 1150-2837% of him; 163 hold-backs, nobody
+    // attacked a 23% boss): at 4x the tank's threat no wait gives a tank the boss back, so the cap and the loose-boss hold end.
+    if (capOn && reference > 0.0f && pct >= 400.0f && !ktWipeHold && !patchHold && !gluthHold)
+    {
+        if (m_threatCapped)
+            EndThreatCap("4x the tank's threat: no tank can get him back, attacks");
+        return false;
+    }
     if (!m_threatCapped && ((capOn && pct >= stopPct) || bossLoose || gluthHold))
     {
         m_threatCapped = true;
