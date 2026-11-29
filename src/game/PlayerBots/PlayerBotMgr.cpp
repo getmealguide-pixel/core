@@ -4545,7 +4545,13 @@ static uint32 ClearPlanCreatures(Player* pLeader, PartyBotBossProfile const& pro
             for (Creature* pCreature : found)
                 if (pCreature->IsAlive() && pCreature->IsInMap(pLeader))
                 {
+                    // 46 Heigan (user 2026-11-29 "trash keeps respawning, no way to prepare pull": the gauntlet bats / grubs come back
+                    // after 30 s, maggots 60 s): on this plan a cleared creature stays dead 2 hours (this instance only).
+                    if (profile.extras.heigan)
+                        pCreature->SetRespawnDelay(7200);
                     pLeader->DealDamage(pCreature, pCreature->GetHealth(), nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+                    if (profile.extras.heigan)
+                        pCreature->SetRespawnTime(7200);
                     ++killed;
                 }
         }
@@ -8074,6 +8080,12 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             if (!second && FindSuggestPoint(mapId, planName, spotName, sx, sy, sz))
             {
                 s_suggestTeleported[leaderGuid] = planName + "/" + spotName;
+                // User 2026-11-29 ("save raid just throws me under the ground falling": the mapinfo height of a suggested point was a
+                // guess): you land on the floor under / over the point (within 10 yd), half a yard above it.
+                float const floorZ = pPlayer->GetMap()->GetHeight(sx, sy, sz + 5.0f);
+                if (floorZ > INVALID_HEIGHT + 1.0f && std::fabs(floorZ - sz) <= 10.0f)
+                    sz = floorZ;
+                sz += 0.5f;
                 pPlayer->NearTeleportTo(sx, sy, sz, pPlayer->GetOrientation());
                 PlanReply(pPlayer, label + ": you are on its marker. Press " + label + " again to save it here (or walk first, then press).");
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Planner] %s: %s -> teleported to its suggested point %.1f %.1f %.1f", pPlayer->GetName(),

@@ -2471,6 +2471,10 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // the add tanks keep their tank spots; GetThadSpotName owns every tank spot (the stunned Thaddius "attacking" a tank is no aggro).
     if (m_role == ROLE_TANK && IsThadPlan())
         keepMtSpot = true;
+    // 46 Heigan (user test 12:02: the tank he hit walked back to spot mt = section 1 every update, the other tanks took its section
+    // spot; tanks stood in erupting sections): the section spots belong to GetHeiganSpotName.
+    if (m_role == ROLE_TANK && IsHeiganPlan())
+        keepMtSpot = true;
     if (m_role == ROLE_TANK && m_holdPosition && !m_roleSpotName.empty() && m_roleSpotName != "mt" && !spotTanksOnSpot && !keepMtSpot)
         for (auto const pAttacker : me->GetAttackers())
             if (pAttacker->GetVictim() == me && IsBossTarget(pAttacker))
@@ -8195,6 +8199,14 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 45 Anub'Rekhan: him during the swarm (and on the way to spot swarm) for everyone but his target.
     if (IsAnubForbidden(pTarget))
         return true;
+    // 46 Heigan (user test 11:59 + 12:01: four tanks on him, he flipped between them): only the tank he hits and OT1 (backup) hit him.
+    if (pTarget && pTarget->GetTypeId() == TYPEID_UNIT && pTarget->GetEntry() == 15936 && m_role == ROLE_TANK && pTarget->GetVictim() != me &&
+        GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_OT1 && IsHeiganPlan())
+    {
+        Unit const* pVictim = pTarget->GetVictim();
+        if (pVictim && pVictim->IsAlive() && GetSlotOf(GetTankSlots(), pVictim) != PB_TANK_SLOT_NONE)
+            return true;
+    }
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -16836,14 +16848,17 @@ bool PartyBotAI::UpdateThreatCap()
             why = GetDpsStopReason(pBoss);
         // 45 Anub'Rekhan (user test 22:39: at +53 s melee warrior Yuy 34.2k > MT 30.7k, he turned to it; taunt immune, so a stop after
         // the turn is too late): damage dealers stop at PB_ANUB_THREAT_STOP of the tank he hits, attack again below PB_ANUB_THREAT_GO.
-        if (!why && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && pBoss->GetEntry() == 15956 && IsAnubPlan())
+        // 46 Heigan (user test 12:00:08: he turned to mage Xofeguv, ran to spot plat, Mana Burn killed the casters; taunt immune): the same.
+        if (!why && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && ((pBoss->GetEntry() == 15956 && IsAnubPlan()) ||
+            (pBoss->GetEntry() == 15936 && IsHeiganPlan())))
             if (Unit* pTank = pBoss->GetVictim())
                 if (pTank != me && GetSlotOf(GetTankSlots(), pTank) != PB_TANK_SLOT_NONE)
                 {
                     float const tankThreat = pBoss->GetThreatManager().getThreat(pTank);
                     float const mine = pBoss->GetThreatManager().getThreat(me);
                     if (tankThreat > 0.0f && mine >= tankThreat * (m_threatCapped ? 0.80f : 0.90f))
-                        why = "Anub'Rekhan: 90% of his tank's threat (taunt immune), again below 80%";
+                        why = pBoss->GetEntry() == 15936 ? "Heigan: 90% of his tank's threat (taunt immune), again below 80%" :
+                            "Anub'Rekhan: 90% of his tank's threat (taunt immune), again below 80%";
                 }
         if (!why)
         {
@@ -41380,6 +41395,16 @@ std::vector<std::string> PartyBotAI::GetHeiganAssignText(Group* pGroup, ObjectGu
         lines.push_back("Eruption checks: go to Heigan's room (Naxxramas) and press again");
         return lines;
     }
+    // User 2026-11-29 (fell under the floor on a suggested point): every saved spot must lie on a floor (map height within 2.5 yd).
+    std::string offFloor;
+    for (PartyBotSpot const& spot : spots)
+    {
+        float const h = pRef->GetMap()->GetHeight(spot.x, spot.y, spot.z + 5.0f);
+        if (h <= INVALID_HEIGHT + 1.0f || std::fabs(h - spot.z) > 2.5f)
+            offFloor += (offFloor.empty() ? "" : ", ") + spot.name;
+    }
+    if (!offFloor.empty())
+        lines.push_back("NOT ON A FLOOR (save again while standing there): " + offFloor);
     PartyBotHeiganPoints const pts = GetHeiganPoints(pRef);
     if (!pts.built)
     {
@@ -41397,6 +41422,10 @@ std::vector<std::string> PartyBotAI::GetHeiganAssignText(Group* pGroup, ObjectGu
         float const gap = GetHeiganEruptGap(pts, pSpot->x, pSpot->y, s, false, &nearSec);
         float const gapD = GetHeiganEruptGap(pts, pSpot->x, pSpot->y, s, true);
         float const fromPlat = std::hypot(pSpot->x - PB_HEIGAN_PLAT_X, pSpot->y - PB_HEIGAN_PLAT_Y);
+        // User test 12:02 (healers on plat: "cannot heal .. out of sight, 26 yd"): plat must see each section spot (eye height 2 yd).
+        bool const seen = !pPlat || pRef->GetMap()->isInLineOfSight(pPlat->x, pPlat->y, pPlat->z + 2.0f, pSpot->x, pSpot->y, pSpot->z + 2.0f);
+        if (!seen)
+            lines.push_back(std::string(s_heiganSectionSpot[s]) + ": NOT IN SIGHT FROM plat (healers cannot heal there): save plat or this spot elsewhere");
         snprintf(text, sizeof(text), "%s (section %u): %.1f yd from the nearest other eruption point (section %u)%s, dance %.1f%s, %.0f yd from "
             "his dance place%s%s", s_heiganSectionSpot[s], uint32(s), gap, uint32(nearSec), gap < PB_HEIGAN_CLEAR_YD ? " UNSAFE (7 needed)" : "",
             gapD, gapD < PB_HEIGAN_CLEAR_YD ? " UNSAFE" : "", fromPlat, fromPlat < 22.0f ? " IN HIS PLAGUE CLOUD (20)" : fromPlat > 38.0f ?
