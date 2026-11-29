@@ -6410,7 +6410,10 @@ void PartyBotAI::UpdateOutOfCombatAI()
 
     // 2026-11-17 (user Chromaggus: "felhunters Devour Magic"; plan line dispel): a warlock that knows Summon Felhunter brings
     // the felhunter (its demon is otherwise random), out of a fight.
-    if (me->GetClass() == CLASS_WARLOCK && me->HasSpell(PB_SPELL_SUMMON_FELHUNTER) && !GetBossExtras(m_leaderGuid).dispelOrder.empty())
+    // 2026-11-29 (user: "felhunters on Chromaggus do nothing, the imp's stamina buff is the buff"): not on Chromaggus (14020) any
+    // more; Imp below. Other dispel plans (Nefarian, Naxx kills) keep their felhunters.
+    if (me->GetClass() == CLASS_WARLOCK && me->HasSpell(PB_SPELL_SUMMON_FELHUNTER) && !GetBossExtras(m_leaderGuid).dispelOrder.empty() &&
+        !(me->GetMapId() == 469 && me->FindNearestCreature(14020, 150.0f, true)))
     {
         Pet* pPet = me->GetPet();
         if (pPet && pPet->GetEntry() != PB_NPC_FELHUNTER)
