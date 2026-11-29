@@ -191,6 +191,10 @@ static uint32 const PB_FIRST_AID_SPELLS[] = { 3273, 3274, 7924, 10846 };
 #define PB_SPELL_FROST_RES_TOTEM_1 8181     // 33: Frost Resistance Totem ranks (+30 / +45 / +60 frost resistance)
 #define PB_SPELL_FROST_RES_TOTEM_2 10478
 #define PB_SPELL_FROST_RES_TOTEM_3 10479
+#define PB_SPELL_FIRE_RES_TOTEM_1 8184      // Fire Resistance Totem ranks (+30 / +45 / +60 fire resistance; water totem)
+#define PB_SPELL_FIRE_RES_TOTEM_2 10537
+#define PB_SPELL_FIRE_RES_TOTEM_3 10538
+#define PB_VAEL_ENTRY 13020                 // Vaelastrasz the Corrupt
 #define PB_POTION_HEALTH_PCT 35.0f            // warrior/rogue/tank: healing potion when attacked below this
 #define PB_MANA_POTION_PCT 50.0f              // mana users: mana potion at or below this
 #define PB_BANDAGE_HEALTH_PCT 50.0f          // tank, melee, ranged: bandage below this
@@ -16749,6 +16753,20 @@ SpellEntry const* PartyBotAI::ChooseTotem(TotemSlot slot) const
     SpellEntry const* pWater = mana ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
     if (!pWater)
         pWater = m_spells.shaman.pManaSpringTotem ? m_spells.shaman.pManaSpringTotem : m_spells.shaman.pHealingStreamTotem;
+    // User 2026-11-29 ("Vael shamans use Mana Spring instead of Fire Resistance Totem"): on the Vaelastrasz plan, while the bot wears its
+    // fire resistance set (gear fr), its water totem is Fire Resistance Totem (+60 fire resistance for its party). Essence of the Red
+    // gives everyone 500 mana a second there, so Mana Spring adds nothing. Only this plan (Firemaw, also gear fr, is a killed boss).
+    if (m_gearSwapKind == PB_GEAR_SWAP_FR)
+    {
+        PartyBotBossProfile profile;
+        if (GetActiveBossProfile(m_leaderGuid, profile) && profile.entry == PB_VAEL_ENTRY)
+            for (uint32 spellId : { PB_SPELL_FIRE_RES_TOTEM_3, PB_SPELL_FIRE_RES_TOTEM_2, PB_SPELL_FIRE_RES_TOTEM_1 })
+                if (me->HasSpell(spellId))
+                {
+                    pWater = sSpellMgr.GetSpellEntry(spellId);
+                    break;
+                }
+    }
 
     // 33 (Sapphiron, user 2026-11-20): while the bot wears its frost resistance set (gear frostr) its fire totem is Frost Resistance
     // Totem (+60 frost resistance for its party; Gift of the Wild's +20 does not add to it). Otherwise no fire totem (20b).
