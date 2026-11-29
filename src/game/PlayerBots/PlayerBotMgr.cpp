@@ -6857,6 +6857,14 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         if (!ex.grobb && !ex.anub)
             PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~HEIGAN: Nature pot");
     }
+    // 48 Faerlina (every tunable value a panel control): own panel page (label prefix "FAERLINA: ").
+    if (ex.faer)
+    {
+        num("faermc", ex.faerMcPriest, 1, 5, "FAERLINA: MC priest number");
+        num("faerahead", ex.faerAheadS, 3, 20, "FAERLINA: MC s before Enrage");
+        PlanReply(pLeader, prefix + "faerembrace~choice~" + (ex.faerEmbraceNow ? "now" : "after") + "~after,now~~FAERLINA: Embrace when");
+        num("faerstop", ex.faerStopPct, 0, 90, "FAERLINA: Worship hit stop %");
+    }
     // 47 Gothik (every tunable value a panel control): own panel page (label prefix "GOTHIK: ").
     if (ex.gothik)
     {
@@ -6929,6 +6937,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             PlanReply(pLeader, infoPrefix + line);
     if (ex.gothik) // 47 Gothik: who stands on which side, puller, spot checks (Info view)
         for (std::string const& line : PartyBotAI::GetGothikAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.faer) // 48 Faerlina: Mind Control priest, add tanks, spot checks (Info view)
+        for (std::string const& line : PartyBotAI::GetFaerAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (ex.grobb) // 44 Grobbulus: who hops, follows, camps, cleanses (Info view)
         for (std::string const& line : PartyBotAI::GetGrobbAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
@@ -7773,6 +7784,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.gothik)
             for (std::string const& text : PartyBotAI::GetGothikAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Gothik " + text);
+        // 48 Faerlina: Mind Control priest, add tanks, spot checks with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.faer)
+            for (std::string const& text : PartyBotAI::GetFaerAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Faerlina " + text);
         return true;
     }
 
@@ -7883,6 +7898,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 47 Gothik: the same lines as Show numbers (sides, puller, spots on the right side of the gate, pull reach).
             if (plan.extras.gothik)
                 for (std::string const& text : PartyBotAI::GetGothikAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 48 Faerlina: the same lines as Show numbers (MC priest, add tanks, spot distances).
+            if (plan.extras.faer)
+                for (std::string const& text : PartyBotAI::GetFaerAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
@@ -8481,6 +8500,15 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             {
                 p.extras.gothDeadFirst = value == "trainee" ? 0 : value == "rider" ? 1 : value == "dk" ? 2 : 3;
                 shown = value + " first";
+            }
+            // 48 Faerlina (panel page FAERLINA).
+            else if (key == "faermc" && p.extras.faer && range(1, 5)) { p.extras.faerMcPriest = uint8(number); shown = "priest" + value; }
+            else if (key == "faerahead" && p.extras.faer && range(3, 20)) { p.extras.faerAheadS = uint8(number); shown = value + " s before her Enrage"; }
+            else if (key == "faerstop" && p.extras.faer && range(0, 90)) { p.extras.faerStopPct = uint8(number); shown = number ? "below " + value + "%" : std::string("never"); }
+            else if (key == "faerembrace" && p.extras.faer && (value == "after" || value == "now"))
+            {
+                p.extras.faerEmbraceNow = value == "now" ? 1 : 0;
+                shown = value == "now" ? std::string("at once (Enrage only 30 s later)") : std::string("after her Enrage (60 s free)");
             }
             else if (key == "naturepot" && (p.extras.grobb || p.extras.anub || p.extras.heigan) && (value == "off" || value == "pull" || value == "cd"))
             {

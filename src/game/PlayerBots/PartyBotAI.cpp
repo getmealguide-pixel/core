@@ -1598,6 +1598,13 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_block = PB_BLOCK_ORB;
         return;
     }
+    // 48 Faerlina: the Mind Control priest's job owns the bot the same way (walk to spot mcpriest, channel, steer the worshipper;
+    // a step out of ground fire or any other order would break the channel).
+    if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateFaerMcJob())
+    {
+        m_block = PB_BLOCK_ORB;
+        return;
+    }
 
     // 38 Thaddius: a server slide (Magnetic Pull, the jump down to his floor) owns the bot until it lands.
     if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateThadSlide())
@@ -2123,6 +2130,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     // 47 Gothik plan (line gothik): pull mage, no walk across the shut gate, his side's tank taunts him; [Gothik] log lines.
     if (UpdateGothik())
+        return;
+    // 48 Faerlina plan (line faerlina): add tank jobs (fetch, taunt, hold on its spot, spare the worshippers); [Faer] log lines.
+    if (UpdateFaerlina())
         return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
@@ -4427,9 +4437,12 @@ bool PartyBotAI::UpdateGroundFire()
     // off-tanks to a point in his reach), also after the kill while clouds live; the tank he hits hops stations and an injection carrier
     // walks to its drop point instead (UpdateGrobb).
     bool const grobb = IsGrobbPlan();
-    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt && !fhm && !grobb &&
+    // 48 Faerlina (wipe 14:22: ~25 healers + ranged stood 6 s in Rain of Fire, the step-out was off on this plan): everyone steps out of
+    // Rain of Fire (first tick 2 s after it lands), melee and tanks too (themselves, still in reach; as Four Horsemen).
+    bool const faer = IsFaerPlan();
+    bool const meleeStays = m_role == ROLE_MELEE_DPS && !sapph && !kt && !fhm && !grobb && !faer &&
         (!twins || (me->GetVictim() && me->CanReachWithMeleeAutoAttack(me->GetVictim())));
-    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt && !fhm && !grobb) || // 2026-11-17: only saved spots
+    if (!me->IsAlive() || meleeStays || (HasActiveBossProfile(m_leaderGuid) && !twins && !sapph && !kt && !fhm && !grobb && !faer) || // 2026-11-17: only saved spots
        (m_kitePhase != PB_KITE_NONE && m_kitePhase != PB_KITE_BACK && m_kitePhase != PB_KITE_RETURN) ||
         me->HasUnitState(UNIT_STATE_CAN_NOT_MOVE | UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
     {
@@ -4479,7 +4492,7 @@ bool PartyBotAI::UpdateGroundFire()
     // 34 Sapphiron: not him (25 yd reach: the walk would be 30+ yd; Chill does not hurt him): the tank only steps out of it itself.
     // 36 Four Horsemen (try 18:10: Blaumeux's tank "walks Lady Blaumeux out of Void Zone" 25 times in 30 s, two points back and forth:
     // she stayed in his reach and never followed): the tank only steps out of it itself (in reach, like Sapphiron).
-    Unit* pHeld = !sapph && !fhm && !grobb && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
+    Unit* pHeld = !sapph && !fhm && !grobb && !faer && m_role == ROLE_TANK && me->GetVictim() && me->GetVictim()->GetVictim() == me ? me->GetVictim() : nullptr;
     if (!pFire && pHeld)
         pFire = GetGroundDangerAt(dangers, pHeld->GetPositionX(), pHeld->GetPositionY(), pHeld->GetPositionZ(), 0.0f);
     if (!pFire)
@@ -8217,6 +8230,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
     // 47 Gothik: the other side of the shut gate, him on his balcony, ghosts for casters, the ghost hold, his tank's first seconds.
     if (IsGothikForbidden(pTarget))
         return true;
+    // 48 Faerlina: a worshipper is only its tank's (it must live for the Mind Control).
+    if (IsFaerForbidden(pTarget))
+        return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
         return false;
@@ -8528,6 +8544,18 @@ bool PartyBotAI::UpdateTankDuty()
     // 2026-11-18 17:5x (user, try 5 item 3): a tank that is no phase 2 boss tank leaves him once the holder (the MT once free)
     // hits him in melee reach: he stays on it until the holder's threat takes him (110%), the tank turns to the adds.
     RefreshPlanCache();
+
+    // 48 Faerlina: an add tank with a job keeps its own add (no loose grab, no backup threat on her); UpdateFaerlina fetches,
+    // taunts and walks it; the rotation runs on it from here.
+    if (Unit* pFaerAdd = GetFaerTankTarget())
+    {
+        if (me->GetVictim() != pFaerAdd)
+        {
+            me->AttackStop(true);
+            AttackStart(pFaerAdd);
+        }
+        return false;
+    }
     // 2026-11-19 19:3x (user, "for the 20th time": tanks must at least auto-attack Nefarian to build rage for the adds): fearcast
     // plans, after he landed, an off-tank that is no boss tank (OT3, OT4) with no add on it and no loose add white-hits him (no
     // abilities: UpdateNefTotemAttack; it stays below OT1 / OT2, who use their rotation). (13:49 version was removed after 14:09
@@ -11156,6 +11184,33 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                 problem(key == "gothhunters" ? "gothhunters needs dead or live" : key == "gothlive" ? "gothlive needs rider, dk or trainee" :
                     "gothdead needs trainee, rider, dk or horse");
         }
+        else if (key == "faerlina")
+            profile.extras.faer = true; // 48: Faerlina rules (creature, spell and spot names are fixed in the code; no arguments)
+        else if (key == "faermc" || key == "faerahead" || key == "faerstop")
+        {
+            struct { char const* name; uint8* value; uint32 lo, hi; } const nums[] = {
+                { "faermc", &profile.extras.faerMcPriest, 1, 5 }, { "faerahead", &profile.extras.faerAheadS, 3, 20 },
+                { "faerstop", &profile.extras.faerStopPct, 0, 90 } };
+            for (auto const& num : nums)
+                if (key == num.name)
+                {
+                    uint32 value = 0;
+                    if (in >> value && value >= num.lo && value <= num.hi)
+                        *num.value = uint8(value);
+                    else
+                        problem(key + " needs a number " + std::to_string(num.lo) + "-" + std::to_string(num.hi));
+                }
+        }
+        else if (key == "faerembrace")
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (word == "after" || word == "now")
+                profile.extras.faerEmbraceNow = word == "now" ? 1 : 0;
+            else
+                problem("faerembrace needs after or now");
+        }
         else if (key == "heiganp1" || key == "heiganreturn")
         {
             std::string word;
@@ -11762,6 +11817,12 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   side taunts him after each teleport, its damage dealers wait for that (at most gothdpswait <s>). Kill order: gothlive\n"
             "#   <first> (rider, dk, trainee), gothdead <first> (trainee, rider, dk, horse); Gothik first on his side. Gate open: casters\n"
             "#   Gothik then live adds, melee + hunters the ghosts first. [Gothik] lines.\n"
+            "# faerlina: Grand Widow Faerlina. Tanks wait on spot pre_mt, everyone else on pre_raid. OT1 / OT2 fetch one Follower each,\n"
+            "#   OT3 / OT4 two Worshippers each (the 2 west / the 2 east) and hold them on their spots; a dead job tank's adds go to its\n"
+            "#   partner. Nobody else attacks a Worshipper; its tank stops hitting it below faerstop <pct> (0 = never). Mind Control:\n"
+            "#   priest<faermc> (dead: the next priest) walks to spot mcpriest faerahead <s> before her next Enrage, controls the\n"
+            "#   Worshipper with the least health within reach, walks it to her and casts Widow's Embrace (faerembrace after: once she\n"
+            "#   enrages = no Enrage for 60 s; now: at once = Enrage only 30 s later). [Faer] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -12092,6 +12153,14 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "gothlive " << live[ex.gothLiveFirst < 3 ? ex.gothLiveFirst : 0] << '\n';
         file << "gothdead " << dead[ex.gothDeadFirst < 4 ? ex.gothDeadFirst : 0] << '\n';
         file << "gothdpswait " << uint32(ex.gothDpsWait) << '\n';
+    }
+    if (ex.faer)
+    {
+        file << "faerlina\n";
+        file << "faermc " << uint32(ex.faerMcPriest) << '\n';
+        file << "faerahead " << uint32(ex.faerAheadS) << '\n';
+        file << "faerembrace " << (ex.faerEmbraceNow ? "now" : "after") << '\n';
+        file << "faerstop " << uint32(ex.faerStopPct) << '\n';
     }
     if (ex.grobb)
     {
@@ -15614,7 +15683,11 @@ std::string PartyBotAI::GetPrepareSpotName() const
     if (IsGluthPlan() && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && FindSpot(spots, "mt"))
         return "mt";
     // 42 Gluth (aggro 49 yd, no sight check): the same.
-    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+    // 48 Faerlina (her 6 adds call for help on the pull): every tank waits on pre_mt (the off-tanks fetch their adds from the MT at
+    // once), everyone else on pre_raid.
+    if (IsFaerPlan() && m_role == ROLE_TANK && FindSpot(spots, "pre_mt"))
+        return "pre_mt";
+    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan() || IsFaerPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     // 47 Gothik: Get in position = its side's spot (the dead side walks through the open gate before the pull).
     if (IsGothikPlan())
@@ -42281,6 +42354,871 @@ std::vector<std::string> PartyBotAI::GetGothikAssignText(Group* pGroup, ObjectGu
             snprintf(text, sizeof(text), "Now: gate %s, Gothik %s, side teleports %u, live adds %u, ghosts %u, ghost hold %s", st.gateClosed ? "shut" : "open",
                 st.landed ? (std::string("on the ") + s_gothSideName[st.bossSide < 0 ? 0 : st.bossSide] + " side").c_str() : "on his balcony", st.teleports,
                 st.liveAdds, st.ghosts, st.hold ? "ON" : "off");
+            lines.push_back(text);
+        }
+    }
+    return lines;
+}
+
+// ==========================================================================================================================
+// 48 Grand Widow Faerlina (plan line faerlina; user 2026-11-29: "proceed with whatever tactic you think is best"; facts
+// boss_faerlina.cpp + DB, NAXX_REST_CHECKLIST.md 2, FAERLINA_BRIEF.md differences in PROJECT_STATE.md).
+// Script: Poison Bolt Volley 28796 (first 8 s, then 10-12 s, 10 targets; not while she has Widow's Embrace), Rain of Fire 28794
+// (first 16 s, then 8-12 s, random target), Enrage 28798 at 60 s and 60 s after each (not while she has Widow's Embrace).
+// Widow's Embrace 28732 hits her: her Enrage is removed and the Enrage timer = max(timer, 30 s); its script effect kills the
+// Worshipper that cast it (SpellEffects.cpp). It is the charmed Worshipper's only pet spell (creature_charm_spells). Followers
+// 16505 (Silence 10 yd, Charge) and Worshippers 16506 (level 61, no spells) call for help on the pull. Mind Control rank 3 reaches
+// level 62. Taunt immune: only the MT holds her.
+// Bot rules: tanks wait on pre_mt, the rest on pre_raid; OT1 / OT2 fetch one Follower each (west / east by spawn), OT3 / OT4 two
+// Worshippers each and hold them on their spots; a dead job tank's adds go to its partner (worshippers then OT2, OT1). Nobody else
+// attacks a Worshipper; its tank stops hitting one below faerstop %. The Mind Control priest (faermc, dead: the next priest) walks to
+// spot mcpriest faerahead s before her next Enrage, takes the Worshipper with the least health in reach, steers it to her and casts
+// Widow's Embrace once she enrages (faerembrace now: at once).
+// ==========================================================================================================================
+#define PB_FAER_MAP 533
+#define PB_FAER_ENTRY 15953
+#define PB_FAER_FOLLOWER 16505
+#define PB_FAER_WORSHIPPER 16506
+#define PB_FAER_ENRAGE 28798
+#define PB_FAER_EMBRACE 28732
+#define PB_FAER_SEARCH 150.0f
+#define PB_FAER_TICK_MS 250
+#define PB_FAER_ENRAGE_MS 60000      // script: 60 s after the pull and after each Enrage
+#define PB_FAER_EMBRACE_DELAY_MS 30000 // script: an Embrace before the Enrage sets the timer to at least 30 s
+#define PB_FAER_EMBRACE_REACH 8.0f   // the worshipper casts within this (centre) distance of her (spell radius 15 yd)
+#define PB_FAER_MC_RANGE 20.0f       // Mind Control range (spell range index 3)
+#define PB_FAER_SPOT_REACHED 1.5f
+#define PB_FAER_MC_LAST_MS 4000      // control ends this soon: Embrace now (only while she has no Embrace)
+static uint32 const s_faerMcRanks[3] = { 10912, 10911, 605 };
+
+struct PartyBotFaerState
+{
+    ObjectGuid bossGuid;
+    uint32 tickMs = 0, fightStartMs = 0;
+    uint32 nextEnrageMs = 0, lastEnrageMs = 0, enragedSinceMs = 0, enragedTotalMs = 0;
+    bool enraged = false, embraceOn = false;
+    uint32 enrages = 0, embraces = 0, embracesEarly = 0;
+    uint32 mcCasts = 0, mcLanded = 0, mcFailed = 0, mcLost = 0;
+    std::map<ObjectGuid, uint8> jobs;     // add -> its OT number (1..4)
+    std::set<ObjectGuid> sacrificed, deadLogged;
+    uint32 worshippersKilled = 0;
+    uint32 followerDeathS[2] = { 0, 0 };
+    uint32 followersDead = 0;
+};
+static std::mutex s_faerMutex;
+static std::map<uint32, PartyBotFaerState> s_faer; // by instance id
+
+struct PartyBotFaerView
+{
+    bool fighting = false, enraged = false, embraceOn = false;
+    uint32 fightStartMs = 0, nextEnrageMs = 0;
+    std::map<ObjectGuid, uint8> jobs;
+};
+
+static PartyBotFaerView GetFaerView(Player const* pMe)
+{
+    PartyBotFaerView v;
+    std::lock_guard<std::mutex> lock(s_faerMutex);
+    auto const itr = s_faer.find(pMe->GetInstanceId());
+    if (itr == s_faer.end() || !itr->second.fightStartMs)
+        return v;
+    PartyBotFaerState const& st = itr->second;
+    v.fighting = true;
+    v.enraged = st.enraged;
+    v.embraceOn = st.embraceOn;
+    v.fightStartMs = st.fightStartMs;
+    v.nextEnrageMs = st.nextEnrageMs;
+    v.jobs = st.jobs;
+    return v;
+}
+
+// The living bot tank in a slot (nullptr = none).
+static Player* GetFaerSlotTank(PartyBotTankSlotMap const& slots, uint8 slot, Player const* pRef)
+{
+    for (auto const& entry : slots)
+        if (entry.second == slot)
+            if (Player* pTank = ObjectAccessor::FindPlayer(entry.first))
+                if (pTank->IsAlive() && pTank->IsInMap(pRef))
+                    return pTank;
+    return nullptr;
+}
+
+// The tank that holds the adds of job OT<ot> now: its own tank, else its partner (OT1 <-> OT2, OT3 <-> OT4); worshippers then OT2, OT1.
+static Player* GetFaerJobTank(PartyBotTankSlotMap const& slots, uint8 ot, Player const* pRef)
+{
+    if (ot < 1 || ot > 4)
+        return nullptr;
+    uint8 const partner = ot == 1 ? 2 : ot == 2 ? 1 : ot == 3 ? 4 : 3;
+    std::vector<uint8> order = { ot, partner };
+    if (ot >= 3)
+    {
+        order.push_back(2);
+        order.push_back(1);
+    }
+    for (uint8 one : order)
+        if (Player* pTank = GetFaerSlotTank(slots, uint8(PB_TANK_SLOT_OT1 + one - 1), pRef))
+            return pTank;
+    return nullptr;
+}
+
+// The Mind Control priest: the living priest bot with class number faermc, else the next one (by number, wrapping).
+static SpellEntry const* GetFaerMcSpell(Player const* pPriest);
+// needMana (try 14:22: Ep had too little mana at the 2nd Enrage, result 77 three times, no Embrace, wipe): only priests with the mana
+// for their Mind Control rank.
+static Player* GetFaerMcPriestOf(Group* pGroup, ObjectGuid leaderGuid, uint8 number, Player** ppBackup = nullptr, bool needMana = false)
+{
+    std::vector<std::pair<uint32, Player*>> priests;
+    for (auto const& bot : GetGrobbBots(pGroup, leaderGuid))
+        if (bot.first->GetClass() == CLASS_PRIEST && bot.first->IsAlive() &&
+           (!needMana || (GetFaerMcSpell(bot.first) && bot.first->GetPower(POWER_MANA) >= GetFaerMcSpell(bot.first)->manaCost)))
+            priests.push_back({ bot.second->GetClassNumber(), bot.first });
+    std::sort(priests.begin(), priests.end(), [](std::pair<uint32, Player*> const& a, std::pair<uint32, Player*> const& b) { return a.first < b.first; });
+    if (ppBackup)
+        *ppBackup = nullptr;
+    if (priests.empty())
+        return nullptr;
+    size_t first = 0;
+    while (first < priests.size() && priests[first].first < number)
+        ++first;
+    if (first == priests.size())
+        first = 0;
+    if (ppBackup && priests.size() > 1)
+        *ppBackup = priests[(first + 1) % priests.size()].second;
+    return priests[first].second;
+}
+
+static SpellEntry const* GetFaerMcSpell(Player const* pPriest)
+{
+    for (uint32 id : s_faerMcRanks)
+        if (pPriest->HasSpell(id))
+            return sSpellMgr.GetSpellEntry(id);
+    return nullptr;
+}
+
+static uint32 GetFaerMcRemainingMs(Unit const* pWorshipper)
+{
+    for (uint32 id : s_faerMcRanks)
+        if (SpellAuraHolder const* pHolder = pWorshipper->GetSpellAuraHolder(id))
+            return pHolder->GetAuraDuration() > 0 ? uint32(pHolder->GetAuraDuration()) : 0;
+    return 0;
+}
+
+bool PartyBotAI::IsFaerPlan() const
+{
+    if (me->GetMapId() != PB_FAER_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.faer;
+}
+
+bool PartyBotAI::IsFaerMcPriest() const
+{
+    if (me->GetClass() != CLASS_PRIEST || !IsFaerPlan())
+        return false;
+    return GetFaerMcPriestOf(me->GetGroup(), m_leaderGuid, m_planCache.faerMcPriest, nullptr, true) == me;
+}
+
+bool PartyBotAI::IsFaerForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || pTarget->GetEntry() != PB_FAER_WORSHIPPER || !IsFaerPlan())
+        return false;
+    PartyBotFaerView const v = GetFaerView(me);
+    auto const itr = v.jobs.find(pTarget->GetObjectGuid());
+    if (itr == v.jobs.end())
+        return m_role != ROLE_TANK; // not assigned yet (before the pull): only tanks
+    return m_role != ROLE_TANK || GetFaerJobTank(GetTankSlots(), itr->second, me) != me;
+}
+
+// The add this tank keeps hitting now: one of its job adds that is not on it first (nearest), else its current one, else any; a worshipper
+// on it below faerstop is never hit. nullptr = no job add to hit (generic tank rules, or UpdateFaerlina holds it).
+Unit* PartyBotAI::GetFaerTankTarget() const
+{
+    if (m_role != ROLE_TANK || !IsFaerPlan())
+        return nullptr;
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    if (slot == PB_TANK_SLOT_MT || slot == PB_TANK_SLOT_NONE)
+        return nullptr;
+    PartyBotFaerView const v = GetFaerView(me);
+    if (!v.fighting)
+        return nullptr;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Unit* pLoose = nullptr;
+    Unit* pCurrent = nullptr;
+    Unit* pAny = nullptr;
+    for (auto const& job : v.jobs)
+    {
+        Creature* pAdd = me->GetMap()->GetCreature(job.first);
+        if (!pAdd || !pAdd->IsAlive() || !pAdd->IsInCombat() || !pAdd->GetCharmerGuid().IsEmpty())
+            continue;
+        if (GetFaerJobTank(slots, job.second, me) != me)
+            continue;
+        if (pAdd->GetVictim() != me)
+        {
+            if (!pLoose || me->GetDistance(pAdd) < me->GetDistance(pLoose))
+                pLoose = pAdd;
+            continue;
+        }
+        if (pAdd->GetEntry() == PB_FAER_WORSHIPPER && m_planCache.faerStopPct && pAdd->GetHealthPercent() < float(m_planCache.faerStopPct))
+            continue;
+        if (me->GetVictim() == pAdd)
+            pCurrent = pAdd;
+        else if (!pAny)
+            pAny = pAdd;
+    }
+    return pLoose ? pLoose : pCurrent ? pCurrent : pAny;
+}
+
+// Raid-wide state + [Faer] lines (s_faerMutex held).
+static void TickFaerState(Creature* pBoss, PartyBotFaerState& st, uint32 now, Player* pMe)
+{
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        st.nextEnrageMs = now + PB_FAER_ENRAGE_MS;
+        // Jobs: Followers west -> OT1, east -> OT2; Worshippers by x: the 2 west -> OT3, the 2 east -> OT4 (spawn row along x).
+        for (uint32 entry : { uint32(PB_FAER_FOLLOWER), uint32(PB_FAER_WORSHIPPER) })
+        {
+            std::list<Creature*> found;
+            pBoss->GetCreatureListWithEntryInGrid(found, entry, PB_FAER_SEARCH);
+            std::vector<Creature*> adds;
+            for (Creature* pAdd : found)
+                if (pAdd->IsAlive())
+                    adds.push_back(pAdd);
+            std::sort(adds.begin(), adds.end(), [](Creature const* a, Creature const* b)
+            {
+                float ax, ay, az, bx, by, bz;
+                a->GetRespawnCoord(ax, ay, az);
+                b->GetRespawnCoord(bx, by, bz);
+                return ax < bx;
+            });
+            for (size_t i = 0; i < adds.size(); ++i)
+                st.jobs[adds[i]->GetObjectGuid()] = entry == PB_FAER_FOLLOWER ? uint8(i < 1 ? 1 : 2) : uint8(i < 2 ? 3 : 4);
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] pulled: %u adds assigned (Followers OT1 / OT2, Worshippers 2 x OT3, 2 x OT4); first Enrage "
+            "in 60 s", uint32(st.jobs.size()));
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+
+    bool const enraged = pBoss->HasAura(PB_FAER_ENRAGE);
+    bool const embrace = pBoss->HasAura(PB_FAER_EMBRACE);
+    if (embrace && !st.embraceOn)
+    {
+        ++st.embraces;
+        bool const early = !st.enraged && !enraged;
+        if (early)
+        {
+            ++st.embracesEarly;
+            st.nextEnrageMs = std::max(st.nextEnrageMs, now + PB_FAER_EMBRACE_DELAY_MS);
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: Widow's Embrace %u on her (%s; next Enrage in %.0f s, Volley stops 30 s)", fightS,
+            st.embraces, early ? "BEFORE her Enrage: it only delays the Enrage" : "her Enrage removed", float(int32(st.nextEnrageMs - now)) / 1000.0f);
+    }
+    st.embraceOn = embrace;
+    if (enraged && !st.enraged)
+    {
+        ++st.enrages;
+        st.lastEnrageMs = now;
+        st.enragedSinceMs = now;
+        st.nextEnrageMs = now + PB_FAER_ENRAGE_MS;
+        uint32 alive = 0;
+        for (auto const& job : st.jobs)
+            if (Creature const* pAdd = pBoss->GetMap()->GetCreature(job.first))
+                if (pAdd->IsAlive() && pAdd->GetEntry() == PB_FAER_WORSHIPPER)
+                    ++alive;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: ENRAGE %u (%.0f%%, worshippers left %u)", fightS, st.enrages, pBoss->GetHealthPercent(), alive);
+    }
+    else if (!enraged && st.enraged)
+    {
+        uint32 const ms = WorldTimer::getMSTimeDiff(st.enragedSinceMs, now);
+        st.enragedTotalMs += ms;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: Enrage gone after %.1f s (%s)", fightS, ms / 1000.0f,
+            embrace ? "Widow's Embrace" : "no Embrace");
+    }
+    st.enraged = enraged;
+
+    // Add deaths.
+    for (auto const& job : st.jobs)
+    {
+        if (st.deadLogged.count(job.first))
+            continue;
+        Creature const* pAdd = pBoss->GetMap()->GetCreature(job.first);
+        if (pAdd && pAdd->IsAlive())
+            continue;
+        st.deadLogged.insert(job.first);
+        if (job.first.GetEntry() == PB_FAER_FOLLOWER)
+        {
+            if (st.followersDead < 2)
+                st.followerDeathS[st.followersDead] = fightS;
+            ++st.followersDead;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: Follower (OT%u) dead (%u of 2; she is at %.0f%%)", fightS, uint32(job.second),
+                st.followersDead, pBoss->GetHealthPercent());
+        }
+        else if (st.sacrificed.count(job.first))
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: Worshipper (OT%u) sacrificed by Widow's Embrace", fightS, uint32(job.second));
+        else
+        {
+            ++st.worshippersKilled;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: WORSHIPPER (OT%u) KILLED without an Embrace (one Enrage counter lost)", fightS,
+                uint32(job.second));
+        }
+    }
+    (void)pMe;
+}
+
+bool PartyBotAI::UpdateFaerlina()
+{
+    if (!IsFaerPlan())
+        return false;
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_FAER_ENTRY, PB_FAER_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    uint32 const instanceId = me->GetInstanceId();
+
+    // Shared state: fight over (summary), tick.
+    {
+        std::lock_guard<std::mutex> lock(s_faerMutex);
+        auto const itr = s_faer.find(instanceId);
+        if (itr != s_faer.end())
+        {
+            Creature const* pOld = itr->second.bossGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(itr->second.bossGuid);
+            if (!pOld || !pOld->IsAlive() || !pOld->IsInCombat())
+            {
+                PartyBotFaerState const& st = itr->second;
+                if (st.fightStartMs)
+                {
+                    uint32 dead = 0, all = 0;
+                    for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                    {
+                        ++all;
+                        if (!bot.first->IsAlive())
+                            ++dead;
+                    }
+                    uint32 const enragedMs = st.enragedTotalMs + (st.enraged ? WorldTimer::getMSTimeDiff(st.enragedSinceMs, now) : 0);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] fight over after %u s: %s (%.1f%%). Enrages %u (enraged %u s in all), Embraces %u "
+                        "(%u before an Enrage), Mind Control casts %u (landed %u, failed %u, control lost before the Embrace %u), worshippers sacrificed "
+                        "%u, killed %u, Followers dead at +%u s / +%u s, dead bots %u of %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                        !pOld || !pOld->IsAlive() ? "FAERLINA IS DEAD" : "Faerlina reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
+                        st.enrages, enragedMs / IN_MILLISECONDS, st.embraces, st.embracesEarly, st.mcCasts, st.mcLanded, st.mcFailed, st.mcLost,
+                        uint32(st.sacrificed.size()), st.worshippersKilled, st.followerDeathS[0], st.followerDeathS[1], dead, all);
+                }
+                s_faer.erase(itr);
+            }
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotFaerState& st = s_faer[instanceId];
+            st.bossGuid = pBoss->GetObjectGuid();
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_FAER_TICK_MS)
+            {
+                st.tickMs = now;
+                TickFaerState(pBoss, st, now, me);
+            }
+        }
+    }
+
+    // Add tanks (OT1-OT4 with a job add alive): fetch, taunt, walk it to the own spot, hold it there.
+    if (m_role != ROLE_TANK || !pBoss || !pBoss->IsInCombat() || !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    if (slot == PB_TANK_SLOT_MT || slot == PB_TANK_SLOT_NONE)
+        return false;
+    PartyBotFaerView const v = GetFaerView(me);
+    if (!v.fighting)
+        return false;
+    uint32 const fightS = WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    std::vector<Creature*> mine;
+    for (auto const& job : v.jobs)
+    {
+        Creature* pAdd = me->GetMap()->GetCreature(job.first);
+        if (pAdd && pAdd->IsAlive() && pAdd->IsInCombat() && pAdd->GetCharmerGuid().IsEmpty() && GetFaerJobTank(slots, job.second, me) == me)
+            mine.push_back(pAdd);
+    }
+    if (mine.empty())
+        return false;
+    m_prepareHold = false;
+
+    auto const moveTo = [this, now](float x, float y, float z)
+    {
+        m_faerTankMoveMs = now;
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+    };
+    auto const holdHere = [this]()
+    {
+        SetHoldPosition(true);
+        m_holdMapId = me->GetMapId();
+        m_holdX = me->GetPositionX(); m_holdY = me->GetPositionY(); m_holdZ = me->GetPositionZ();
+    };
+
+    // 1. A job add not on it: taunt in reach, hit it in reach (taunt on cooldown), else run to it.
+    Creature* pLoose = nullptr;
+    for (Creature* pAdd : mine)
+        if (pAdd->GetVictim() != me && (!pLoose || me->GetDistance(pAdd) < me->GetDistance(pLoose)))
+            pLoose = pAdd;
+    if (pLoose)
+    {
+        for (auto const& pSpell : m_spellListTaunt)
+            if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pLoose, pSpell) && DoCastSpell(pLoose, pSpell) == SPELL_CAST_OK)
+            {
+                Unit const* pFrom = pLoose->GetVictim();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s (%s) taunts %s (%.0f%%) off %s", fightS, me->GetName(),
+                    GetTankSlotName(slot).c_str(), GetLogName(pLoose).c_str(), pLoose->GetHealthPercent(), pFrom ? pFrom->GetName() : "nobody");
+                if (me->GetVictim() != pLoose)
+                    me->Attack(pLoose, true);
+                return true;
+            }
+        if (me->CanReachWithMeleeAutoAttack(pLoose))
+        {
+            holdHere();
+            if (me->GetVictim() != pLoose)
+            {
+                me->AttackStop(true);
+                AttackStart(pLoose);
+            }
+            return false; // the rotation builds threat until the taunt is back (UpdateTankDuty keeps this add)
+        }
+        if (m_faerTankLogged != pLoose->GetObjectGuid())
+        {
+            m_faerTankLogged = pLoose->GetObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s (%s) fetches %s (on %s, %.0f yd away)", fightS, me->GetName(),
+                GetTankSlotName(slot).c_str(), GetLogName(pLoose).c_str(), pLoose->GetVictim() ? pLoose->GetVictim()->GetName() : "nobody",
+                me->GetDistance(pLoose));
+        }
+        G3D::Vector3 const dest = me->movespline->FinalDestination();
+        if (me->movespline->Finalized() || std::hypot(dest.x - pLoose->GetPositionX(), dest.y - pLoose->GetPositionY()) > 2.0f)
+            moveTo(pLoose->GetPositionX(), pLoose->GetPositionY(), pLoose->GetPositionZ());
+        return true;
+    }
+
+    // 2. All its adds on it: walk them to its own spot (they follow), then hold there.
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    std::string spotName = GetTankSlotName(slot);
+    std::transform(spotName.begin(), spotName.end(), spotName.begin(), ::tolower);
+    PartyBotSpot const* pOwn = FindSpot(spots, spotName.c_str());
+    // Rain of Fire on its spot: it holds where it stepped out to (the step-out itself: UpdateGroundFire, earlier in UpdateAI).
+    std::vector<PartyBotGroundDanger> dangers;
+    if (pOwn)
+        CollectGroundDangers(dangers);
+    if (pOwn && me->GetDistance2d(pOwn->x, pOwn->y) > 4.0f && !GetGroundDangerAt(dangers, pOwn->x, pOwn->y, pOwn->z, 2.0f))
+    {
+        if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_faerTankMoveMs, now) > 1000)
+        {
+            if (!m_faerTankLogMs || WorldTimer::getMSTimeDiff(m_faerTankLogMs, now) > 5000)
+            {
+                m_faerTankLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s walks %u add(s) to its spot %s (%.0f yd)", fightS, me->GetName(),
+                    uint32(mine.size()), spotName.c_str(), me->GetDistance2d(pOwn->x, pOwn->y));
+            }
+            moveTo(pOwn->x, pOwn->y, pOwn->z);
+        }
+        return true;
+    }
+    holdHere();
+    if (Unit* pHit = GetFaerTankTarget())
+    {
+        if (me->GetVictim() != pHit)
+        {
+            me->AttackStop(true);
+            AttackStart(pHit);
+        }
+        return false; // the rotation on it (UpdateTankDuty keeps it)
+    }
+    // Only worshippers below faerstop on it: it stands and takes the hits (no damage on them); the taunt above brings a turned one back.
+    if (me->GetVictim())
+    {
+        me->AttackStop(true);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s stops hitting its worshippers (below %u%%), holds them", fightS, me->GetName(),
+            uint32(ex.faerStopPct));
+    }
+    if (!me->movespline->Finalized())
+        me->StopMoving();
+    if (Creature* pFace = mine.front())
+        if (!me->HasInArc(pFace, M_PI_F / 3.0f))
+            me->SetFacingToObject(pFace);
+    return true;
+}
+
+// The Mind Control priest. Owns the bot from the walk to spot mcpriest until the controlled worshipper is gone.
+bool PartyBotAI::UpdateFaerMcJob()
+{
+    if (!m_faerMc && (me->GetClass() != CLASS_PRIEST || me->GetMapId() != PB_FAER_MAP))
+        return false;
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    auto const endJob = [this](char const* why)
+    {
+        if (m_faerMc)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] %s: Mind Control job ends: %s", me->GetName(), why);
+        m_faerMc = 0;
+        m_faerMcTarget.Clear();
+        m_faerMcEmbraced = false;
+    };
+    if (!me->IsAlive() || !IsFaerPlan())
+    {
+        endJob(!me->IsAlive() ? "the priest died" : "the plan is off");
+        return false;
+    }
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_FAER_ENTRY, PB_FAER_SEARCH, true);
+    PartyBotFaerView const v = GetFaerView(me);
+    if (!pBoss || !pBoss->IsInCombat() || !v.fighting)
+    {
+        if (m_faerMc)
+        {
+            endJob("the fight is over");
+            if (me->GetCharm())
+                me->InterruptSpell(CURRENT_CHANNELED_SPELL);
+            GoToRoleSpot();
+        }
+        return false;
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS;
+    float const toEnrageS = float(int32(v.nextEnrageMs - now)) / 1000.0f;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pSpot = FindSpot(spots, "mcpriest");
+    Unit* pCharm = me->GetCharm();
+    Creature* pW = pCharm && pCharm->GetTypeId() == TYPEID_UNIT && pCharm->GetEntry() == PB_FAER_WORSHIPPER ? pCharm->ToCreature() : nullptr;
+
+    // The worshipper with the least health in Mind Control reach of spot mcpriest (in combat, not controlled).
+    auto const pickWorshipper = [&]() -> Creature*
+    {
+        std::list<Creature*> found;
+        pBoss->GetCreatureListWithEntryInGrid(found, PB_FAER_WORSHIPPER, PB_FAER_SEARCH);
+        Creature* pBest = nullptr;
+        for (Creature* pOne : found)
+        {
+            if (!pOne->IsAlive() || !pOne->IsInCombat() || !pOne->GetCharmerGuid().IsEmpty())
+                continue;
+            if (pSpot && pOne->GetDistance(pSpot->x, pSpot->y, pSpot->z, SizeFactor::None) > PB_FAER_MC_RANGE)
+                continue;
+            if (!pBest || pOne->GetHealthPercent() < pBest->GetHealthPercent())
+                pBest = pOne;
+        }
+        return pBest;
+    };
+
+    if (!m_faerMc)
+    {
+        if (pW)
+            return false;
+        bool const due = !pBoss->HasAura(PB_FAER_EMBRACE) && (pBoss->HasAura(PB_FAER_ENRAGE) || toEnrageS <= float(ex.faerAheadS));
+        if (!due)
+            return false;
+        if (!IsFaerMcPriest())
+        {
+            // No priest with the mana: the wanted priest says so (every 10 s).
+            if (!GetFaerMcPriestOf(me->GetGroup(), m_leaderGuid, ex.faerMcPriest, nullptr, true) &&
+                GetFaerMcPriestOf(me->GetGroup(), m_leaderGuid, ex.faerMcPriest) == me &&
+                (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 10000))
+            {
+                m_faerMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: NO MIND CONTROL: no living priest has the mana for it (%s %u mana)", fightS,
+                    me->GetName(), me->GetPower(POWER_MANA));
+            }
+            return false;
+        }
+        if (!pSpot || !GetFaerMcSpell(me))
+        {
+            if (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 10000)
+            {
+                m_faerMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: NO MIND CONTROL: %s", fightS, me->GetName(),
+                    !pSpot ? "spot mcpriest is not saved" : "the priest does not know Mind Control");
+            }
+            return false;
+        }
+        Creature* pFirst = pickWorshipper();
+        if (!pFirst)
+        {
+            if (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 10000)
+            {
+                m_faerMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: no worshipper alive within %.0f yd of spot mcpriest (next Enrage in %.0f s)",
+                    fightS, me->GetName(), PB_FAER_MC_RANGE, toEnrageS);
+            }
+            return false;
+        }
+        m_faerMc = 1;
+        m_faerMcStateMs = now;
+        m_faerMcMoveMs = 0;
+        m_faerMcTarget = pFirst->GetObjectGuid();
+        m_faerMcEmbraced = false;
+        me->AttackStop(true);
+        me->InterruptNonMeleeSpells(false);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s walks to spot mcpriest for the Mind Control (%.1f yd; next Enrage in %.1f s%s; "
+            "worshipper %s %.0f%%)", fightS, me->GetName(), me->GetDistance2d(pSpot->x, pSpot->y), toEnrageS,
+            pBoss->HasAura(PB_FAER_ENRAGE) ? ", SHE IS ENRAGED" : "", GetLogName(pFirst).c_str(), pFirst->GetHealthPercent());
+    }
+
+    // 3. Control: steer the worshipper to her, Widow's Embrace when due.
+    if (m_faerMc == 3)
+    {
+        if (!pW)
+        {
+            bool const done = m_faerMcEmbraced;
+            {
+                std::lock_guard<std::mutex> lock(s_faerMutex);
+                auto const itr = s_faer.find(me->GetInstanceId());
+                if (itr != s_faer.end() && !done)
+                    ++itr->second.mcLost;
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: control over after %.1f s (%s)", fightS, me->GetName(),
+                WorldTimer::getMSTimeDiff(m_faerMcStateMs, now) / 1000.0f, done ? "Widow's Embrace cast, the worshipper died" : "LOST BEFORE THE EMBRACE");
+            endJob(done ? "done" : "control lost");
+            GoToRoleSpot();
+            return false;
+        }
+        if (pW->IsNonMeleeSpellCasted(false))
+            return true;
+        float const dist = pW->GetDistance2d(pBoss);
+        if (dist > PB_FAER_EMBRACE_REACH)
+        {
+            if (pW->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE || WorldTimer::getMSTimeDiff(m_faerMcMoveMs, now) > 500)
+            {
+                m_faerMcMoveMs = now;
+                pW->GetMotionMaster()->MovePoint(0, pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ(), PathMoveFlags());
+            }
+            return true;
+        }
+        if (pW->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
+            pW->GetMotionMaster()->MovementExpired(false);
+        if (pW->IsMoving())
+            pW->StopMoving();
+        uint32 const leftMs = GetFaerMcRemainingMs(pW);
+        bool const embraceUp = pBoss->HasAura(PB_FAER_EMBRACE);
+        char const* why = nullptr;
+        if (!embraceUp)
+        {
+            if (pBoss->HasAura(PB_FAER_ENRAGE))
+                why = "she is enraged";
+            else if (ex.faerEmbraceNow)
+                why = "faerembrace now";
+            else if (leftMs && leftMs < PB_FAER_MC_LAST_MS)
+                why = "the control ends";
+        }
+        if (!why)
+        {
+            if (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 5000)
+            {
+                m_faerMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: worshipper waits beside her (%.1f yd) for her Enrage (in %.1f s; control %.0f s "
+                    "left%s)", fightS, me->GetName(), dist, toEnrageS, leftMs / 1000.0f, embraceUp ? ", an Embrace is still on her" : "");
+            }
+            return true;
+        }
+        SpellCastResult const result = pW->CastSpell(pW, PB_FAER_EMBRACE, false);
+        if (result == SPELL_CAST_OK)
+        {
+            m_faerMcEmbraced = true;
+            {
+                std::lock_guard<std::mutex> lock(s_faerMutex);
+                auto const itr = s_faer.find(me->GetInstanceId());
+                if (itr != s_faer.end())
+                    itr->second.sacrificed.insert(pW->GetObjectGuid());
+            }
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: worshipper casts Widow's Embrace %.1f yd from her (%s; %.1f s after the control began)",
+                fightS, me->GetName(), dist, why, WorldTimer::getMSTimeDiff(m_faerMcStateMs, now) / 1000.0f);
+        }
+        else if (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 2000)
+        {
+            m_faerMcLogMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: Widow's Embrace not cast, result %u (retries)", fightS, me->GetName(), uint32(result));
+        }
+        return true;
+    }
+
+    // 1. Walk to spot mcpriest.
+    if (m_faerMc == 1)
+    {
+        if (!pSpot)
+        {
+            endJob("spot mcpriest is gone");
+            return false;
+        }
+        if (me->GetDistance2d(pSpot->x, pSpot->y) > PB_FAER_SPOT_REACHED)
+        {
+            if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_faerMcMoveMs, now) > 1000)
+            {
+                m_faerMcMoveMs = now;
+                me->GetMotionMaster()->MovePoint(0, pSpot->x, pSpot->y, pSpot->z, PathMoveFlags(pSpot->x, pSpot->y, pSpot->z));
+            }
+            if (WorldTimer::getMSTimeDiff(m_faerMcStateMs, now) > 20000 && (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 10000))
+            {
+                m_faerMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: still walking to spot mcpriest after 20 s (%.1f yd left)", fightS, me->GetName(),
+                    me->GetDistance2d(pSpot->x, pSpot->y));
+            }
+            return true;
+        }
+        if (!me->movespline->Finalized())
+            me->StopMoving();
+        m_faerMc = 2;
+        m_faerMcStateMs = now;
+        m_faerMcMoveMs = 0;
+    }
+
+    // 2. Cast Mind Control (retargets to the lowest worshipper in reach at each try).
+    if (pW)
+    {
+        m_faerMc = 3;
+        m_faerMcStateMs = now;
+        m_faerMcMoveMs = 0;
+        m_faerMcLogMs = 0;
+        {
+            std::lock_guard<std::mutex> lock(s_faerMutex);
+            auto const itr = s_faer.find(me->GetInstanceId());
+            if (itr != s_faer.end())
+                ++itr->second.mcLanded;
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s controls %s (%.0f%%, %.1f yd from her; next Enrage in %.1f s)", fightS, me->GetName(),
+            GetLogName(pW).c_str(), pW->GetHealthPercent(), pW->GetDistance2d(pBoss), toEnrageS);
+        return true;
+    }
+    if (me->IsNonMeleeSpellCasted(false))
+        return true;
+    // A cast finished without control (resisted, or the target died): counted once, then a new try.
+    if (m_faerMcMoveMs)
+    {
+        if (WorldTimer::getMSTimeDiff(m_faerMcMoveMs, now) < 1000)
+            return true; // the possess may land a tick later
+        m_faerMcMoveMs = 0;
+        {
+            std::lock_guard<std::mutex> lock(s_faerMutex);
+            auto const itr = s_faer.find(me->GetInstanceId());
+            if (itr != s_faer.end())
+                ++itr->second.mcFailed;
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: Mind Control gave no control (resisted / interrupted), tries again", fightS, me->GetName());
+    }
+    if (pBoss->HasAura(PB_FAER_EMBRACE))
+    {
+        endJob("an Embrace is already on her");
+        GoToRoleSpot();
+        return false;
+    }
+    Creature* pTarget = pickWorshipper();
+    SpellEntry const* pMc = GetFaerMcSpell(me);
+    if (!pTarget || !pMc)
+    {
+        endJob(!pMc ? "no Mind Control spell" : "no worshipper in reach of spot mcpriest");
+        GoToRoleSpot();
+        return false;
+    }
+    m_faerMcTarget = pTarget->GetObjectGuid();
+    SpellCastResult const result = DoCastSpell(pTarget, pMc);
+    if (result == SPELL_CAST_OK)
+    {
+        m_faerMcMoveMs = now; // marks "a cast was started" for the no-control check above
+        {
+            std::lock_guard<std::mutex> lock(s_faerMutex);
+            auto const itr = s_faer.find(me->GetInstanceId());
+            if (itr != s_faer.end())
+                ++itr->second.mcCasts;
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s casts Mind Control on %s (%.0f%%, %.1f yd; next Enrage in %.1f s)", fightS, me->GetName(),
+            GetLogName(pTarget).c_str(), pTarget->GetHealthPercent(), me->GetDistance(pTarget), toEnrageS);
+    }
+    else if (result == SPELL_FAILED_NO_POWER)
+    {
+        // A priest with the mana takes over at once (IsFaerMcPriest skips priests without it).
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: too little mana for Mind Control (%u of %u), the next priest takes over", fightS,
+            me->GetName(), me->GetPower(POWER_MANA), pMc->manaCost);
+        endJob("out of mana");
+        GoToRoleSpot();
+        return false;
+    }
+    else if (!m_faerMcLogMs || WorldTimer::getMSTimeDiff(m_faerMcLogMs, now) > 3000)
+    {
+        m_faerMcLogMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Faer] +%u s: %s: Mind Control not cast on %s, result %u (%.1f yd, sight %s; retries)", fightS,
+            me->GetName(), GetLogName(pTarget).c_str(), uint32(result), me->GetDistance(pTarget), me->IsWithinLOSInMap(pTarget) ? "yes" : "no");
+    }
+    return true;
+}
+
+// Show numbers / Check / Info view: the Mind Control priest, the add tanks, spot checks, settings, the fight now.
+std::vector<std::string> PartyBotAI::GetFaerAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::string> lines;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    if (bots.empty())
+    {
+        lines.push_back("no bots in the raid (Add Raid)");
+        return lines;
+    }
+    char text[512];
+    Player* pBackup = nullptr;
+    Player* pMc = GetFaerMcPriestOf(pGroup, leaderGuid, ex.faerMcPriest, &pBackup);
+    SpellEntry const* pSpell = pMc ? GetFaerMcSpell(pMc) : nullptr;
+    PartyBotAI const* pMcAI = pMc ? dynamic_cast<PartyBotAI const*>(pMc->AI()) : nullptr;
+    std::string const known = !pMc ? "-" : pSpell ? "known (spell " + std::to_string(pSpell->Id) + ")" : "NOT KNOWN";
+    snprintf(text, sizeof(text), "Mind Control: %s (priest%u wanted)%s, backup %s; Mind Control %s", pMc ? pMc->GetName() : "NO LIVING PRIEST",
+        uint32(ex.faerMcPriest), pMcAI && pMcAI->GetClassNumber() != ex.faerMcPriest ? " - the wanted priest is dead / missing" : "",
+        pBackup ? pBackup->GetName() : "none", known.c_str());
+    lines.push_back(text);
+    PartyBotTankSlotMap const& slots = bots.front().second->GetTankSlots();
+    static char const* const jobs[4] = { "Follower west", "Follower east", "Worshippers 1+2 (west)", "Worshippers 3+4 (east)" };
+    std::string tankLine;
+    for (uint8 ot = 1; ot <= 4; ++ot)
+    {
+        Player* pTank = GetFaerJobTank(slots, ot, bots.front().first);
+        Player* pOwn = GetFaerSlotTank(slots, uint8(PB_TANK_SLOT_OT1 + ot - 1), bots.front().first);
+        tankLine += (tankLine.empty() ? "" : "; ") + std::string("OT") + std::to_string(ot) + " " + jobs[ot - 1] + ": " +
+            (pTank ? pTank->GetName() : "NOBODY") + (pTank && pTank != pOwn ? " (stand-in)" : "");
+    }
+    lines.push_back("Add tanks: " + tankLine);
+    std::vector<PartyBotSpot> const spots = GetSpots(leaderGuid, PB_FAER_MAP);
+    auto const d2 = [](PartyBotSpot const* a, PartyBotSpot const* b) { return std::hypot(a->x - b->x, a->y - b->y); };
+    PartyBotSpot const* pMcSpot = FindSpot(spots, "mcpriest");
+    PartyBotSpot const* pHealer = FindSpot(spots, "healer");
+    PartyBotSpot const* pRanged = FindSpot(spots, "ranged");
+    PartyBotSpot const* pMt = FindSpot(spots, "mt");
+    std::string missing;
+    for (char const* name : { "pre_raid", "pre_mt", "mt", "ot1", "ot2", "ot3", "ot4", "melee", "healer", "ranged", "mcpriest" })
+        if (!FindSpot(spots, name))
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+        lines.push_back("Spots not saved: " + missing);
+    for (char const* name : { "ot3", "ot4" })
+        if (PartyBotSpot const* p = FindSpot(spots, name))
+        {
+            float const toHer = std::hypot(p->x - 3353.25f, p->y + 3620.1f);
+            snprintf(text, sizeof(text), "spot %s (worshippers): %.0f yd from her spawn%s; %s", name, toHer, toHer < 15.0f ? " - near: AoE / cleave risk" : "",
+                pMcSpot ? (std::to_string(int(d2(p, pMcSpot) + 0.5f)) + " yd from mcpriest" + (d2(p, pMcSpot) > 16.0f ? " - TOO FAR (Mind Control 20 yd, the worshipper stands beside its tank)" : "")).c_str() : "mcpriest not saved");
+            lines.push_back(text);
+        }
+    for (char const* name : { "ot1", "ot2" })
+        if (PartyBotSpot const* p = FindSpot(spots, name))
+        {
+            float const toHeal = pHealer ? d2(p, pHealer) : 0.0f;
+            snprintf(text, sizeof(text), "spot %s (Follower): %s", name, pHealer ? (std::to_string(int(toHeal + 0.5f)) + " yd from healer" +
+                (toHeal < 15.0f ? " - TOO NEAR (Silence 10 yd round the Follower)" : "")).c_str() : "healer not saved");
+            lines.push_back(text);
+        }
+    if (pHealer)
+    {
+        std::string tooFar;
+        for (char const* name : { "mt", "ot1", "ot2", "ot3", "ot4", "mcpriest" })
+            if (PartyBotSpot const* p = FindSpot(spots, name))
+                if (d2(p, pHealer) > 36.0f)
+                    tooFar += (tooFar.empty() ? "" : ", ") + std::string(name) + " " + std::to_string(int(d2(p, pHealer) + 0.5f)) + " yd";
+        lines.push_back("Healer reach (40 yd): " + (tooFar.empty() ? std::string("all tank spots and mcpriest within 36 yd") : "TOO FAR: " + tooFar));
+    }
+    if (pRanged && pMt)
+        lines.push_back("Ranged to MT: " + std::to_string(int(d2(pRanged, pMt) + 0.5f)) + " yd" + (d2(pRanged, pMt) > 30.0f ? " - over 30 yd (Frostbolt / Shadow Bolt reach)" : ""));
+    snprintf(text, sizeof(text), "Settings: Mind Control %u s before her Enrage, Embrace %s, worshipper tanks stop hitting below %u%%", uint32(ex.faerAheadS),
+        ex.faerEmbraceNow ? "at once (Enrage only 30 s later)" : "after her Enrage (60 s free)", uint32(ex.faerStopPct));
+    lines.push_back(text);
+    {
+        std::lock_guard<std::mutex> lock(s_faerMutex);
+        auto const itr = s_faer.find(bots.front().first->GetInstanceId());
+        if (itr != s_faer.end() && itr->second.fightStartMs)
+        {
+            PartyBotFaerState const& st = itr->second;
+            uint32 const now = WorldTimer::getMSTime();
+            snprintf(text, sizeof(text), "Now: +%u s, %s, next Enrage in %.0f s, Enrages %u, Embraces %u, worshippers sacrificed %u / killed %u, Followers dead %u",
+                WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS, st.enraged ? "ENRAGED" : "not enraged",
+                float(int32(st.nextEnrageMs - now)) / 1000.0f, st.enrages, st.embraces, uint32(st.sacrificed.size()), st.worshippersKilled, st.followersDead);
             lines.push_back(text);
         }
     }

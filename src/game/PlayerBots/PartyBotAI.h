@@ -414,6 +414,13 @@ struct PartyBotPlanExtras
     uint8 gothLiveFirst = 0;              // "gothlive rider|dk|trainee": live kill order starts with this add (then the guide order)
     uint8 gothDeadFirst = 0;              // "gothdead trainee|rider|dk|horse": dead kill order starts with this ghost (then the guide order)
     uint8 gothDpsWait = 3;                // "gothdpswait <s>": after his teleport his side's damage dealers wait until a tank has him (at most s)
+    // 48 Grand Widow Faerlina (plan line faerlina; user 2026-11-29 "proceed with whatever tactic you think is best"; every value a
+    // panel control):
+    bool faer = false;                    // "faerlina": add tank jobs, worshippers spared, priest Mind Control + Widow's Embrace, [Faer] log
+    uint8 faerMcPriest = 3;               // "faermc <n>": the Mind Control priest (priest<n>; dead / missing: the next priest) (1-5)
+    uint8 faerAheadS = 8;                 // "faerahead <s>": the Mind Control cast starts this long before her next Enrage (3-20)
+    uint8 faerEmbraceNow = 0;             // "faerembrace after|now": after = Embrace once she enrages (60 s free); now = at once (30 s delay)
+    uint8 faerStopPct = 50;               // "faerstop <pct>": worshipper tanks stop hitting a worshipper below this health (0 = never stop)
     uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -1184,7 +1191,7 @@ public:
     // the kill line although they never fight, [Maex] log lines; Web Spray pre-heal by the burst timer (burst .. every).
     bool IsMaexPlan() const;
     bool UpdateMaex();                                   // Necrotic Poison on a tank cured first; the [Maex] log (first living bot)
-    bool MayShamanCure() const { return IsMaexPlan(); }  // shaman Cure Poison / Cure Disease (new 2026-11-26): Maexxna plan only
+    bool MayShamanCure() const { return IsMaexPlan() || IsFaerPlan(); } // shaman Cure Poison / Cure Disease (new 2026-11-26): Maexxna + 48 Faerlina plans only
     bool IsMaexHold(Unit const* pTarget) const;          // damage dealers leave her alone at <= 34% until the next Web Spray
     void LogMaex(Creature* pMaex);
     SpellEntry const* GetTimedBurstDue(Creature* pBoss) const; // burst .. every: the timed burst due within PB_BURST_PREP_MS
@@ -1253,6 +1260,16 @@ public:
     static int8 GetGothikAssignedSide(Group* pGroup, ObjectGuid leaderGuid, Player const* pMember, PartyBotPlanExtras const& ex); // 0 live, 1 dead
     static std::string GetGothikPullerName(Group* pGroup, ObjectGuid leaderGuid);
     static std::vector<std::string> GetGothikAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
+    // 48 Grand Widow Faerlina (plan line faerlina): OT1 / OT2 hold the Followers, OT3 / OT4 two Worshippers each on their spots; the
+    // worshippers are never attacked by anyone else; the Mind Control priest walks to spot mcpriest before each Enrage, controls a
+    // worshipper, walks it to her and casts Widow's Embrace (kills it, removes her Enrage); [Faer] log lines.
+    bool IsFaerPlan() const;
+    bool UpdateFaerlina();                               // add tank jobs; the raid-wide [Faer] state; true = tick used
+    bool UpdateFaerMcJob();                              // the Mind Control priest (owns the bot like the orb job); true = tick used
+    bool IsFaerForbidden(Unit const* pTarget) const;     // a worshipper for everyone but its tank
+    Unit* GetFaerTankTarget() const;                     // add tank: the add it keeps (nullptr = no job now: generic tank rules)
+    bool IsFaerMcPriest() const;                         // this bot does the Mind Control now
+    static std::vector<std::string> GetFaerAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1605,6 +1622,16 @@ public:
     uint32 m_gothPullLogMs = 0;                   // pull mage: last "cannot cast" line
     uint32 m_gothGuardLogMs = 0;                  // last "stopped a walk across the gate" line
     uint32 m_gothTauntLogMs = 0;                  // last taunt attempt line
+    // 48 Faerlina
+    uint8 m_faerMc = 0;                           // Mind Control job: 0 none, 1 walk to spot mcpriest, 2 cast, 3 control
+    ObjectGuid m_faerMcTarget;                    // the worshipper it casts at / controls
+    uint32 m_faerMcStateMs = 0;                   // when the job state began
+    uint32 m_faerMcMoveMs = 0;                    // last move order (walk / the controlled worshipper)
+    uint32 m_faerMcLogMs = 0;                     // last repeated job line
+    bool m_faerMcEmbraced = false;                // the controlled worshipper started Widow's Embrace
+    uint32 m_faerTankMoveMs = 0;                  // add tank: last move order
+    uint32 m_faerTankLogMs = 0;                   // add tank: last repeated line
+    ObjectGuid m_faerTankLogged;                  // add tank: the add of the last "fetches" line
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
