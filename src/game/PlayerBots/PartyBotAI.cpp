@@ -20038,7 +20038,9 @@ bool PartyBotAI::UpdateTankRotation()
         uint8 const slot = GetSlotOf(slots, pMember);
         if (!pAI || pAI->m_role != ROLE_TANK || slot == PB_TANK_SLOT_NONE || pAI->m_roleSpotName.empty())
             continue;
-        if (isFrontOt(pAI->m_roleSpotName))
+        // 2026-11-29 Firemaw (user 22:3x: "MT is not getting rid of stacks during Wing Buffet, no one takes his spot", MT at 22
+        // stacks): the MT rotates out too, while OT1 holds him through the Wing Buffet; a ready backup takes spot mt.
+        if (isFrontOt(pAI->m_roleSpotName) || (pAI->m_roleSpotName == "mt" && pBoss->GetEntry() == 11983))
         {
             if (!pOld && pMember != pBoss->GetVictim() && stacksOf(pMember) >= rotate)
             {
