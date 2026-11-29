@@ -14227,8 +14227,7 @@ static std::vector<std::pair<Player*, PartyBotAI*>> GetSweepRogues(Player* pLead
 
 std::string PartyBotAI::StartSweep(Player* pLeader)
 {
-    if (pLeader->IsGameMaster())
-        return "!Turn GM mode off first (.gm off): enemies ignore a GM, so the prep would not match a real run.";
+    // User 2026-11-29: the sweep runs in GM mode too (the user watches as a GM, the bots fight; was "Turn GM mode off first").
     if (GetSpots(pLeader->GetObjectGuid(), pLeader->GetMapId()).empty())
         return "!No saved spots on this map. Save them with .partybot spot save <name>";
 
