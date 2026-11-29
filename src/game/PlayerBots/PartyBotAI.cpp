@@ -1605,6 +1605,12 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         m_block = PB_BLOCK_ORB;
         return;
     }
+    // 49 Razuvious: a Mind Control priest's job owns the bot the same way (walk, cast, steer the understudy, hand it back).
+    if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateRazMcJob())
+    {
+        m_block = PB_BLOCK_ORB;
+        return;
+    }
 
     // 38 Thaddius: a server slide (Magnetic Pull, the jump down to his floor) owns the bot until it lands.
     if (m_initialized && me->IsInWorld() && !me->IsBeingTeleported() && UpdateThadSlide())
@@ -2082,6 +2088,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 23: bombed (Burning Adrenaline): to the bomb spot (sets the hold spot, fighting goes on from there).
     UpdateBombWalk();
 
+    // User 2026-11-29 (rule for every boss plan): priests shield the tanks in the first seconds after B-Go.
+    if (UpdatePullShield())
+        return;
     // 2026-11-18 Nefarian plan lines: phase spots, class calls, mind-control polymorph, fear prep, gather.
     if (UpdateNefarian())
         return;
@@ -2133,6 +2142,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
         return;
     // 48 Faerlina plan (line faerlina): add tank jobs (fetch, taunt, hold on its spot, spare the worshippers); [Faer] log lines.
     if (UpdateFaerlina())
+        return;
+    // 49 Razuvious plan (line razuvious): OT holds of the free understudies, MT backup while he is loose, B-Go MT pull; [Raz] log lines.
+    if (UpdateRazuvious())
         return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
@@ -7302,6 +7314,9 @@ uint8 PartyBotAI::GetSlotOf(PartyBotTankSlotMap const& slots, Unit const* pUnit)
 
 uint8 PartyBotAI::GetHealPriority(Unit const* pUnit) const
 {
+    // 49 Razuvious: the tanking (controlled) understudy is healed like the MT.
+    if (pUnit->GetTypeId() == TYPEID_UNIT && IsRazTankUnderstudy(pUnit))
+        return 2;
     if (pUnit->GetTypeId() != TYPEID_PLAYER || !me->GetGroup())
         return 0;
     // 23: with tank healers assigned, raid healers give tanks no priority until they drop below 50%.
@@ -7897,7 +7912,7 @@ bool PartyBotAI::UpdateHealerHeals()
             }
             return;
         }
-        bool const tank = GetSlotOf(tankSlots, pUnit) != PB_TANK_SLOT_NONE;
+        bool const tank = GetSlotOf(tankSlots, pUnit) != PB_TANK_SLOT_NONE || IsRazTankUnderstudy(pUnit);
         uint8 const prio = GetHealPriority(pUnit);
         if (tank && pct < 95.0f && GetIncomingdamage(pUnit) > 0)
             hitTanks.push_back(pUnit);
@@ -7931,6 +7946,10 @@ bool PartyBotAI::UpdateHealerHeals()
             if (!raid)
                 if (Pet* pPet = pMember->GetPet())
                     consider(pPet, true);
+            // 49 Razuvious: a member's controlled understudy (healed like a tank).
+            if (Unit* pCharm = pMember->GetCharm())
+                if (IsRazTankUnderstudy(pCharm))
+                    consider(pCharm, false);
         }
     }
     else
@@ -8232,6 +8251,9 @@ bool PartyBotAI::IsForbiddenTarget(Unit const* pTarget) const
         return true;
     // 48 Faerlina: a worshipper is only its tank's (it must live for the Mind Control).
     if (IsFaerForbidden(pTarget))
+        return true;
+    // 49 Razuvious: understudies for everyone (they tank him / wait for the next Mind Control); him for tanks unless the MT and he is loose.
+    if (IsRazForbidden(pTarget))
         return true;
 
     if (m_orderOverridesCC && pTarget->GetObjectGuid() == m_orderedTargetGuid)
@@ -11211,6 +11233,34 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
             else
                 problem("faerembrace needs after or now");
         }
+        else if (key == "razuvious")
+            profile.extras.raz = true; // 49: Razuvious rules (creature, spell and spot names are fixed in the code; no arguments)
+        else if (key == "razmc1" || key == "razmc2" || key == "razahead" || key == "razswap" || key == "razswappct")
+        {
+            struct { char const* name; uint8* value; uint32 lo, hi; } const nums[] = {
+                { "razmc1", &profile.extras.razMc1, 1, 5 }, { "razmc2", &profile.extras.razMc2, 1, 5 },
+                { "razahead", &profile.extras.razAheadS, 5, 30 }, { "razswap", &profile.extras.razSwapS, 2, 15 },
+                { "razswappct", &profile.extras.razSwapPct, 0, 60 } };
+            for (auto const& num : nums)
+                if (key == num.name)
+                {
+                    uint32 value = 0;
+                    if (in >> value && value >= num.lo && value <= num.hi)
+                        *num.value = uint8(value);
+                    else
+                        problem(key + " needs a number " + std::to_string(num.lo) + "-" + std::to_string(num.hi));
+                }
+        }
+        else if (key == "razpull")
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (word == "priest" || word == "mt")
+                profile.extras.razPullMt = word == "mt" ? 1 : 0;
+            else
+                problem("razpull needs priest or mt");
+        }
         else if (key == "heiganp1" || key == "heiganreturn")
         {
             std::string word;
@@ -11823,6 +11873,16 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   priest<faermc> (dead: the next priest) walks to spot mcpriest faerahead <s> before her next Enrage, controls the\n"
             "#   Worshipper with the least health within reach, walks it to her and casts Widow's Embrace (faerembrace after: once she\n"
             "#   enrages = no Enrage for 60 s; now: at once = Enrage only 30 s later). [Faer] lines.\n"
+            "# razuvious: Instructor Razuvious. Only a Mind-Controlled understudy tanks him. B-Go (razpull priest): priest<razmc1> on spot\n"
+            "#   mcpull waits until he is 36+ yd away, controls the nearest understudy, it taunts him + Shield Wall (razpull mt: the MT\n"
+            "#   pulls with Shield Wall, the first control takes him over). The other priest (razmc2; dead / no mana: the next priest) on\n"
+            "#   spot mcpriest controls a fresh understudy when the tanking control has razahead <s> left; it waits beside him and taunts\n"
+            "#   + Shield Walls when razswap <s> are left or the tanking one is below razswappct <pct>; the old one is walked to its\n"
+            "#   off-tank and released. Shield Wall whenever ready. The understudy holds him ON spot mt (it stands past it). OT1-OT4\n"
+            "#   (Defensive Stance) chase + Taunt the free understudies and hold them on spots ot1-ot4 (white hits above 50%, Sunder\n"
+            "#   Armor); the MT taunts him only while he is loose (MT dead / Taunt not ready: an off-tank with nothing to hold). A control\n"
+            "#   that breaks early (resist roll): the priest shields itself. Healers heal the tanking understudy. Damage dealers stop at 90%\n"
+            "#   of its threat. Hide from Disrupting Shout: hidecast. [Raz] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -12161,6 +12221,16 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "faerahead " << uint32(ex.faerAheadS) << '\n';
         file << "faerembrace " << (ex.faerEmbraceNow ? "now" : "after") << '\n';
         file << "faerstop " << uint32(ex.faerStopPct) << '\n';
+    }
+    if (ex.raz)
+    {
+        file << "razuvious\n";
+        file << "razmc1 " << uint32(ex.razMc1) << '\n';
+        file << "razmc2 " << uint32(ex.razMc2) << '\n';
+        file << "razahead " << uint32(ex.razAheadS) << '\n';
+        file << "razswap " << uint32(ex.razSwapS) << '\n';
+        file << "razswappct " << uint32(ex.razSwapPct) << '\n';
+        file << "razpull " << (ex.razPullMt ? "mt" : "priest") << '\n';
     }
     if (ex.grobb)
     {
@@ -12803,7 +12873,7 @@ PartyBotPlanSwitches PartyBotAI::GetPlanSwitches(ObjectGuid leaderGuid)
 void PartyBotAI::SetPlanSwitches(ObjectGuid leaderGuid, PartyBotPlanSwitches const& switches)
 {
     std::lock_guard<std::mutex> lock(s_bossMutex);
-    if (!switches.dpsPause && !switches.nuke && !switches.swapOff && !switches.ktGo && !switches.gothGo) // 35: ktGo, 47: gothGo too
+    if (!switches.dpsPause && !switches.nuke && !switches.swapOff && !switches.ktGo && !switches.gothGo && !switches.razGo) // 35: ktGo, 47: gothGo, 49: razGo too
         s_planSwitches.erase(leaderGuid);
     else
         s_planSwitches[leaderGuid] = switches;
@@ -15687,6 +15757,9 @@ std::string PartyBotAI::GetPrepareSpotName() const
     // once), everyone else on pre_raid.
     if (IsFaerPlan() && m_role == ROLE_TANK && FindSpot(spots, "pre_mt"))
         return "pre_mt";
+    // 49 Razuvious (aggro 33 yd + sight on his patrol): everyone waits on pre_raid, the MT too (B-Go: the pull priest / the MT).
+    if (IsRazPlan() && FindSpot(spots, "pre_raid"))
+        return "pre_raid";
     if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan() || IsFaerPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     // 47 Gothik: Get in position = its side's spot (the dead side walks through the open gate before the pull).
@@ -17020,6 +17093,23 @@ bool PartyBotAI::UpdateThreatCap()
         // 45 Anub'Rekhan (user test 22:39: at +53 s melee warrior Yuy 34.2k > MT 30.7k, he turned to it; taunt immune, so a stop after
         // the turn is too late): damage dealers stop at PB_ANUB_THREAT_STOP of the tank he hits, attack again below PB_ANUB_THREAT_GO.
         // 46 Heigan (user test 12:00:08: he turned to mage Xofeguv, ran to spot plat, Mana Burn killed the casters; taunt immune): the same.
+        // 49 Razuvious: the same against the understudy he hits (no player tanks him); he on a non-understudy (loose): everyone stops.
+        if (!why && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && pBoss->GetEntry() == 16061 && IsRazPlan())
+            if (Unit* pHolder = pBoss->GetVictim())
+            {
+                // User try 16:19 ("melee stand in the middle watching"): all damage dealers stopped 44 s while the MT held him. Only a
+                // non-tank, non-understudy holder stops them; on the MT (any tank slot) the same 90/80% rule against its threat.
+                bool const onTank = pHolder->IsPlayer() && GetSlotOf(GetTankSlots(), pHolder) != PB_TANK_SLOT_NONE;
+                if (!IsRazTankUnderstudy(pHolder) && !onTank)
+                    why = "Razuvious is loose (on a non-tank)";
+                else
+                {
+                    float const holderThreat = pBoss->GetThreatManager().getThreat(pHolder);
+                    float const mine = pBoss->GetThreatManager().getThreat(me);
+                    if (holderThreat > 0.0f && mine >= holderThreat * (m_threatCapped ? 0.80f : 0.90f))
+                        why = "Razuvious: 90% of the understudy's threat, again below 80%";
+                }
+            }
         if (!why && (m_role == ROLE_MELEE_DPS || m_role == ROLE_RANGE_DPS) && ((pBoss->GetEntry() == 15956 && IsAnubPlan()) ||
             (pBoss->GetEntry() == 15936 && IsHeiganPlan())))
             if (Unit* pTank = pBoss->GetVictim())
@@ -18611,6 +18701,7 @@ bool PartyBotAI::UpdateStunCover()
 // pull, then <every> s after the last cast start); a cast that does not come within PB_CAST_HIDE_LATE_MS of its time is no
 // longer waited for (the next cast start hides everyone again).
 #define PB_CAST_HIDE_LATE_MS 6000
+#define PB_CAST_HIDE_INSTANT_AFTER_MS 1500 // 49: an instant hidecast spell: still hidden this long after its scheduled time
 static std::map<ObjectGuid, uint32> s_castHideFightStartMs, s_castHideCastStartMs;
 char const* PartyBotAI::CastHideDue(Creature* pBoss, PartyBotPlanExtras const& extras) const
 {
@@ -18635,6 +18726,32 @@ char const* PartyBotAI::CastHideDue(Creature* pBoss, PartyBotPlanExtras const& e
         }
     if (!extras.hideCastEvery)
         return nullptr;
+    // 49 Razuvious (Disrupting Shout has no cast time: no cast start is ever seen, the timer stopped after the first one): when every
+    // listed spell is instant, the fixed schedule first + n x every from his fight start (Chromaggus' breaths have cast times: unchanged).
+    bool allInstant = true;
+    for (uint32 id : extras.hideCastSpells)
+        if (SpellEntry const* pEntry = sSpellMgr.GetSpellEntry(id))
+            allInstant = allInstant && pEntry->CastingTimeIndex == 1;
+    if (allInstant)
+    {
+        int32 const since = int32(WorldTimer::getMSTimeDiff(s_castHideFightStartMs[guid], now));
+        int32 const first = int32(extras.hideCastFirst * IN_MILLISECONDS), every = int32(extras.hideCastEvery * IN_MILLISECONDS);
+        int32 const ahead = int32(extras.hideCastAhead * IN_MILLISECONDS);
+        int32 untilNext, sinceLast;
+        if (since < first)
+        {
+            untilNext = first - since;
+            sinceLast = INT32_MAX;
+        }
+        else
+        {
+            sinceLast = (since - first) % every;
+            untilNext = every - sinceLast;
+        }
+        if (untilNext <= ahead || sinceLast <= PB_CAST_HIDE_INSTANT_AFTER_MS)
+            return "shout due";
+        return nullptr;
+    }
     auto const itr = s_castHideCastStartMs.find(guid);
     int32 const sinceAnchor = itr != s_castHideCastStartMs.end() ? int32(WorldTimer::getMSTimeDiff(itr->second, now)) :
         int32(WorldTimer::getMSTimeDiff(s_castHideFightStartMs[guid], now));
@@ -31732,6 +31849,57 @@ static int8 FhmIndexOf(uint32 entry)
 // checks saw nothing): a tank one priest shielded after this B-Go is claimed for the others (by leader; new list at the next B-Go).
 static std::mutex s_fhmShieldMutex;
 static std::map<ObjectGuid, std::pair<uint32, std::set<ObjectGuid>>> s_fhmShielded;
+// User 2026-11-29 ("a strict pre-pull priest shield on tanks or whatever needs to absorb damage on pull, on all fights, so it's a rule"):
+// every boss plan, in the first PB_PULL_SHIELD_MS after B-Go (MarkBossGo; with a sweep: when the pull itself starts), every priest
+// healer shields a tank that does not fight yet (no Weakened Soul / absorb, heal range, sight), MT first, then OT1.., one priest per
+// tank (claim list). Four Horsemen keeps its own corner-tank version (UpdateFhmPullShield). Instant: also during the pull wait.
+#define PB_PULL_SHIELD_MS 8000
+static std::map<ObjectGuid, std::pair<uint32, std::set<ObjectGuid>>> s_pullShield; // leader -> (B-Go ms, shielded tanks); s_fhmShieldMutex
+void PartyBotAI::MarkBossGo(ObjectGuid leaderGuid)
+{
+    std::lock_guard<std::mutex> lock(s_fhmShieldMutex);
+    s_pullShield[leaderGuid] = { WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1, {} };
+}
+
+bool PartyBotAI::UpdatePullShield()
+{
+    if (me->GetClass() != CLASS_PRIEST || m_role != ROLE_HEALER || !m_spells.priest.pPowerWordShield || me->IsInCombat() ||
+        me->IsNonMeleeSpellCasted(false) || !HasActiveBossProfile(m_leaderGuid) || IsFhmPlan())
+        return false;
+    Group* pGroup = me->GetGroup();
+    if (!pGroup)
+        return false;
+    std::lock_guard<std::mutex> lock(s_fhmShieldMutex);
+    auto const itr = s_pullShield.find(m_leaderGuid);
+    if (itr == s_pullShield.end() || WorldTimer::getMSTimeDiff(itr->second.first, WorldTimer::getMSTime()) >= PB_PULL_SHIELD_MS)
+        return false;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    Player* pBest = nullptr;
+    uint8 bestSlot = 255;
+    for (GroupReference* ref = pGroup->GetFirstMember(); ref != nullptr; ref = ref->next())
+    {
+        Player* pMember = ref->getSource();
+        if (!pMember || itr->second.second.count(pMember->GetObjectGuid()) || !pMember->IsAlive() || !pMember->IsInMap(me) ||
+            pMember->IsInCombat() || pMember->HasAura(6788) /* Weakened Soul */ || pMember->HasAuraType(SPELL_AURA_SCHOOL_ABSORB))
+            continue;
+        uint8 const slot = GetSlotOf(slots, pMember);
+        if (slot == PB_TANK_SLOT_NONE || !me->IsWithinDist(pMember, HEAL_TARGET_RANGE) || !me->IsWithinLOSInMap(pMember) ||
+            !CanTryToCastSpell(pMember, m_spells.priest.pPowerWordShield))
+            continue;
+        if (!pBest || slot < bestSlot)
+        {
+            pBest = pMember;
+            bestSlot = slot;
+        }
+    }
+    if (!pBest || DoCastSpell(pBest, m_spells.priest.pPowerWordShield) != SPELL_CAST_OK)
+        return false; // global cooldown / nothing to do: again next tick
+    itr->second.second.insert(pBest->GetObjectGuid());
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Pull] %s: Power Word: Shield on %s %s before the pull", me->GetName(),
+        GetTankSlotName(bestSlot).c_str(), pBest->GetName());
+    return true;
+}
+
 bool PartyBotAI::UpdateFhmPullShield()
 {
     if (me->GetClass() != CLASS_PRIEST || m_role != ROLE_HEALER || !m_spells.priest.pPowerWordShield || me->IsInCombat() ||
@@ -43219,6 +43387,1165 @@ std::vector<std::string> PartyBotAI::GetFaerAssignText(Group* pGroup, ObjectGuid
             snprintf(text, sizeof(text), "Now: +%u s, %s, next Enrage in %.0f s, Enrages %u, Embraces %u, worshippers sacrificed %u / killed %u, Followers dead %u",
                 WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS, st.enraged ? "ENRAGED" : "not enraged",
                 float(int32(st.nextEnrageMs - now)) / 1000.0f, st.enrages, st.embraces, uint32(st.sacrificed.size()), st.worshippersKilled, st.followersDead);
+            lines.push_back(text);
+        }
+    }
+    return lines;
+}
+
+// ==========================================================================================================================
+// 49 Instructor Razuvious (plan line razuvious; user picked 2026-11-29: priest Mind Control pull, 2 priests alternate, hide before each
+// Disrupting Shout; facts boss_razuvious.cpp + DB + SpellAuras.cpp, NAXX_REST_CHECKLIST.md 7, RAZUVIOUS_BRIEF.md differences in
+// PROJECT_STATE.md). Script: melee ~20,116 / 3.5 s; Unbalancing Strike 26613 first 30 s then every 30 s on his target (350% weapon,
+// -100 defense 6 s); Disrupting Shout 29107 first 15 s then every 25 s: mana burn + 2x damage to mana users within 45 yd IN HIS SIGHT
+// (hidecast). 4 Deathknight Understudies 16803 (level 60, 91,560 hp) summoned at 4 fixed points; controlled: Taunt 29060 (cooldown
+// 60 s) + Shield Wall 29061 (-75%, 20 s, cooldown 30 s). Charm end (core): the understudy attacks the priest with threat = its max
+// health and gets Mind Exhaustion 29051 (charm immune 60 s). 80 linked creatures of the wing join his aggro (plan clear line).
+// ==========================================================================================================================
+#define PB_RAZ_MAP 533
+#define PB_RAZ_ENTRY 16061
+#define PB_RAZ_UNDERSTUDY 16803
+#define PB_RAZ_TAUNT 29060
+#define PB_RAZ_SHIELD_WALL 29061
+#define PB_RAZ_STRIKE 26613
+#define PB_RAZ_EXHAUSTION 29051
+#define PB_RAZ_SEARCH 200.0f
+#define PB_RAZ_TICK_MS 250
+#define PB_RAZ_STRIKE_MS 30000        // script: Unbalancing Strike every 30 s (first 30 s after the pull)
+#define PB_RAZ_SW_AHEAD_MS 4000       // Shield Wall this long before the next Strike
+#define PB_RAZ_SW_HP_PCT 40.0f        // ... or when the tanking understudy is below this
+#define PB_RAZ_PULL_SAFE_YD 36.0f     // the pull priest casts only while he is this far (aggro 33 yd + sight)
+#define PB_RAZ_MC_RANGE 20.0f         // Mind Control range
+#define PB_RAZ_SPOT_REACHED 1.5f
+#define PB_RAZ_HANDBACK_YD 4.0f
+#define PB_RAZ_RELEASE_LAST_MS 2000  // release anyway when the control has this little left (else it ends on its own, anywhere)
+#define PB_RAZ_LEASH_YD 18.0f        // the controlled understudy stays this close to its priest (Mind Control breaks at 21.25 yd)
+#define PB_RAZ_MT_SPOT_YD 3.0f        // he is held within this of spot mt (the hide spots are computed for him on spot mt)
+#define PB_RAZ_MT_BEYOND_MAX_YD 7.0f  // the tanking understudy stands his melee distance (both reaches, at most this) past spot mt, seen from him
+#define PB_RAZ_OT_HIT_PCT 50.0f       // off-tanks auto-attack their free understudy above this health (threat), below: taunt only        // the tanking understudy walks him back to spot mt when he is farther than this
+// The script's 4 understudy points (boss_razuvious.cpp addPositions): understudy jobs OT1..OT4 by the nearest point at the pull.
+static float const s_razPoints[4][2] = { { 2757.48f, -3111.52f }, { 2762.05f, -3084.47f }, { 2778.91f, -3114.14f }, { 2781.87f, -3088.19f } };
+
+struct PartyBotRazState
+{
+    ObjectGuid bossGuid;
+    uint32 tickMs = 0, fightStartMs = 0, nextStrikeMs = 0, lastStrikeMs = 0;
+    ObjectGuid activePriest, activeUnit;  // the priest whose understudy tanks him, that understudy
+    std::map<ObjectGuid, uint8> jobs;     // understudy -> OT number (1..4)
+    bool loose = false;
+    uint32 looseSinceMs = 0, looseTotalMs = 0, looseEvents = 0;
+    std::string looseOn;
+    uint32 strikes = 0, strikesShielded = 0, controls = 0, swaps = 0, mcFailed = 0, lostEarly = 0, understudyDeaths = 0;
+    std::set<ObjectGuid> deadLogged;
+};
+static std::mutex s_razMutex;
+static std::map<uint32, PartyBotRazState> s_raz; // by instance id
+
+struct PartyBotRazView
+{
+    bool fighting = false, loose = false;
+    uint32 fightStartMs = 0, nextStrikeMs = 0;
+    ObjectGuid activePriest, activeUnit;
+    std::map<ObjectGuid, uint8> jobs;
+};
+
+static PartyBotRazView GetRazView(Player const* pMe)
+{
+    PartyBotRazView v;
+    std::lock_guard<std::mutex> lock(s_razMutex);
+    auto const itr = s_raz.find(pMe->GetInstanceId());
+    if (itr == s_raz.end() || !itr->second.fightStartMs)
+        return v;
+    PartyBotRazState const& st = itr->second;
+    v.fighting = true;
+    v.loose = st.loose;
+    v.fightStartMs = st.fightStartMs;
+    v.nextStrikeMs = st.nextStrikeMs;
+    v.activePriest = st.activePriest;
+    v.activeUnit = st.activeUnit;
+    v.jobs = st.jobs;
+    return v;
+}
+
+static Creature* GetRazControlled(Player const* pPriest)
+{
+    Unit* pCharm = pPriest ? pPriest->GetCharm() : nullptr;
+    return pCharm && pCharm->GetTypeId() == TYPEID_UNIT && pCharm->GetEntry() == PB_RAZ_UNDERSTUDY ? pCharm->ToCreature() : nullptr;
+}
+
+// The Mind Control priests in turn order: priest<razmc1>, priest<razmc2>, then the other priests by number; alive, Mind Control known,
+// its mana, no job running (busy priests left out).
+static std::vector<Player*> GetRazMcOrder(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex, bool freeOnly)
+{
+    std::vector<std::tuple<int, uint32, Player*>> list;
+    for (auto const& bot : GetGrobbBots(pGroup, leaderGuid))
+    {
+        if (bot.first->GetClass() != CLASS_PRIEST || !bot.first->IsAlive())
+            continue;
+        SpellEntry const* pMc = GetFaerMcSpell(bot.first);
+        if (!pMc || bot.first->GetPower(POWER_MANA) < pMc->manaCost)
+            continue;
+        if (freeOnly && (bot.second->GetRazMcState() != 0 || GetRazControlled(bot.first)))
+            continue;
+        uint32 const number = bot.second->GetClassNumber();
+        int const rank = number == ex.razMc1 ? 0 : number == ex.razMc2 ? 1 : 2;
+        list.emplace_back(rank, number, bot.first);
+    }
+    std::sort(list.begin(), list.end(), [](auto const& a, auto const& b)
+        { return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) < std::get<0>(b) : std::get<1>(a) < std::get<1>(b); });
+    std::vector<Player*> order;
+    for (auto const& entry : list)
+        order.push_back(std::get<2>(entry));
+    return order;
+}
+
+bool PartyBotAI::IsRazPlan() const
+{
+    if (me->GetMapId() != PB_RAZ_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.raz;
+}
+
+bool PartyBotAI::IsRazTankUnderstudy(Unit const* pUnit) const
+{
+    if (!pUnit || pUnit->GetTypeId() != TYPEID_UNIT || pUnit->GetEntry() != PB_RAZ_UNDERSTUDY || !pUnit->IsAlive() || !IsRazPlan())
+        return false;
+    Unit const* pCharmer = pUnit->GetCharmer();
+    return pCharmer && pCharmer->IsPlayer() && me->GetGroup() && me->GetGroup()->IsMember(pCharmer->GetObjectGuid());
+}
+
+bool PartyBotAI::IsRazForbidden(Unit const* pTarget) const
+{
+    if (!pTarget || pTarget->GetTypeId() != TYPEID_UNIT || !IsRazPlan())
+        return false;
+    if (pTarget->GetEntry() == PB_RAZ_UNDERSTUDY)
+        return true; // nobody hits an understudy (the off-tanks only taunt them)
+    if (pTarget->GetEntry() != PB_RAZ_ENTRY || m_role != ROLE_TANK)
+        return false;
+    // Tanks: only the MT, and only while he is loose (not on a controlled understudy) or on the MT itself.
+    if (GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT)
+        return true;
+    Unit const* pVictim = pTarget->GetVictim();
+    return pVictim && pVictim != me && IsRazTankUnderstudy(pVictim);
+}
+
+// Raid-wide state + [Raz] lines (s_razMutex held).
+static void TickRazState(Creature* pBoss, PartyBotRazState& st, uint32 now, PartyBotAI const* pAI)
+{
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        st.nextStrikeMs = now + PB_RAZ_STRIKE_MS;
+        std::list<Creature*> found;
+        pBoss->GetCreatureListWithEntryInGrid(found, PB_RAZ_UNDERSTUDY, PB_RAZ_SEARCH);
+        std::vector<Creature*> adds;
+        for (Creature* pAdd : found)
+            if (pAdd->IsAlive())
+                adds.push_back(pAdd);
+        for (uint8 point = 0; point < 4; ++point)
+        {
+            Creature* pBest = nullptr;
+            for (Creature* pAdd : adds)
+                if (!st.jobs.count(pAdd->GetObjectGuid()) && (!pBest ||
+                    std::hypot(pAdd->GetPositionX() - s_razPoints[point][0], pAdd->GetPositionY() - s_razPoints[point][1]) <
+                    std::hypot(pBest->GetPositionX() - s_razPoints[point][0], pBest->GetPositionY() - s_razPoints[point][1])))
+                    pBest = pAdd;
+            if (pBest)
+                st.jobs[pBest->GetObjectGuid()] = uint8(point + 1);
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] pulled (on %s): %u understudies assigned to OT1-OT4; first Shout in 15 s, first Strike in 30 s",
+            pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody", uint32(st.jobs.size()));
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+
+    // The tanking understudy (the active priest's charm).
+    Player* pActive = st.activePriest.IsEmpty() ? nullptr : ObjectAccessor::FindPlayer(st.activePriest);
+    Creature* pActiveUnit = GetRazControlled(pActive);
+    if (!pActiveUnit && !st.activePriest.IsEmpty())
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: the tanking control ended (%s)", fightS,
+            !pActive ? "priest gone" : !pActive->IsAlive() ? "priest dead" : "no charm");
+        st.activePriest.Clear();
+        st.activeUnit.Clear();
+    }
+
+    // Loose: he hits someone who is no controlled understudy.
+    Unit* pVictim = pBoss->GetVictim();
+    // No tanking priest known (the pull, a control without a swap): the charmer of the controlled understudy he hits.
+    if (st.activePriest.IsEmpty() && pVictim && pVictim->GetTypeId() == TYPEID_UNIT && pVictim->GetEntry() == PB_RAZ_UNDERSTUDY &&
+        pVictim->GetCharmer() && pVictim->GetCharmer()->IsPlayer())
+    {
+        st.activePriest = pVictim->GetCharmer()->GetObjectGuid();
+        st.activeUnit = pVictim->GetObjectGuid();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s's understudy tanks him", fightS, pVictim->GetCharmer()->GetName());
+    }
+    bool const onUnderstudy = pVictim && pVictim->GetTypeId() == TYPEID_UNIT && pVictim->GetEntry() == PB_RAZ_UNDERSTUDY &&
+        pVictim->GetCharmer() && pVictim->GetCharmer()->IsPlayer();
+    bool const loose = pVictim && !onUnderstudy;
+    if (loose && (!st.loose || st.looseOn != pVictim->GetName()))
+    {
+        if (!st.loose)
+        {
+            ++st.looseEvents;
+            st.looseSinceMs = now;
+        }
+        st.looseOn = pVictim->GetName();
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: LOOSE: he hits %s (%.0f%%; %s)", fightS, pVictim->GetName(), pVictim->GetHealthPercent(),
+            pActiveUnit ? "a controlled understudy lives" : "no understudy controlled");
+    }
+    else if (!loose && st.loose)
+    {
+        uint32 const ms = WorldTimer::getMSTimeDiff(st.looseSinceMs, now);
+        st.looseTotalMs += ms;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: back on an understudy after %.1f s loose", fightS, ms / 1000.0f);
+    }
+    st.loose = loose;
+    if (!loose)
+        st.looseOn.clear();
+
+    // Unbalancing Strike landed (its -100 defense aura on his target): next one 30 s later.
+    if (pVictim && pVictim->HasAura(PB_RAZ_STRIKE) && (!st.lastStrikeMs || WorldTimer::getMSTimeDiff(st.lastStrikeMs, now) > 10000))
+    {
+        ++st.strikes;
+        st.lastStrikeMs = now;
+        st.nextStrikeMs = now + PB_RAZ_STRIKE_MS;
+        bool const wall = pVictim->HasAura(PB_RAZ_SHIELD_WALL);
+        if (wall)
+            ++st.strikesShielded;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: Unbalancing Strike %u on %s (%s, now %.0f%%; understudy threat %.0f)", fightS, st.strikes,
+            pVictim->GetName(), wall ? "Shield Wall up" : "NO SHIELD WALL", pVictim->GetHealthPercent(), pBoss->GetThreatManager().getThreat(pVictim));
+    }
+    else if (WorldTimer::getMSTimeDiff(st.nextStrikeMs, now) < 0x80000000 && WorldTimer::getMSTimeDiff(st.nextStrikeMs, now) > 3000)
+        st.nextStrikeMs += PB_RAZ_STRIKE_MS; // a Strike not seen (missed / dodged / no aura): keep the 30 s rhythm
+
+    // Understudy deaths.
+    for (auto const& job : st.jobs)
+    {
+        if (st.deadLogged.count(job.first))
+            continue;
+        Creature const* pAdd = pBoss->GetMap()->GetCreature(job.first);
+        if (pAdd && pAdd->IsAlive())
+            continue;
+        st.deadLogged.insert(job.first);
+        ++st.understudyDeaths;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: UNDERSTUDY (OT%u) DEAD (%u of 4; he is at %.0f%%)", fightS, uint32(job.second),
+            st.understudyDeaths, pBoss->GetHealthPercent());
+    }
+    (void)pAI;
+}
+
+bool PartyBotAI::UpdateRazuvious()
+{
+    if (!IsRazPlan())
+        return false;
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_RAZ_ENTRY, PB_RAZ_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    uint32 const instanceId = me->GetInstanceId();
+
+    // Shared state: fight over (summary), tick.
+    {
+        std::lock_guard<std::mutex> lock(s_razMutex);
+        auto const itr = s_raz.find(instanceId);
+        if (itr != s_raz.end())
+        {
+            Creature const* pOld = itr->second.bossGuid.IsEmpty() ? nullptr : me->GetMap()->GetCreature(itr->second.bossGuid);
+            if (!pOld || !pOld->IsAlive() || !pOld->IsInCombat())
+            {
+                PartyBotRazState const& st = itr->second;
+                if (st.fightStartMs)
+                {
+                    uint32 dead = 0, all = 0;
+                    for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                    {
+                        ++all;
+                        if (!bot.first->IsAlive())
+                            ++dead;
+                    }
+                    uint32 const looseMs = st.looseTotalMs + (st.loose ? WorldTimer::getMSTimeDiff(st.looseSinceMs, now) : 0);
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] fight over after %u s: %s (%.1f%%). Controls %u (swaps %u, Mind Control failed %u, "
+                        "tanking control lost early %u), Strikes %u (%u on Shield Wall), loose %u times (%u s in all), understudies dead %u, dead bots %u of %u",
+                        WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS, !pOld || !pOld->IsAlive() ? "RAZUVIOUS IS DEAD" :
+                        "Razuvious reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f, st.controls, st.swaps, st.mcFailed, st.lostEarly,
+                        st.strikes, st.strikesShielded, st.looseEvents, looseMs / IN_MILLISECONDS, st.understudyDeaths, dead, all);
+                }
+                s_raz.erase(itr);
+            }
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotRazState& st = s_raz[instanceId];
+            st.bossGuid = pBoss->GetObjectGuid();
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_RAZ_TICK_MS)
+            {
+                st.tickMs = now;
+                TickRazState(pBoss, st, now, this);
+            }
+        }
+    }
+
+    bool const fighting = pBoss && pBoss->IsInCombat();
+    PartyBotPlanSwitches switches = GetPlanSwitches(m_leaderGuid);
+    if (switches.razGo && fighting)
+    {
+        switches.razGo = false;
+        SetPlanSwitches(m_leaderGuid, switches);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] %s: B-Go done, he fights", me->GetName());
+    }
+    if (m_role != ROLE_TANK || !me->IsAlive() || !pBoss || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+        return false;
+    uint8 const slot = GetSlotOf(GetTankSlots(), me);
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    auto const moveTo = [this, now](float x, float y, float z)
+    {
+        m_razTankMoveMs = now;
+        me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
+    };
+    auto const holdHere = [this]()
+    {
+        SetHoldPosition(true);
+        m_holdMapId = me->GetMapId();
+        m_holdX = me->GetPositionX(); m_holdY = me->GetPositionY(); m_holdZ = me->GetPositionZ();
+    };
+    auto const castOn = [this](Unit* pTarget, SpellEntry const* pSpell)
+    {
+        return pSpell && CanTryToCastSpell(pTarget, pSpell) && DoCastSpell(pTarget, pSpell) == SPELL_CAST_OK;
+    };
+
+    // MT: B-Go with razpull mt: walks in and pulls with Shield Wall. In the fight: he loose (not on a controlled understudy) -> taunt,
+    // Shield Wall / Last Stand while he hits it; else it waits on spot mt (no hits on him).
+    if (slot == PB_TANK_SLOT_MT)
+    {
+        if (!fighting)
+        {
+            if (!switches.razGo || !ex.razPullMt)
+                return false;
+            // Its wait spot's hold would walk it back (spot walk): the pull walk is free until he fights.
+            m_prepareHold = false;
+            SetHoldPosition(false);
+            if (me->GetDistance(pBoss) <= 10.0f)
+                castOn(me, m_spells.warrior.pShieldWall);
+            if (me->GetVictim() != pBoss)
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] %s: B-Go: the MT pulls Razuvious (%.0f yd)", me->GetName(), me->GetDistance(pBoss));
+                AttackStart(pBoss);
+            }
+            return false;
+        }
+        PartyBotRazView const v = GetRazView(me);
+        uint32 const fightS = v.fighting ? WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS : 0;
+        Unit* pVictim = pBoss->GetVictim();
+        bool const loose = pVictim && !IsRazTankUnderstudy(pVictim);
+        if (loose)
+        {
+            m_prepareHold = false;
+            if (pVictim != me)
+            {
+                for (auto const& pSpell : m_spellListTaunt)
+                    if (!pSpell->IsAreaOfEffectSpell() && castOn(pBoss, pSpell))
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: MT %s taunts him off %s", fightS, me->GetName(), pVictim->GetName());
+                        return true;
+                    }
+            }
+            else
+            {
+                for (SpellEntry const* pSpell : { m_spells.warrior.pShieldWall, m_spells.warrior.pLastStand })
+                    if (pSpell && !me->HasAura(pSpell->Id) && castOn(me, pSpell))
+                    {
+                        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: MT %s uses %s (he hits it, %.0f%%)", fightS, me->GetName(),
+                            pSpell->SpellName[0].c_str(), me->GetHealthPercent());
+                        return true;
+                    }
+                // User try 16:27 (the first understudy took him only at +30 s: he stayed in his room, out of the 18 yd leash of the MC
+                // priest): while he hits the MT it walks him to spot mt (next to the MC priests), then fights him there.
+                PartyBotSpot const* pMtSpot = FindSpot(spots, "mt");
+                if (pMtSpot && me->GetDistance2d(pMtSpot->x, pMtSpot->y) > 3.0f)
+                {
+                    if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_razTankMoveMs, now) > 1000)
+                    {
+                        if (!m_razTankLogMs || WorldTimer::getMSTimeDiff(m_razTankLogMs, now) > 5000)
+                        {
+                            m_razTankLogMs = now;
+                            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: MT %s walks him to spot mt (%.0f yd)", fightS, me->GetName(),
+                                me->GetDistance2d(pMtSpot->x, pMtSpot->y));
+                        }
+                        moveTo(pMtSpot->x, pMtSpot->y, pMtSpot->z);
+                    }
+                    return true;
+                }
+            }
+            if (me->GetVictim() != pBoss)
+                AttackStart(pBoss);
+            return false;
+        }
+        // Not loose: no hits on him (an understudy holds him); back to spot mt's side.
+        if (me->GetVictim() == pBoss)
+        {
+            me->AttackStop(true);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: MT %s stops: an understudy has him again", fightS, me->GetName());
+        }
+        return false;
+    }
+
+    // OT1-OT4: hold the free understudy of its job on its own spot: taunt it whenever it is on someone else, never damage it.
+    if (!fighting || slot < PB_TANK_SLOT_OT1 || slot > PB_TANK_SLOT_OT1 + 3)
+        return false;
+    PartyBotRazView const v = GetRazView(me);
+    if (!v.fighting)
+        return false;
+    uint32 const fightS = WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS;
+    uint8 const myOt = uint8(slot - PB_TANK_SLOT_OT1 + 1);
+    // Try 17:03 + 17:37 (off-tanks cast only Mocking Blow = Battle Stance, 2 min cooldown, first at +32 s; Taunt 355 needs Defensive
+    // Stance, DB stance mask 131072): the job never ran the warrior rotation that switches stance. Defensive Stance first, Bloodrage for
+    // Sunder Armor rage.
+    if (me->GetClass() == CLASS_WARRIOR)
+    {
+        if (m_spells.warrior.pDefensiveStance && me->GetShapeshiftForm() != FORM_DEFENSIVESTANCE && castOn(me, m_spells.warrior.pDefensiveStance))
+            return true;
+        if (m_spells.warrior.pBloodrage && me->GetPower(POWER_RAGE) < 150 && me->GetHealthPercent() > 60.0f)
+            castOn(me, m_spells.warrior.pBloodrage);
+    }
+    // Threat on an understudy without damage (it must live for later controls): Sunder Armor.
+    auto const sunder = [this, &castOn](Creature* pAdd)
+    {
+        if (m_spells.warrior.pSunderArmor && me->CanReachWithMeleeAutoAttack(pAdd))
+        {
+            if (!me->HasInArc(pAdd, M_PI_F / 3.0f))
+                me->SetFacingToObject(pAdd);
+            castOn(pAdd, m_spells.warrior.pSunderArmor);
+        }
+    };
+    // Its job's understudy; a dead job tank's understudy goes to the next living off-tank (OT1..OT4 order).
+    std::vector<Creature*> mine;
+    for (auto const& job : v.jobs)
+    {
+        Creature* pAdd = me->GetMap()->GetCreature(job.first);
+        if (!pAdd || !pAdd->IsAlive())
+            continue;
+        Player* pOwner = GetFaerSlotTank(GetTankSlots(), uint8(PB_TANK_SLOT_OT1 + job.second - 1), me);
+        for (uint8 ot = 1; !pOwner && ot <= 4; ++ot)
+            pOwner = GetFaerSlotTank(GetTankSlots(), uint8(PB_TANK_SLOT_OT1 + ot - 1), me);
+        if (pOwner == me)
+            mine.push_back(pAdd);
+    }
+    m_prepareHold = false;
+    Creature* pLoose = nullptr;
+    for (Creature* pAdd : mine)
+        if (pAdd->GetCharmerGuid().IsEmpty() && pAdd->IsInCombat() && pAdd->GetVictim() != me &&
+            (!pLoose || me->GetDistance(pAdd) < me->GetDistance(pLoose)))
+            pLoose = pAdd;
+    if (pLoose)
+    {
+        for (auto const& pSpell : m_spellListTaunt)
+            if (!pSpell->IsAreaOfEffectSpell() && castOn(pLoose, pSpell))
+            {
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s (OT%u) taunts %s (%.0f%%) off %s", fightS, me->GetName(), uint32(myOt),
+                    GetLogName(pLoose).c_str(), pLoose->GetHealthPercent(), pLoose->GetVictim() ? pLoose->GetVictim()->GetName() : "nobody");
+                return true;
+            }
+        if (me->CanReachWithMeleeAutoAttack(pLoose))
+        {
+            // Taunt on cooldown: it stays in reach (chases it) and builds threat until the taunt is back: white hits above
+            // PB_RAZ_OT_HIT_PCT, Sunder Armor always.
+            if (!me->HasInArc(pLoose, M_PI_F / 3.0f))
+                me->SetFacingToObject(pLoose);
+            if (pLoose->GetHealthPercent() > PB_RAZ_OT_HIT_PCT && me->GetVictim() != pLoose)
+                me->Attack(pLoose, true);
+            else if (pLoose->GetHealthPercent() <= PB_RAZ_OT_HIT_PCT && me->GetVictim())
+                me->AttackStop(true);
+            sunder(pLoose);
+            return true;
+        }
+        // Try 17:03 (OT2's understudy killed 4 healers +98..+109 s, OT2's next taunt +123 s, no line between): a line every 3 s while fetching.
+        if (m_razTankLogged != pLoose->GetObjectGuid() || !m_razTankLogMs || WorldTimer::getMSTimeDiff(m_razTankLogMs, now) > 3000)
+        {
+            m_razTankLogged = pLoose->GetObjectGuid();
+            m_razTankLogMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s (OT%u) fetches %s (on %s, %.0f yd away, in reach %u)", fightS, me->GetName(), uint32(myOt),
+                GetLogName(pLoose).c_str(), pLoose->GetVictim() ? pLoose->GetVictim()->GetName() : "nobody", me->GetDistance(pLoose),
+                uint32(me->CanReachWithMeleeAutoAttack(pLoose)));
+        }
+        // Try 17:37 (OTs 5-7 yd behind a moving understudy for 20+ s: each walk went to where it was): chase it.
+        if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE || m_razChaseGuid != pLoose->GetObjectGuid())
+        {
+            m_razChaseGuid = pLoose->GetObjectGuid();
+            m_razTankMoveMs = now;
+            me->GetMotionMaster()->MoveChase(pLoose, 1.0f, 0.0f);
+        }
+        return true;
+    }
+    m_razChaseGuid.Clear();
+    // Try 17:37 (MT dead at +41 s, then loose 16-22 s on damage dealers each time): an off-tank with no free understudy to hold taunts him
+    // while he is loose and the MT cannot (dead, Taunt on cooldown, out of reach), holds him and walks him to spot mt until an understudy
+    // takes him (the waiting / next control taunts at "he is loose").
+    {
+        Unit* pVictim = pBoss->GetVictim();
+        bool const looseNow = pVictim && !IsRazTankUnderstudy(pVictim);
+        Player* pMt = GetFaerSlotTank(GetTankSlots(), PB_TANK_SLOT_MT, me);
+        PartyBotAI* pMtAI = pMt ? dynamic_cast<PartyBotAI*>(pMt->AI()) : nullptr;
+        bool mtCan = false;
+        if (pMtAI && pMt->IsWithinDist(pBoss, 8.0f))
+            for (SpellEntry const* pSpell : pMtAI->m_spellListTaunt)
+                if (!pSpell->IsAreaOfEffectSpell() && pMt->IsSpellReady(pSpell))
+                    mtCan = true;
+        PartyBotSpot const* pMtSpot = FindSpot(spots, "mt");
+        if (looseNow && pVictim == me)
+        {
+            if (me->GetVictim() != pBoss)
+                me->Attack(pBoss, true);
+            for (SpellEntry const* pSpell : { m_spells.warrior.pShieldWall, m_spells.warrior.pLastStand })
+                if (pSpell && me->GetHealthPercent() < 60.0f && !me->HasAura(pSpell->Id) && castOn(me, pSpell))
+                    return true;
+            if (pMtSpot && me->GetDistance2d(pMtSpot->x, pMtSpot->y) > 3.0f)
+            {
+                if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_razTankMoveMs, now) > 1000)
+                    moveTo(pMtSpot->x, pMtSpot->y, pMtSpot->z);
+            }
+            return true;
+        }
+        PartyBotAI const* pVictimAI = pVictim && pVictim->IsPlayer() ? dynamic_cast<PartyBotAI const*>(pVictim->ToPlayer()->AI()) : nullptr;
+        bool const onTank = pVictimAI && pVictimAI->m_role == ROLE_TANK;
+        if (looseNow && !onTank && !mtCan)
+        {
+            for (auto const& pSpell : m_spellListTaunt)
+                if (!pSpell->IsAreaOfEffectSpell() && castOn(pBoss, pSpell))
+                {
+                    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s (OT%u, no understudy to hold) taunts him off %s (MT %s)", fightS, me->GetName(),
+                        uint32(myOt), pVictim->GetName(), !pMt ? "dead" : "Taunt not ready / out of reach");
+                    me->Attack(pBoss, true);
+                    return true;
+                }
+            if (!me->CanReachWithMeleeAutoAttack(pBoss))
+            {
+                if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+                    me->GetMotionMaster()->MoveChase(pBoss, 1.0f, 0.0f);
+                return true;
+            }
+        }
+        if (me->GetVictim() == pBoss && !looseNow)
+            me->AttackStop(true);
+    }
+    // All on it (or controlled): its own spot (they follow), then it stands there.
+    std::string spotName = GetTankSlotName(slot);
+    std::transform(spotName.begin(), spotName.end(), spotName.begin(), ::tolower);
+    PartyBotSpot const* pOwn = FindSpot(spots, spotName.c_str());
+    std::vector<PartyBotGroundDanger> dangers;
+    if (pOwn)
+        CollectGroundDangers(dangers);
+    if (pOwn && me->GetDistance2d(pOwn->x, pOwn->y) > 4.0f && !GetGroundDangerAt(dangers, pOwn->x, pOwn->y, pOwn->z, 2.0f))
+    {
+        if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_razTankMoveMs, now) > 1000)
+        {
+            if (!m_razTankLogMs || WorldTimer::getMSTimeDiff(m_razTankLogMs, now) > 5000)
+            {
+                m_razTankLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s (OT%u) walks to its spot %s (%.0f yd)", fightS, me->GetName(), uint32(myOt),
+                    spotName.c_str(), me->GetDistance2d(pOwn->x, pOwn->y));
+            }
+            moveTo(pOwn->x, pOwn->y, pOwn->z);
+        }
+        return true;
+    }
+    holdHere();
+    if (!me->movespline->Finalized())
+        me->StopMoving();
+    // User try 16:27 (Umebuhuh +114 s, Iholiged +188 s killed by their released understudies: a taunt alone gave the off-tank no lead over
+    // the priest's charm-end threat, it went back): the off-tank auto-attacks its understudy (white hits = threat) while it is above
+    // PB_RAZ_OT_HIT_PCT; below that it only stands and taunts (the understudy must live for later controls).
+    Creature* pHold = nullptr;
+    for (Creature* pAdd : mine)
+        if (pAdd->GetCharmerGuid().IsEmpty() && pAdd->GetVictim() == me)
+        {
+            pHold = pAdd;
+            break;
+        }
+    if (pHold)
+    {
+        if (!me->HasInArc(pHold, M_PI_F / 3.0f))
+            me->SetFacingToObject(pHold);
+        if (pHold->GetHealthPercent() > PB_RAZ_OT_HIT_PCT && me->CanReachWithMeleeAutoAttack(pHold))
+        {
+            if (me->GetVictim() != pHold)
+                me->Attack(pHold, true);
+        }
+        else if (me->GetVictim())
+            me->AttackStop(true);
+        // Try 17:03 (OT-held understudies lost to heal threat below 50%): Sunder Armor keeps its threat lead without damage.
+        sunder(pHold);
+    }
+    else if (me->GetVictim())
+        me->AttackStop(true);
+    return true;
+}
+
+// A Mind Control priest: pull (B-Go), the next control before the tanking one ends, the swap, the hand-back of the old understudy.
+bool PartyBotAI::UpdateRazMcJob()
+{
+    if (!m_razMc && (me->GetClass() != CLASS_PRIEST || me->GetMapId() != PB_RAZ_MAP))
+        return false;
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+    auto const endJob = [this](char const* why)
+    {
+        if (m_razMc)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] %s: Mind Control job ends: %s", me->GetName(), why);
+        m_razMc = 0;
+        m_razMcCastMs = 0;
+        m_razMcLeftMs = 0;
+    };
+    if (!me->IsAlive() || !IsRazPlan())
+    {
+        endJob(!me->IsAlive() ? "the priest died" : "the plan is off");
+        return false;
+    }
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_RAZ_ENTRY, PB_RAZ_SEARCH, true);
+    if (!pBoss)
+    {
+        if (m_razMc)
+        {
+            endJob("Razuvious is gone");
+            if (me->GetCharm())
+                me->InterruptSpell(CURRENT_CHANNELED_SPELL);
+            GoToRoleSpot();
+        }
+        return false;
+    }
+    bool const fighting = pBoss->IsInCombat();
+    PartyBotRazView const v = GetRazView(me);
+    uint32 const fightS = v.fighting ? WorldTimer::getMSTimeDiff(v.fightStartMs, now) / IN_MILLISECONDS : 0;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    Creature* pU = GetRazControlled(me);
+    bool const pullGo = !fighting && GetPlanSwitches(m_leaderGuid).razGo && !ex.razPullMt;
+    if (!fighting && !pullGo && m_razMc)
+    {
+        // Fight over (wipe / kill) or B-Go cancelled.
+        endJob(v.fighting ? "the fight is over" : "no pull");
+        if (pU)
+            me->InterruptSpell(CURRENT_CHANNELED_SPELL);
+        GoToRoleSpot();
+        return false;
+    }
+    // The tanking control: its remaining time and health (the trigger for the next priest).
+    Player* pActive = v.activePriest.IsEmpty() ? nullptr : ObjectAccessor::FindPlayer(v.activePriest);
+    Creature* pActiveU = GetRazControlled(pActive);
+    uint32 const activeLeftMs = pActiveU ? GetFaerMcRemainingMs(pActiveU) : 0;
+    float const activePct = pActiveU ? pActiveU->GetHealthPercent() : 0.0f;
+    // The tanking priest stands where Disrupting Shout reaches it (45 yd, in his sight; the pull priest on spot mcpull): swap at once.
+    bool const activeExposed = pActive && pActive->IsAlive() && pActive->IsWithinDist(pBoss, 45.0f) && pActive->IsWithinLOSInMap(pBoss);
+
+    auto const setActive = [this, &v](Creature* pUnit)
+    {
+        std::lock_guard<std::mutex> lock(s_razMutex);
+        auto const itr = s_raz.find(me->GetInstanceId());
+        if (itr == s_raz.end())
+            return;
+        if (!itr->second.activePriest.IsEmpty() && itr->second.activePriest != me->GetObjectGuid())
+            ++itr->second.swaps;
+        itr->second.activePriest = me->GetObjectGuid();
+        itr->second.activeUnit = pUnit->GetObjectGuid();
+        (void)v;
+    };
+    auto const count = [this](uint32 PartyBotRazState::* field)
+    {
+        std::lock_guard<std::mutex> lock(s_razMutex);
+        auto const itr = s_raz.find(me->GetInstanceId());
+        if (itr != s_raz.end())
+            ++(itr->second.*field);
+    };
+
+    // 0. Start a job: B-Go pull (the first priest in turn order), or the next control (tanking control short / low / none).
+    if (!m_razMc)
+    {
+        if (pU)
+            return false; // a control without a job (should not happen): leave it to the core
+        bool due = false;
+        char const* why = nullptr;
+        if (pullGo)
+        {
+            due = true;
+            why = "B-Go pull";
+        }
+        else if (fighting && v.fighting)
+        {
+            bool pendingOther = false;
+            for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                if (bot.first != me && bot.second->m_razMc >= 1 && bot.second->m_razMc <= 3)
+                    pendingOther = true;
+            if (!pendingOther)
+            {
+                if (!pActiveU)
+                    why = "no understudy tanks him";
+                else if (activeLeftMs <= uint32(ex.razAheadS) * IN_MILLISECONDS)
+                    why = "the tanking control ends soon";
+                else if (activePct < float(ex.razSwapPct) + 15.0f)
+                    why = "the tanking understudy is low";
+                else if (activeExposed)
+                    why = "the tanking priest is in Shout reach";
+                due = why != nullptr;
+            }
+        }
+        if (!due)
+            return false;
+        std::vector<Player*> const order = GetRazMcOrder(me->GetGroup(), m_leaderGuid, ex, true);
+        if (order.empty() || order.front() != me)
+        {
+            if (order.empty() && (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 10000) && GetRazMcOrder(me->GetGroup(), m_leaderGuid, ex, false).empty())
+            {
+                m_razMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: NO MIND CONTROL: no living priest with the mana (%s)", fightS, why);
+            }
+            return false;
+        }
+        char const* const spotName = pullGo ? "mcpull" : "mcpriest";
+        if (!FindSpot(spots, spotName))
+        {
+            if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 10000)
+            {
+                m_razMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: NO MIND CONTROL: spot %s is not saved", fightS, me->GetName(), spotName);
+            }
+            return false;
+        }
+        m_razMc = 1;
+        m_razMcStateMs = now;
+        m_razMcMoveMs = 0;
+        m_razMcCastMs = 0;
+        m_prepareHold = false;
+        me->AttackStop(true);
+        me->InterruptNonMeleeSpells(false);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s starts a Mind Control (%s; tanking control %.0f s left, %.0f%%) - walks to spot %s", fightS,
+            me->GetName(), why, activeLeftMs / 1000.0f, activePct, spotName);
+    }
+
+    // 1. Walk to its spot (mcpull for the pull, else mcpriest).
+    PartyBotSpot const* pSpot = FindSpot(spots, m_razMc == 1 && pullGo ? "mcpull" : "mcpriest");
+    if (pullGo && m_razMc <= 2)
+        pSpot = FindSpot(spots, "mcpull");
+    if (m_razMc == 1)
+    {
+        if (!pSpot)
+        {
+            endJob("its spot is not saved");
+            return false;
+        }
+        if (me->GetDistance2d(pSpot->x, pSpot->y) > PB_RAZ_SPOT_REACHED)
+        {
+            if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_razMcMoveMs, now) > 1000)
+            {
+                m_razMcMoveMs = now;
+                me->GetMotionMaster()->MovePoint(0, pSpot->x, pSpot->y, pSpot->z, PathMoveFlags(pSpot->x, pSpot->y, pSpot->z));
+            }
+            return true;
+        }
+        if (!me->movespline->Finalized())
+            me->StopMoving();
+        m_razMc = 2;
+        m_razMcStateMs = now;
+        m_razMcCastMs = 0;
+    }
+
+    // 2. Cast Mind Control: a free understudy in reach (not controlled, no Mind Exhaustion), the one with the most health.
+    if (m_razMc == 2)
+    {
+        if (pU)
+        {
+            m_razMc = 3;
+            m_razMcStateMs = now;
+            m_razMcMoveMs = 0;
+            m_razMcLogMs = 0;
+            count(&PartyBotRazState::controls);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s controls %s (%.0f%%, %.0f yd from him; tanking control %.0f s left)", fightS, me->GetName(),
+                GetLogName(pU).c_str(), pU->GetHealthPercent(), pU->GetDistance2d(pBoss), activeLeftMs / 1000.0f);
+            return true;
+        }
+        if (me->IsNonMeleeSpellCasted(false))
+            return true;
+        if (m_razMcCastMs)
+        {
+            if (WorldTimer::getMSTimeDiff(m_razMcCastMs, now) < 1000)
+                return true;
+            m_razMcCastMs = 0;
+            count(&PartyBotRazState::mcFailed);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: Mind Control gave no control (resisted / interrupted), tries again", fightS, me->GetName());
+        }
+        if (pullGo && me->GetDistance2d(pBoss) < PB_RAZ_PULL_SAFE_YD)
+        {
+            if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 5000)
+            {
+                m_razMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] %s: waits on spot mcpull until his patrol is %.0f+ yd away (%.0f yd now)", me->GetName(),
+                    PB_RAZ_PULL_SAFE_YD, me->GetDistance2d(pBoss));
+            }
+            return true;
+        }
+        std::list<Creature*> found;
+        me->GetCreatureListWithEntryInGrid(found, PB_RAZ_UNDERSTUDY, PB_RAZ_SEARCH);
+        Creature* pTarget = nullptr;
+        for (Creature* pOne : found)
+        {
+            if (!pOne->IsAlive() || !pOne->GetCharmerGuid().IsEmpty() || pOne->HasAura(PB_RAZ_EXHAUSTION) ||
+                me->GetDistance(pOne) > PB_RAZ_MC_RANGE || !me->IsWithinLOSInMap(pOne))
+                continue;
+            if (!pTarget || (pullGo ? me->GetDistance(pOne) < me->GetDistance(pTarget) : pOne->GetHealthPercent() > pTarget->GetHealthPercent()))
+                pTarget = pOne;
+        }
+        SpellEntry const* pMc = GetFaerMcSpell(me);
+        if (!pMc || me->GetPower(POWER_MANA) < pMc->manaCost)
+        {
+            endJob(!pMc ? "no Mind Control spell" : "too little mana (the next priest takes over)");
+            GoToRoleSpot();
+            return false;
+        }
+        if (!pTarget)
+        {
+            if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 3000)
+            {
+                m_razMcLogMs = now;
+                // Each understudy and why it is no candidate (diagnostics, try 15:41: 28 s of "none" with all 4 held by off-tanks).
+                std::string why;
+                for (Creature* pOne : found)
+                {
+                    char one[160];
+                    snprintf(one, sizeof(one), "%s%s %.0f yd sight %u exhaustion %u charmed %u alive %u", why.empty() ? "" : "; ", GetLogName(pOne).c_str(),
+                        me->GetDistance(pOne), uint32(me->IsWithinLOSInMap(pOne)), uint32(pOne->HasAura(PB_RAZ_EXHAUSTION)),
+                        uint32(!pOne->GetCharmerGuid().IsEmpty()), uint32(pOne->IsAlive()));
+                    why += one;
+                }
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: no free understudy within %.0f yd of its spot; waits (%s)",
+                    fightS, me->GetName(), PB_RAZ_MC_RANGE, why.empty() ? "none found" : why.c_str());
+            }
+            return true;
+        }
+        SpellCastResult const result = DoCastSpell(pTarget, pMc);
+        if (result == SPELL_CAST_OK)
+        {
+            m_razMcCastMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s casts Mind Control on %s (%.0f%%, %.1f yd; he is %.0f yd away)", fightS, me->GetName(),
+                GetLogName(pTarget).c_str(), pTarget->GetHealthPercent(), me->GetDistance(pTarget), me->GetDistance2d(pBoss));
+        }
+        else if (result == SPELL_FAILED_NO_POWER)
+        {
+            endJob("too little mana (the next priest takes over)");
+            GoToRoleSpot();
+            return false;
+        }
+        else if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 3000)
+        {
+            m_razMcLogMs = now;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: Mind Control not cast on %s, result %u (retries)", fightS, me->GetName(),
+                GetLogName(pTarget).c_str(), uint32(result));
+        }
+        return true;
+    }
+
+    // 3 / 4: it controls an understudy.
+    if (!pU)
+    {
+        bool const tanking = m_razMc == 4 && v.activePriest == me->GetObjectGuid();
+        if (tanking)
+            count(&PartyBotRazState::lostEarly);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: control over after %.1f s with %.0f s left (%s)", fightS, me->GetName(),
+            WorldTimer::getMSTimeDiff(m_razMcStateMs, now) / 1000.0f, m_razMcLeftMs / 1000.0f,
+            tanking ? "LOST WHILE TANKING" : m_razMc == 4 ? "handed back" : "lost before its turn");
+        // Try 17:37 (controls ended with 25-50 s left: the core rolls a resist on a Mind Control on an NPC every 5 s, SpellAuras.cpp
+        // SpellAuraHolder::Update, game rule kept; the freed understudy attacks the priest with threat = its max health): the priest
+        // shields itself at once; its off-tank chases + taunts the understudy.
+        if (m_razMcLeftMs > PB_RAZ_RELEASE_LAST_MS && m_spells.priest.pPowerWordShield && !me->HasAura(6788) /* Weakened Soul */ &&
+            CanTryToCastSpell(me, m_spells.priest.pPowerWordShield) && DoCastSpell(me, m_spells.priest.pPowerWordShield) == SPELL_CAST_OK)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: control broke early (Mind Control resist roll): Power Word: Shield on itself", fightS, me->GetName());
+        m_razMcLeftMs = 0;
+        endJob("control over");
+        GoToRoleSpot();
+        return false;
+    }
+    m_razMcLeftMs = GetFaerMcRemainingMs(pU);
+    if (pU->IsNonMeleeSpellCasted(false))
+        return true;
+    // Try 15:51 ([MCdebug]: every control ended by the channel range check, SpellAuras.cpp ~7378: a channelled target farther than spell
+    // range + 1.25 yd = 21.25 yd from the priest breaks it): the understudy is never sent farther than PB_RAZ_LEASH_YD from its priest.
+    auto const steer = [this, now, pU](float x, float y, float z)
+    {
+        float const dx = x - me->GetPositionX(), dy = y - me->GetPositionY(), len = std::sqrt(dx * dx + dy * dy);
+        if (len > PB_RAZ_LEASH_YD)
+        {
+            x = me->GetPositionX() + dx * PB_RAZ_LEASH_YD / len;
+            y = me->GetPositionY() + dy * PB_RAZ_LEASH_YD / len;
+            me->UpdateAllowedPositionZ(x, y, z);
+        }
+        if (pU->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE || WorldTimer::getMSTimeDiff(m_razMcMoveMs, now) > 500)
+        {
+            m_razMcMoveMs = now;
+            pU->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags());
+        }
+    };
+    auto const stopU = [pU]()
+    {
+        if (pU->GetMotionMaster()->GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
+            pU->GetMotionMaster()->MovementExpired(false);
+        if (pU->IsMoving())
+            pU->StopMoving();
+    };
+    auto const petCast = [pU, pBoss](uint32 id, Unit* pTarget) -> SpellCastResult
+    {
+        SpellEntry const* pSpell = sSpellMgr.GetSpellEntry(id);
+        if (!pSpell || !pU->IsSpellReady(pSpell))
+            return SPELL_FAILED_NOT_READY;
+        (void)pBoss;
+        return pU->CastSpell(pTarget, id, false);
+    };
+    bool const inReach = pU->CanReachWithMeleeAutoAttack(pBoss);
+
+    // 3. Waits beside him; the swap (or the pull) is its Taunt + Shield Wall.
+    if (m_razMc == 3)
+    {
+        if (!inReach)
+        {
+            steer(pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ());
+            return true;
+        }
+        stopU();
+        char const* why = nullptr;
+        if (!fighting)
+            why = "the pull";
+        else if (!pActiveU)
+            why = "no understudy tanks him";
+        else if (!IsRazTankUnderstudy(pBoss->GetVictim()))
+            why = "he is loose";
+        else if (activeLeftMs <= uint32(ex.razSwapS) * IN_MILLISECONDS)
+            why = "the tanking control ends";
+        else if (activePct < float(ex.razSwapPct))
+            why = "the tanking understudy is low";
+        else if (activeExposed)
+            why = "the tanking priest is in Shout reach";
+        if (!why)
+        {
+            if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 5000)
+            {
+                m_razMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: its understudy waits beside him (tanking control %.0f s left, %.0f%%)", fightS,
+                    me->GetName(), activeLeftMs / 1000.0f, activePct);
+            }
+            return true;
+        }
+        SpellCastResult const taunt = petCast(PB_RAZ_TAUNT, pBoss);
+        if (taunt != SPELL_CAST_OK && fighting)
+        {
+            if (!m_razMcLogMs || WorldTimer::getMSTimeDiff(m_razMcLogMs, now) > 2000)
+            {
+                m_razMcLogMs = now;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: understudy Taunt not cast, result %u (retries)", fightS, me->GetName(), uint32(taunt));
+            }
+            return true;
+        }
+        pU->Attack(pBoss, true);
+        SpellCastResult const wall = petCast(PB_RAZ_SHIELD_WALL, pU);
+        setActive(pU);
+        m_razMc = 4;
+        m_razMcStateMs = now;
+        m_razMcLogMs = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: understudy %s takes him (%s; Taunt %s, Shield Wall %s; old control %.0f s left, %.0f%%)", fightS,
+            me->GetName(), GetLogName(pU).c_str(), why, taunt == SPELL_CAST_OK ? "cast" : "not cast (attacks to pull)",
+            wall == SPELL_CAST_OK ? "cast" : "not ready", activeLeftMs / 1000.0f, activePct);
+        return true;
+    }
+
+    // 4a. Swapped out: walk the understudy to its off-tank, then release it there (it turns on the priest; the off-tank taunts it).
+    if (v.fighting && !v.activePriest.IsEmpty() && v.activePriest != me->GetObjectGuid())
+    {
+        Player* pOt = nullptr;
+        auto const job = v.jobs.find(pU->GetObjectGuid());
+        if (job != v.jobs.end())
+        {
+            pOt = GetFaerSlotTank(GetTankSlots(), uint8(PB_TANK_SLOT_OT1 + job->second - 1), me);
+            for (uint8 ot = 1; !pOt && ot <= 4; ++ot)
+                pOt = GetFaerSlotTank(GetTankSlots(), uint8(PB_TANK_SLOT_OT1 + ot - 1), me);
+        }
+        if (pU->GetVictim())
+            pU->AttackStop(true);
+        // User try 17:03 (both MC priests killed twice by their released understudies: released 13-17 yd from the off-tank after the 10 s
+        // limit, the off-tank's taunt (melee range) came 58 s later): the understudy is walked into the off-tank's melee reach and released
+        // only once its Taunt is ready (or the control ends in PB_RAZ_RELEASE_LAST_MS); the off-tank taunts it in the same tick.
+        PartyBotAI* pOtAI = pOt ? dynamic_cast<PartyBotAI*>(pOt->AI()) : nullptr;
+        SpellEntry const* pOtTaunt = nullptr;
+        if (pOtAI)
+            for (SpellEntry const* pSpell : pOtAI->m_spellListTaunt)
+                if (!pSpell->IsAreaOfEffectSpell() && pOt->IsSpellReady(pSpell))
+                {
+                    pOtTaunt = pSpell;
+                    break;
+                }
+        uint32 const leftMs = GetFaerMcRemainingMs(pU);
+        bool const there = !pOt || pU->GetDistance2d(pOt) <= PB_RAZ_HANDBACK_YD;
+        bool const last = leftMs && leftMs <= PB_RAZ_RELEASE_LAST_MS;
+        if ((!there || (pOt && !pOtTaunt)) && !last)
+        {
+            if (!there)
+                steer(pOt->GetPositionX(), pOt->GetPositionY(), pOt->GetPositionZ());
+            else
+                stopU();
+            return true;
+        }
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s releases %s (%.0f%%) %s, %.0f yd from it", fightS, me->GetName(), GetLogName(pU).c_str(),
+            pU->GetHealthPercent(), !pOt ? "(no living off-tank)" : pOt->GetName(), pOt ? pU->GetDistance2d(pOt) : 0.0f);
+        stopU();
+        me->InterruptSpell(CURRENT_CHANNELED_SPELL);
+        if (pOt && pOtTaunt && pU->IsAlive())
+        {
+            SpellCastResult const res = pOt->CastSpell(pU, pOtTaunt->Id, false);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s taunts the released %s at once: %s (result %u)", fightS, pOt->GetName(), GetLogName(pU).c_str(),
+                res == SPELL_CAST_OK ? "cast" : "FAILED", uint32(res));
+            if (res == SPELL_CAST_OK)
+                pOt->Attack(pU, true);
+        }
+        endJob("handed back");
+        GoToRoleSpot();
+        return false;
+    }
+
+    // 4b. Tanking: hold him on spot mt, keep hitting him, Shield Wall before each Strike / when low.
+    if (fighting)
+    {
+        // User try 16:27 (6 Strikes, 0 on Shield Wall: right after the Taunt it was "not ready" = pet global cooldown, then it waited for
+        // a Strike timer that drifted): Shield Wall every time it is ready while it tanks (20 s of every 30 s), the reason logged.
+        if (!pU->HasAura(PB_RAZ_SHIELD_WALL) && pBoss->GetVictim() == pU)
+        {
+            int32 const toStrike = int32(v.nextStrikeMs - now);
+            char const* why = toStrike <= PB_RAZ_SW_AHEAD_MS ? "Unbalancing Strike due" : pU->GetHealthPercent() < PB_RAZ_SW_HP_PCT ? "low health" : "ready";
+            if (petCast(PB_RAZ_SHIELD_WALL, pU) == SPELL_CAST_OK)
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: understudy Shield Wall (%s; %.0f%%)", fightS, me->GetName(), why, pU->GetHealthPercent());
+        }
+        // He on someone else (a dps pulled him): Taunt back when ready.
+        if (pBoss->GetVictim() != pU && petCast(PB_RAZ_TAUNT, pBoss) == SPELL_CAST_OK)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] +%u s: %s: understudy taunts him back off %s", fightS, me->GetName(),
+                pBoss->GetVictim() ? pBoss->GetVictim()->GetName() : "nobody");
+        // Try 17:37 (hides failed: he stood 6-7 yd east of spot mt while the understudy stood on it = his melee reach; the hide spots
+        // are out of sight of spot mt only): HE is held on spot mt. He more than PB_RAZ_MT_SPOT_YD off it: the understudy walks to the
+        // point his melee distance past spot mt, seen from him (spot mt itself if that point is off the floor / out of sight), he follows.
+        PartyBotSpot const* pMt = FindSpot(spots, "mt");
+        if (pMt && pBoss->GetVictim() == pU && pBoss->GetDistance2d(pMt->x, pMt->y) > PB_RAZ_MT_SPOT_YD)
+        {
+            float tx = pMt->x, ty = pMt->y, tz = pMt->z;
+            float const dx = pMt->x - pBoss->GetPositionX(), dy = pMt->y - pBoss->GetPositionY(), len = std::sqrt(dx * dx + dy * dy);
+            if (len > 0.1f)
+            {
+                float const beyond = std::min(PB_RAZ_MT_BEYOND_MAX_YD, pBoss->GetCombatReach() + pU->GetCombatReach());
+                float bx = pMt->x + dx * beyond / len, by = pMt->y + dy * beyond / len, bz = pMt->z;
+                pU->UpdateAllowedPositionZ(bx, by, bz);
+                if (std::fabs(bz - pMt->z) <= 3.0f && pU->IsWithinLOS(bx, by, bz))
+                {
+                    tx = bx; ty = by; tz = bz;
+                }
+            }
+            if (pU->GetDistance2d(tx, ty) > 1.0f)
+            {
+                steer(tx, ty, tz); // he follows it onto spot mt
+                return true;
+            }
+        }
+        if (!inReach)
+        {
+            steer(pBoss->GetPositionX(), pBoss->GetPositionY(), pBoss->GetPositionZ());
+            return true;
+        }
+        stopU();
+        if (pU->GetVictim() != pBoss)
+            pU->Attack(pBoss, true);
+    }
+    return true;
+}
+
+// Show numbers / Check / Info view: the Mind Control priests, the off-tanks, spot checks, settings, the fight now.
+std::vector<std::string> PartyBotAI::GetRazAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::string> lines;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    if (bots.empty())
+    {
+        lines.push_back("no bots in the raid (Add Raid)");
+        return lines;
+    }
+    char text[512];
+    std::string order;
+    for (Player* pPriest : GetRazMcOrder(pGroup, leaderGuid, ex, false))
+    {
+        PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pPriest->AI());
+        order += (order.empty() ? "" : ", ") + std::string(pPriest->GetName()) + (pAI ? " (priest" + std::to_string(pAI->GetClassNumber()) + ")" : "");
+    }
+    snprintf(text, sizeof(text), "Mind Control order: %s (wanted priest%u, priest%u first; mana for Mind Control needed)", order.empty() ? "NO PRIEST READY" :
+        order.c_str(), uint32(ex.razMc1), uint32(ex.razMc2));
+    lines.push_back(text);
+    PartyBotTankSlotMap const& slots = bots.front().second->GetTankSlots();
+    std::string tanks;
+    for (uint8 ot = 1; ot <= 4; ++ot)
+    {
+        Player* pTank = GetFaerSlotTank(slots, uint8(PB_TANK_SLOT_OT1 + ot - 1), bots.front().first);
+        tanks += (tanks.empty() ? "" : "; ") + std::string("OT") + std::to_string(ot) + " understudy " + std::to_string(ot) + ": " + (pTank ? pTank->GetName() : "NOBODY");
+    }
+    Player* pMt = GetFaerSlotTank(slots, PB_TANK_SLOT_MT, bots.front().first);
+    lines.push_back("Understudy holds: " + tanks + "; MT backup: " + (pMt ? pMt->GetName() : "NOBODY"));
+    std::vector<PartyBotSpot> const spots = GetSpots(leaderGuid, PB_RAZ_MAP);
+    std::string missing;
+    for (char const* name : { "pre_raid", "mcpull", "mcpriest", "mt", "ot1", "ot2", "ot3", "ot4", "melee", "healer", "ranged", "hideranged" })
+        if (!FindSpot(spots, name))
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+        lines.push_back("Spots not saved: " + missing);
+    auto const d2 = [](PartyBotSpot const* a, float x, float y) { return std::hypot(a->x - x, a->y - y); };
+    if (PartyBotSpot const* p = FindSpot(spots, "mcpull"))
+    {
+        float best = 999.0f;
+        for (auto const& point : s_razPoints)
+            best = std::min(best, d2(p, point[0], point[1]));
+        snprintf(text, sizeof(text), "spot mcpull: nearest understudy point %.0f yd%s", best, best > PB_RAZ_MC_RANGE - 1.0f ? " - TOO FAR (Mind Control 20 yd)" : "");
+        lines.push_back(text);
+    }
+    PartyBotSpot const* pMtSpot = FindSpot(spots, "mt");
+    if (PartyBotSpot const* p = FindSpot(spots, "mcpriest"))
+    {
+        std::string ots;
+        for (char const* name : { "ot1", "ot2", "ot3", "ot4" })
+            if (PartyBotSpot const* pOt = FindSpot(spots, name))
+                ots += std::string(ots.empty() ? "" : ", ") + name + " " + std::to_string(int(d2(p, pOt->x, pOt->y) + 0.5f)) + " yd" +
+                    (d2(p, pOt->x, pOt->y) > 16.0f ? " (TOO FAR: 20 yd Mind Control)" : "");
+        lines.push_back("spot mcpriest: " + (ots.empty() ? std::string("no ot spots saved") : ots) + (pMtSpot ? "; " +
+            std::to_string(int(d2(p, pMtSpot->x, pMtSpot->y) + 0.5f)) + " yd from mt" + (d2(p, pMtSpot->x, pMtSpot->y) < 46.0f ?
+            " (within 45 yd: must be out of his sight - Shout)" : "") : std::string()));
+    }
+    for (char const* name : { "healer", "ranged" })
+        if (PartyBotSpot const* p = FindSpot(spots, name))
+            if (pMtSpot)
+            {
+                float const d = d2(p, pMtSpot->x, pMtSpot->y);
+                snprintf(text, sizeof(text), "spot %s: %.0f yd from mt%s", name, d, d > 38.0f ? (std::string(" - OUT OF ") + (std::string(name) == "healer" ?
+                    "HEAL" : "SPELL") + " REACH").c_str() : "");
+                lines.push_back(text);
+            }
+    if (PartyBotSpot const* p = FindSpot(spots, "hideranged"))
+        if (pMtSpot)
+        {
+            float const d = d2(p, pMtSpot->x, pMtSpot->y);
+            snprintf(text, sizeof(text), "spot hideranged: %.0f yd from mt%s", d, d < 46.0f ? " - must be OUT OF HIS SIGHT (wall / stairs): Shout reaches 45 yd" : " (out of Shout reach)");
+            lines.push_back(text);
+        }
+    snprintf(text, sizeof(text), "Settings: pull %s; next Mind Control at %u s left; swap at %u s left or below %u%%; hide from Disrupting Shout: hidecast %s",
+        ex.razPullMt ? "MT + Shield Wall" : "priest Mind Control", uint32(ex.razAheadS), uint32(ex.razSwapS), uint32(ex.razSwapPct),
+        ex.hideCastSpells.empty() ? "OFF" : ("first " + std::to_string(ex.hideCastFirst) + " every " + std::to_string(ex.hideCastEvery) + " ahead " +
+        std::to_string(ex.hideCastAhead)).c_str());
+    lines.push_back(text);
+    {
+        std::lock_guard<std::mutex> lock(s_razMutex);
+        auto const itr = s_raz.find(bots.front().first->GetInstanceId());
+        if (itr != s_raz.end() && itr->second.fightStartMs)
+        {
+            PartyBotRazState const& st = itr->second;
+            uint32 const now = WorldTimer::getMSTime();
+            Player const* pActive = st.activePriest.IsEmpty() ? nullptr : ObjectAccessor::FindPlayer(st.activePriest);
+            snprintf(text, sizeof(text), "Now: +%u s, tanking: %s, %s, controls %u, swaps %u, Strikes %u (%u on Shield Wall), understudies dead %u",
+                WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS, pActive ? pActive->GetName() : "nobody", st.loose ? "LOOSE" : "held",
+                st.controls, st.swaps, st.strikes, st.strikesShielded, st.understudyDeaths);
             lines.push_back(text);
         }
     }

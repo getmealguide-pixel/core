@@ -5175,6 +5175,7 @@ static bool StartThadPull(Player* pLeader, PartyBotBossProfile const& profile, s
 // The pull step of boss go (also after the sweep). False: reply = why not.
 static bool StartProfilePull(Player* pLeader, PartyBotBossProfile const& profile, Creature* pBoss, std::string& reply)
 {
+    PartyBotAI::MarkBossGo(pLeader->GetObjectGuid()); // user 2026-11-29: pull shields (also after a sweep)
     if (!pBoss || !pBoss->IsAlive())
     {
         reply = "The boss is not here (dead or too far): no pull.";
@@ -6471,6 +6472,9 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
         }
         sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Profile] %s: boss go %s: %s", pPlayer->GetName(), profile.name.c_str(),
             done.empty() ? "no opening steps" : done.c_str());
+        // User 2026-11-29 (rule, every boss plan): the pull starts now: priests shield the tanks (PartyBotAI::UpdatePullShield).
+        if (!pState->goSweep)
+            PartyBotAI::MarkBossGo(pPlayer->GetObjectGuid());
         if (pState->goSweep)
         {
             PSendSysMessage("Boss go: %sthe pull (%s) follows once the sweep is done.", done.c_str(), PullText(profile));
@@ -6524,6 +6528,27 @@ bool ChatHandler::HandlePartyBotBossCommand(char* args)
             sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[KT] %s: B-Go: %s walks into the start trigger", pPlayer->GetName(), pMt->GetName());
             PSendSysMessage("Boss go: %s%s walks into the start trigger (Middle). Everyone else waits on the Stage until the fight starts, "
                 "then walks to the middle.", done.c_str(), pMt->GetName());
+            return true;
+        }
+        // 49 Razuvious (plan line razuvious): no generic pull. razpull priest: the first Mind Control priest walks to spot mcpull and controls
+        // an understudy once his patrol is far; it taunts him. razpull mt: the MT pulls with Shield Wall (PartyBotAI::UpdateRazuvious).
+        if (profile.extras.raz)
+        {
+            bool pullSpot = false;
+            for (PartyBotSpot const& spot : PartyBotAI::GetSpots(pPlayer->GetObjectGuid(), pPlayer->GetMapId()))
+                pullSpot = pullSpot || spot.name == "mcpull";
+            if (!profile.extras.razPullMt && !pullSpot)
+            {
+                SendSysMessage("Boss go: spot mcpull is not saved (Spots step).");
+                SetSentErrorMessage(true);
+                return false;
+            }
+            PartyBotPlanSwitches switches = PartyBotAI::GetPlanSwitches(pPlayer->GetObjectGuid());
+            switches.razGo = true;
+            PartyBotAI::SetPlanSwitches(pPlayer->GetObjectGuid(), switches);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Raz] %s: B-Go (%s pull)", pPlayer->GetName(), profile.extras.razPullMt ? "MT" : "priest");
+            PSendSysMessage("Boss go: %s%s", done.c_str(), profile.extras.razPullMt ? "the MT pulls Razuvious with Shield Wall; the first Mind Control takes him over." :
+                "the first Mind Control priest walks to spot mcpull, waits until his patrol is far and controls an understudy; it taunts him.");
             return true;
         }
         // 47 Gothik (plan line gothik): no tank pull (he stands on his balcony, 18 yd above the floor). The first live-side mage walks
@@ -6857,6 +6882,16 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         if (!ex.grobb && !ex.anub)
             PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~HEIGAN: Nature pot");
     }
+    // 49 Razuvious (every tunable value a panel control): own panel page (label prefix "RAZ: "). Hide timing / groups: the existing controls.
+    if (ex.raz)
+    {
+        num("razmc1", ex.razMc1, 1, 5, "RAZ: MC priest 1");
+        num("razmc2", ex.razMc2, 1, 5, "RAZ: MC priest 2");
+        num("razahead", ex.razAheadS, 5, 30, "RAZ: Next MC at s left");
+        num("razswap", ex.razSwapS, 2, 15, "RAZ: Swap at s left");
+        num("razswappct", ex.razSwapPct, 0, 60, "RAZ: Swap below hp %");
+        PlanReply(pLeader, prefix + "razpull~choice~" + (ex.razPullMt ? "mt" : "priest") + "~priest,mt~~RAZ: Pull");
+    }
     // 48 Faerlina (every tunable value a panel control): own panel page (label prefix "FAERLINA: ").
     if (ex.faer)
     {
@@ -6937,6 +6972,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             PlanReply(pLeader, infoPrefix + line);
     if (ex.gothik) // 47 Gothik: who stands on which side, puller, spot checks (Info view)
         for (std::string const& line : PartyBotAI::GetGothikAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.raz) // 49 Razuvious: Mind Control order, understudy holds, spot checks (Info view)
+        for (std::string const& line : PartyBotAI::GetRazAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (ex.faer) // 48 Faerlina: Mind Control priest, add tanks, spot checks (Info view)
         for (std::string const& line : PartyBotAI::GetFaerAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
@@ -7784,6 +7822,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.gothik)
             for (std::string const& text : PartyBotAI::GetGothikAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Gothik " + text);
+        // 49 Razuvious: Mind Control order, understudy holds, spot checks with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.raz)
+            for (std::string const& text : PartyBotAI::GetRazAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Razuvious " + text);
         // 48 Faerlina: Mind Control priest, add tanks, spot checks with the plan on.
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.faer)
             for (std::string const& text : PartyBotAI::GetFaerAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
@@ -7898,6 +7940,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 47 Gothik: the same lines as Show numbers (sides, puller, spots on the right side of the gate, pull reach).
             if (plan.extras.gothik)
                 for (std::string const& text : PartyBotAI::GetGothikAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 49 Razuvious: the same lines as Show numbers.
+            if (plan.extras.raz)
+                for (std::string const& text : PartyBotAI::GetRazAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
             // 48 Faerlina: the same lines as Show numbers (MC priest, add tanks, spot distances).
             if (plan.extras.faer)
@@ -8500,6 +8546,16 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             {
                 p.extras.gothDeadFirst = value == "trainee" ? 0 : value == "rider" ? 1 : value == "dk" ? 2 : 3;
                 shown = value + " first";
+            }
+            // 49 Razuvious (panel page RAZUVIOUS).
+            else if ((key == "razmc1" || key == "razmc2") && p.extras.raz && range(1, 5)) { (key == "razmc1" ? p.extras.razMc1 : p.extras.razMc2) = uint8(number); shown = "priest" + value; }
+            else if (key == "razahead" && p.extras.raz && range(5, 30)) { p.extras.razAheadS = uint8(number); shown = value + " s before the control ends"; }
+            else if (key == "razswap" && p.extras.raz && range(2, 15)) { p.extras.razSwapS = uint8(number); shown = value + " s left"; }
+            else if (key == "razswappct" && p.extras.raz && range(0, 60)) { p.extras.razSwapPct = uint8(number); shown = number ? "below " + value + "%" : std::string("off"); }
+            else if (key == "razpull" && p.extras.raz && (value == "priest" || value == "mt"))
+            {
+                p.extras.razPullMt = value == "mt" ? 1 : 0;
+                shown = value == "mt" ? std::string("MT pulls with Shield Wall") : std::string("priest Mind Control pull");
             }
             // 48 Faerlina (panel page FAERLINA).
             else if (key == "faermc" && p.extras.faer && range(1, 5)) { p.extras.faerMcPriest = uint8(number); shown = "priest" + value; }

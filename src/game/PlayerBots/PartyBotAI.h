@@ -421,6 +421,14 @@ struct PartyBotPlanExtras
     uint8 faerAheadS = 8;                 // "faerahead <s>": the Mind Control cast starts this long before her next Enrage (3-20)
     uint8 faerEmbraceNow = 0;             // "faerembrace after|now": after = Embrace once she enrages (60 s free); now = at once (30 s delay)
     uint8 faerStopPct = 50;               // "faerstop <pct>": worshipper tanks stop hitting a worshipper below this health (0 = never stop)
+    // 49 Instructor Razuvious (plan line razuvious; user picked 2026-11-29: priest Mind Control pull, 2 priests alternate, hide before each
+    // Disrupting Shout via hidecast; every value a panel control):
+    bool raz = false;                     // "razuvious": understudy Mind Control rotation, swap, OT holds, MT backup, [Raz] log
+    uint8 razMc1 = 1, razMc2 = 2;         // "razmc1 <n>" / "razmc2 <n>": the two Mind Control priests (priest<n>; others are backups) (1-5)
+    uint8 razAheadS = 12;                 // "razahead <s>": the next priest starts its Mind Control when the tanking control has this left (5-30)
+    uint8 razSwapS = 4;                   // "razswap <s>": the new understudy taunts when the old control has this left (2-15)
+    uint8 razSwapPct = 25;                // "razswappct <pct>": ... or when the tanking understudy is below this health (0-60)
+    uint8 razPullMt = 0;                  // "razpull priest|mt": B-Go: a priest controls an understudy that pulls / the MT pulls with Shield Wall
     uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -498,6 +506,7 @@ struct PartyBotPlanSwitches
     bool nuke = false;                    // damage dealers ignore the threat cap and the hide spots
     bool swapOff = false;                 // tank rotation (profile tankswap) off
     bool ktGo = false;                    // 35 Kel'Thuzad: B-Go pressed: the MT steps into the start trigger
+    bool razGo = false;                   // 49 Razuvious: B-Go pressed: the pull (priest Mind Control or MT) until he fights
     bool gothGo = false;                  // 47 Gothik: B-Go pressed: the pull mage walks to spot pull and casts at him
 };
 
@@ -723,6 +732,8 @@ public:
     // The spot a tank pull starts from: "pull", else the puller's prepare spot ("pre_" + its tank slot).
     static PartyBotSpot const* FindPullSpot(std::vector<PartyBotSpot> const& spots, std::string const& tankSlot);
     static PartyBotPlanSwitches GetPlanSwitches(ObjectGuid leaderGuid);
+    static void MarkBossGo(ObjectGuid leaderGuid);        // user 2026-11-29: the pull starts now (B-Go): priests shield the tanks (every plan)
+    bool UpdatePullShield();                              // priests: Power Word: Shield on the tanks in the first seconds after B-Go
     static void SetPlanSwitches(ObjectGuid leaderGuid, PartyBotPlanSwitches const& switches);
     // 23a spread: the points for every spot in names (spots missing so far are created at the first point).
     static bool SaveSpreadSpots(Player* pLeader, std::vector<std::string> const& names, float yards,
@@ -1270,6 +1281,17 @@ public:
     Unit* GetFaerTankTarget() const;                     // add tank: the add it keeps (nullptr = no job now: generic tank rules)
     bool IsFaerMcPriest() const;                         // this bot does the Mind Control now
     static std::vector<std::string> GetFaerAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
+    // 49 Instructor Razuvious (plan line razuvious): only a Mind-Controlled Deathknight Understudy tanks him. Two priests take turns: the next
+    // one controls a fresh understudy before the tanking control ends, it waits beside him and taunts (+ Shield Wall) at the swap; Shield
+    // Wall before each Unbalancing Strike; OT1-OT4 hold the free understudies (no damage on them); the MT takes him only while he is loose;
+    // healers heal the tanking understudy; hidecast hides casters from Disrupting Shout; [Raz] log lines.
+    bool IsRazPlan() const;
+    bool UpdateRazuvious();                              // OT / MT jobs, B-Go MT pull, the raid-wide [Raz] state; true = tick used
+    bool UpdateRazMcJob();                               // a Mind Control priest (owns the bot like the orb job); true = tick used
+    bool IsRazForbidden(Unit const* pTarget) const;      // understudies for everyone; him for tanks unless the MT and he is loose
+    bool IsRazTankUnderstudy(Unit const* pUnit) const;   // a group member's controlled understudy (heal it like a tank)
+    uint8 GetRazMcState() const { return m_razMc; }      // Mind Control job state (0 = none)
+    static std::vector<std::string> GetRazAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1632,6 +1654,17 @@ public:
     uint32 m_faerTankMoveMs = 0;                  // add tank: last move order
     uint32 m_faerTankLogMs = 0;                   // add tank: last repeated line
     ObjectGuid m_faerTankLogged;                  // add tank: the add of the last "fetches" line
+    // 49 Razuvious
+    uint8 m_razMc = 0;                            // Mind Control job: 0 none, 1 walk to its spot, 2 cast, 3 controls (waits beside him), 4 tanks
+    uint32 m_razMcStateMs = 0;                    // when the job state began
+    uint32 m_razMcMoveMs = 0;                     // last move order (walk / the controlled understudy)
+    uint32 m_razMcCastMs = 0;                     // a Mind Control cast started (no-control check)
+    uint32 m_razMcLogMs = 0;                      // last repeated job line
+    uint32 m_razTankMoveMs = 0;                   // OT / MT: last move order
+    uint32 m_razTankLogMs = 0;                    // OT / MT: last repeated line
+    ObjectGuid m_razTankLogged;                   // OT: the understudy of the last "fetches" line
+    ObjectGuid m_razChaseGuid;                    // OT: the understudy it chases (MoveChase)
+    uint32 m_razMcLeftMs = 0;                     // Mind Control job: control time left at the last tick (an early break is logged with it)
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line
