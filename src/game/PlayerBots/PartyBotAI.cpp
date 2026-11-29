@@ -5777,6 +5777,11 @@ bool PartyBotAI::UpdateConsumes()
 {
     if (m_consumeQueue.empty() || me->IsNonMeleeSpellCasted(false, false, true))
         return false;
+    // 2026-11-29 Broodlord (21:20:18 + 21:33:47-49): using an item breaks stealth. A stealthed bot, a trap-sweep / camp rogue and a
+    // rogue under the stealth order keep their queue until that job ends (21:33:49: rogue2 ate Grilled Squid at its device, became
+    // visible within 40 yd of Broodlord, his script pulled the whole raid in the middle of the sweep).
+    if (me->HasAuraType(SPELL_AURA_MOD_STEALTH) || HasDeviceJob() || IsCamping() || m_stealthOrder)
+        return false;
     uint32 const itemId = m_consumeQueue.front();
     ItemPrototype const* pProto = sObjectMgr.GetItemPrototype(itemId);
     // Twins pull catch members (warlock A / B, its priest, warrior) skip food: they must stand and act the moment the emperors fight.
