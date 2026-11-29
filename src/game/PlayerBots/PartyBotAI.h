@@ -397,6 +397,13 @@ struct PartyBotPlanExtras
     uint8 anubMeleeBackS = 0;             // "anubmeleeback <s>": melee wait this long after the swarm before they go back (0-10)
     uint8 anubGapYd = 8;                  // "anubgap <yd>": bots apart on the camp spots ranged / healer (_b) (Impale lines)
     uint8 anubGuardOt[3] = { 1, 2, 3 };   // "anubguards <ot> <ot> <ot>": OT numbers for guard 1 (east spawn), guard 2 (west), extra guards
+    // 46 Heigan the Unclean (plan line heigan; user picked 2026-11-29: saved section spots + real tick count, teleport: tunnel mouth then
+    // a tick; every value a panel control):
+    bool heigan = false;                  // "heigan": section dance by the server's eruption ticks, platform casters, tunnel return, [Heigan] log
+    uint16 heiganOffsetMs = 300;          // "heiganoffset <ms>": bots walk to the next safe section this long after a tick (0-1500)
+    uint8 heiganP1 = 0;                   // "heiganp1 melee|all": phase 1 dancers: tanks + melee (casters on spot plat) / everyone
+    uint8 heiganReturn = 0;               // "heiganreturn mouth|platform": teleported: tunnel mouth, step in after a tick (platform: via plat)
+    uint8 heiganGapYd = 30;               // "heigangap <yd>": phase 1: the MT keeps him this far (3D centre) from spot plat (Mana Burn 28)
     uint32 burstTimerSpell = 0;          // 41 "burst <spell> .. every <first> <every>": an instant burst by its fixed timer
     uint32 burstFirst = 0, burstEvery = 0; //    (first <first> s after the pull, then <every> s after it last landed)
 };
@@ -1216,6 +1223,14 @@ public:
     bool IsAnubGuardBusy() const;                        // guard tank and a crypt guard of its job (or one without a living tank) lives
     int8 GetAnubSide() const;                            // 0 A (spot mt end), 1 B (spot mtb end), -1 no fight
     static std::vector<std::string> GetAnubAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
+    // 46 Heigan the Unclean (plan line heigan): everyone on the floor stands on the section spot that is safe at the next eruption tick
+    // (mt = section 1, s2, s3, s4; the server's order 1-2-3-4-3-2, counted from the real ticks), casters on spot plat in phase 1,
+    // teleported bots walk tun1.. to spot mouth and step in after a tick; [Heigan] log lines.
+    bool IsHeiganPlan() const;
+    bool UpdateHeigan();                                 // true = tick used (pre-tick step back to its spot, MT step)
+    std::string GetHeiganSpotName() const;               // its spot now ("" = the normal rules)
+    bool IsHeiganCastBlocked(SpellEntry const* pSpellEntry) const; // a cast that would still run at its next section walk
+    static std::vector<std::string> GetHeiganAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex); // Show numbers / Check
     bool CastBerserkerRageStance(char const* why);       // Berserker Rage, Berserker Stance first (fearcast plans, Gluth)
     void TickGluthState(Creature* pGluth, PartyBotGluthState& st, uint32 now); // raid-wide state + [Gluth] lines (s_gluthMutex held)
     bool IsFhmFury() const { return m_fhmFury; } // a fury warrior tanking while the plan is on (roster: still a melee line)
@@ -1557,6 +1572,12 @@ public:
     bool m_anubHotDone = false;                   // pre-HoT on the MT done for m_anubSeq
     uint32 m_anubSlimeMs = 0;                     // last slime step-out
     bool m_anubGatherAe = false;                  // scarab gather: first Arcane Explosion of this gather logged
+    // 46 Heigan the Unclean
+    uint8 m_heiganPort = 0;                       // teleported: 0 no, 1 walks the tunnel spots, 2 waits on spot mouth, 3 via spot plat
+    uint8 m_heiganRouteIdx = 0;                   // tunnel walk: the next tun spot (then mouth)
+    uint32 m_heiganPortTick = 0;                  // the tick number when it reached the mouth / plat (it steps on after the next one)
+    uint32 m_heiganStepTick = 0;                  // MT: the tick number of its last step (once per section)
+    uint32 m_heiganGuardTick = 0;                 // pre-tick step back: logged for this tick number
     bool m_patchOut = false;                      // 37 Patchwerk: melee damage dealer waits on spot meleeout
     uint32 m_patchTopCheckMs = 0;                 // 37 Patchwerk: last healer top-threat check
     uint32 m_patchTopLogMs = 0;                   // 37 Patchwerk: last healer top-threat log line

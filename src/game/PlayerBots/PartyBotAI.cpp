@@ -730,6 +730,11 @@ bool PartyBotAI::CanTryToCastSpell(Unit const* pTarget, SpellEntry const* pSpell
     if ((pSpellEntry->IsChanneledSpell() || pSpellEntry->GetCastTime(me) > 0) && IsSteppingBack())
         return false;
 
+    // 46 Heigan: a bot that walks to the next safe section at the next tick (+offset) starts no cast it cannot finish before then,
+    // and none while it is still walking to its section spot (instants always).
+    if ((pSpellEntry->IsChanneledSpell() || pSpellEntry->GetCastTime(me) > 0) && IsHeiganCastBlocked(pSpellEntry))
+        return false;
+
     // 2026-11-19 (user D): no area or chain spell aimed at one of Nefarian's corrupted totems (immune to area damage). Self-centred
     // spells (Whirlwind, Arcane Explosion, Consecration) count as aimed at the caster's target.
     if (!pSpellEntry->IsPositiveSpell() && (pSpellEntry->IsAreaOfEffectSpell() || HasChainTargets(pSpellEntry)) &&
@@ -2113,6 +2118,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 45 Anub'Rekhan plan (line anubrekhan): route kite, pack hunter, swarm walk, guard tanks; [Anub] log lines.
     if (UpdateAnub())
         return;
+    // 46 Heigan plan (line heigan): section dance by the eruption ticks, platform casters, tunnel return, MT step; [Heigan] log lines.
+    if (UpdateHeigan())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -2931,7 +2939,7 @@ void PartyBotAI::StartOnSpotPullWait()
     // to spot ranged at B-Go, inside his ~23 yd patrol aggro, and pulled him 4.6 s later): a non-tank with a prepare spot waits there
     // like on a hide spot and walks to its fight spot once he is on the MT on spot mt.
     // 41 Maexxna: the same (everyone but the MT waits on pre_raid).
-    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan()) && !GetPrepareSpotName().empty())
+    if (m_role != ROLE_TANK && (IsNothPlan() || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && !GetPrepareSpotName().empty())
     {
         std::string const name = GoToPrepareSpot(); // a move order keeps the wait
         m_pullWaitOnHide = true;
@@ -5218,6 +5226,8 @@ bool PartyBotAI::UpdateSurvival()
                 stop = "own CC mark needs crowd control";
             else if (m_holdPosition && !IsOnHoldSpot())
                 stop = "off the hold spot";
+            else if (IsHeiganPlan() && !GetHeiganSpotName().empty() && GetHeiganSpotName() != m_roleSpotName)
+                stop = "Heigan: its section spot changes"; // 46: the walk to the next safe section (UpdateHeigan runs after this)
             else
             {
                 // fix41g (test 23:16, 23:22:36-40: 4 melee started a bandage, a Shadow Fissure landed under them 1 s later, all 4 died
@@ -5249,7 +5259,7 @@ bool PartyBotAI::UpdateSurvival()
     if (IsLoathebPlan())
         return UpdateLoathebSurvival();
     // 44 Grobbulus (naturepot cd): a new Greater Nature Protection Potion whenever the shield is gone (clouds, Slime Spray / Stream).
-    if ((IsGrobbPlan() || IsAnubPlan()) && m_planCache.grobbPot == 2 && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF &&
+    if ((IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && m_planCache.grobbPot == 2 && GetConsumeMode(m_leaderGuid, me->GetMapId()) != PB_CONSUMES_OFF &&
         !me->HasAura(17546 /* Greater Nature Protection Potion shield */) && UseSupplyItem(PB_ITEM_NATURE_PROTECTION, "Grobbulus: nature shield again (naturepot cd)"))
         return true;
 
@@ -5705,7 +5715,7 @@ void PartyBotAI::QueueConsumes(char const* why)
     if (IsLoathebPlan() && !bossGo && m_planCache.loathPot)
         m_consumeQueue.push_back(m_planCache.meleeNature && m_role == ROLE_MELEE_DPS ? PB_ITEM_NATURE_PROTECTION : PB_ITEM_SHADOW_PROTECTION);
     // 44 Grobbulus (naturepot pull|cd): Greater Nature Protection Potion before the pull (clouds, Slime Spray, Slime Stream).
-    if ((IsGrobbPlan() || IsAnubPlan()) && !bossGo && m_planCache.grobbPot) // 45 Anub'Rekhan too
+    if ((IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && !bossGo && m_planCache.grobbPot) // 45 Anub'Rekhan too
         m_consumeQueue.push_back(PB_ITEM_NATURE_PROTECTION);
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Supply] %s: consumables %s (%s): %u to use", me->GetName(),
         mode == PB_CONSUMES_FULL ? "with flask" : "without flask", why, uint32(m_consumeQueue.size()));
@@ -10025,6 +10035,9 @@ void PartyBotAI::CommandPetAttack(Unit* pVictim)
     // 36 Four Horsemen: never at another corner's Horseman, never at Zeliek (Holy Wrath jumps 10 yd through a pet beside his tank).
     if (IsFhmPlan() && (IsFhmForbidden(pVictim) || (pVictim->GetTypeId() == TYPEID_UNIT && pVictim->GetEntry() == 16063 /* Zeliek */)))
         return;
+    // 46 Heigan: pets do not stand where the floor erupts; an imp (ranged) fights him.
+    if (IsHeiganPlan() && !(pPet->GetCreatureInfo() && pPet->GetCreatureInfo()->pet_family == CREATURE_FAMILY_IMP))
+        return;
     if (IsTwinsPlan() && !(me->GetClass() == CLASS_HUNTER && pVictim->HasAura(802 /* Mutate Bug */) &&
         pVictim->GetTypeId() == TYPEID_UNIT && (pVictim->GetEntry() == 15316 || pVictim->GetEntry() == 15317)))
         return;
@@ -11062,6 +11075,31 @@ bool PartyBotAI::LoadBossProfile(uint32 mapId, std::string const& name, PartyBot
                         problem(key + " needs a number " + std::to_string(num.lo) + "-" + std::to_string(num.hi));
                 }
         }
+        else if (key == "heigan")
+            profile.extras.heigan = true; // 46: Heigan rules (creature, spell and spot names are fixed in the code; no arguments)
+        else if (key == "heiganoffset" || key == "heigangap")
+        {
+            uint32 value = 0;
+            bool const offset = key == "heiganoffset";
+            if (!(in >> value) || (offset ? value > 1500 : (value < 28 || value > 36)))
+                problem(offset ? "heiganoffset needs 0-1500 (ms)" : "heigangap needs 28-36 (yd)");
+            else if (offset)
+                profile.extras.heiganOffsetMs = uint16(value);
+            else
+                profile.extras.heiganGapYd = uint8(value);
+        }
+        else if (key == "heiganp1" || key == "heiganreturn")
+        {
+            std::string word;
+            in >> word;
+            word = ToLower(word);
+            if (key == "heiganp1" && (word == "melee" || word == "all"))
+                profile.extras.heiganP1 = word == "all" ? 1 : 0;
+            else if (key == "heiganreturn" && (word == "mouth" || word == "platform"))
+                profile.extras.heiganReturn = word == "platform" ? 1 : 0;
+            else
+                problem(key == "heiganp1" ? "heiganp1 needs melee or all" : "heiganreturn needs mouth or platform");
+        }
         else if (key == "anubguards")
         {
             uint32 a = 0, b = 0, c = 0;
@@ -11642,6 +11680,12 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
             "#   ranged_b / healer_b (end B): stacked behind him (anubgap yd apart; user 22:04), never in the slime.\n"
             "#   anubguards <ot> <ot> <ot>: off-tanks of guard 1 (spot ot1), guard 2 (ot2) and the extra guards (ot1); they taunt back\n"
             "#   after every Web. naturepot as Grobbulus. [Anub] lines.\n"
+            "# heigan: Heigan the Unclean. The bots count his real eruption ticks (order 1-2-3-4-3-2, again from 1 at every phase change)\n"
+            "#   and walk heiganoffset <ms> after each tick to the spot of the next safe section (mt = section 1, s2, s3, s4). Fight\n"
+            "#   phase: tanks + melee there (heiganp1 all: everyone), ranged + healers on spot plat; the MT keeps him heigangap <yd> from\n"
+            "#   plat (Mana Burn 28) and steps to his platform side (dispel reach). Dance: everyone on the section spots. Teleported bots\n"
+            "#   walk tun1, tun2, tun3 to spot mouth and step in after the next tick (heiganreturn platform: via plat). Pets: imps only.\n"
+            "#   naturepot as Grobbulus. [Heigan] lines.\n"
             "# burst <spell> .. [hot] every <first> <every>: an instant burst (no cast start) by its timer: the prep starts 3 s before\n"
             "#   (first <first> s after the pull, then <every> s after it last landed = its aura on a group member).\n"
             "# thaddius <stalagg> <feugen> [hold <pct>] [<class> a|b ..]: Thaddius phase 1. Side a = Stalagg, b = Feugen (listed classes on\n"
@@ -11948,6 +11992,17 @@ bool PartyBotAI::WriteBossProfile(PartyBotBossProfile const& profile)
         file << "anubguards " << uint32(ex.anubGuardOt[0]) << ' ' << uint32(ex.anubGuardOt[1]) << ' ' << uint32(ex.anubGuardOt[2]) << '\n';
         if (!ex.grobb)
             file << "naturepot " << anubPots[ex.grobbPot < 3 ? ex.grobbPot : 2] << '\n';
+    }
+    if (ex.heigan)
+    {
+        static char const* const heiganPots[] = { "off", "pull", "cd" };
+        file << "heigan\n";
+        file << "heiganoffset " << uint32(ex.heiganOffsetMs) << '\n';
+        file << "heiganp1 " << (ex.heiganP1 ? "all" : "melee") << '\n';
+        file << "heiganreturn " << (ex.heiganReturn ? "platform" : "mouth") << '\n';
+        file << "heigangap " << uint32(ex.heiganGapYd) << '\n';
+        if (!ex.grobb && !ex.anub)
+            file << "naturepot " << heiganPots[ex.grobbPot < 3 ? ex.grobbPot : 2] << '\n';
     }
     if (ex.grobb)
     {
@@ -15131,6 +15186,13 @@ std::string PartyBotAI::GetRoleSpotName() const
             if (pAnub && !pAnub->IsInCombat() && FindSpot(GetSpots(m_leaderGuid, me->GetMapId()), "pre_raid"))
                 return "pre_raid";
         }
+        // 46 Heigan: pre_raid until he fights, then the section spot of the next tick / plat / tunnel spots (GetHeiganSpotName).
+        if (m_planCache.heigan && me->GetMapId() == 533)
+        {
+            std::string const heigan = GetHeiganSpotName();
+            if (!heigan.empty())
+                return heigan;
+        }
         // 45 Anub'Rekhan: guard 1 + extra guard tanks on ot1, guard 2 on ot2, other off-tanks ot2 (backup); after a route run to end B
         // ranged / healers stand on ranged_b / healer_b (when saved).
         if (m_planCache.anub && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_MT && GetSlotOf(GetTankSlots(), me) != PB_TANK_SLOT_NONE)
@@ -15453,7 +15515,7 @@ std::string PartyBotAI::GetPrepareSpotName() const
     if (IsGluthPlan() && m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT && FindSpot(spots, "mt"))
         return "mt";
     // 42 Gluth (aggro 49 yd, no sight check): the same.
-    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
+    if ((IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()) && FindSpot(spots, "pre_raid") && !(m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT))
         return "pre_raid";
     std::vector<std::string> candidates;
     if (m_role != ROLE_TANK && !GetNumberName().empty())
@@ -15525,7 +15587,7 @@ void PartyBotAI::LeavePrepareHold(char const* why)
     // 2026-11-17 (user Chromaggus: "when Chromaggus attacks the MT on spot mt, OT1 walks to the OT1 spot"): on a lever plan an
     // off-tank stays on its prepare (hide) spot; its off-tank wait walks it to its spot then (UpdateOffTankDelay).
     // 41 Maexxna: off-tanks wait on pre_raid the same way (her 40 yd aggro covers their spots next to the MT).
-    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan()))
+    if (m_role == ROLE_TANK && !m_otDelayBossGuid.IsEmpty() && (GetBossExtras(m_leaderGuid).leverEntry || IsMaexPlan() || IsGluthPlan() || IsLoathebPlan() || IsGrobbPlan() || IsAnubPlan() || IsHeiganPlan()))
     {
         m_prepareHold = true;
         return;
@@ -35773,6 +35835,7 @@ static std::map<ObjectGuid, PartyBotGluthState> s_gluth; // guarded by s_gluthMu
 static char const* GetLoathebDpsStop(Creature const* pBoss, uint32 now); // 43 (Loatheb section below)
 static char const* GetGrobbDpsStop(Creature const* pBoss, uint32 now);   // 44 (Grobbulus section below)
 static char const* GetAnubDpsStop(Creature const* pBoss, uint32 now);    // 45 (Anub'Rekhan section below)
+static char const* GetHeiganDpsStop(Creature const* pBoss, uint32 now);  // 46 (Heigan section below)
 char const* PartyBotAI::GetDpsStopReason(Creature const* pBoss) const
 {
     if (pBoss && pBoss->GetEntry() == 16011) // 43 Loatheb: he turned to a non-tank
@@ -35781,6 +35844,8 @@ char const* PartyBotAI::GetDpsStopReason(Creature const* pBoss) const
         return GetGrobbDpsStop(pBoss, WorldTimer::getMSTime());
     if (pBoss && pBoss->GetEntry() == 15956) // 45 Anub'Rekhan: he turned to a non-tank
         return GetAnubDpsStop(pBoss, WorldTimer::getMSTime());
+    if (pBoss && pBoss->GetEntry() == 15936) // 46 Heigan: he turned to a non-tank
+        return GetHeiganDpsStop(pBoss, WorldTimer::getMSTime());
     if (!pBoss || pBoss->GetEntry() != PB_GLUTH_ENTRY)
         return nullptr;
     uint32 const now = WorldTimer::getMSTime();
@@ -40540,4 +40605,834 @@ uint8 PartyBotAI::GetSpotParty(Player const* pMember)
     PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(const_cast<Player*>(pMember)->AI());
     Player const* pLeader = pAI ? ObjectAccessor::FindPlayer(pAI->GetLeaderGuid()) : nullptr;
     return pLeader && pLeader->GetGroup() == pMember->GetGroup() && pLeader->GetSubGroup() != 0 ? pLeader->GetSubGroup() : party;
+}
+
+// 46 Heigan the Unclean (plan line heigan; user picked 2026-11-29: saved section spots + the real tick count; teleported bots wait on
+// the tunnel mouth and step in after a tick). Facts: PROJECT_STATE "HEIGAN BRIEF vs SCRIPT/DB", NAXX_REST_CHECKLIST section 5,
+// boss_heigan.cpp + instance_naxxramas.cpp (DB 5875).
+// Eruption: every tick all trap objects of the 4 sections erupt (6 yd, 3500-4500 nature) except one; safe section per tick
+// 1,2,3,4,3,2 (repeats), the count starts again at every phase change (pull, dance start, dance end). Each tick the script summons
+// npc 17293 at 2773 -3684 292 for 1 s (UpdateEruption): that is how the bots count the real ticks. Fight phase: first tick 15 s
+// after the pull / 10 s after a dance, then every 10 s. Dance (45 s, he is passive on the platform, Plague Cloud 29350 20 yd):
+// first tick 4 s, then every 3 s; 3 tunnel points erupt every dance tick too.
+#define PB_HEIGAN_MAP 533
+#define PB_HEIGAN_ENTRY 15936
+#define PB_HEIGAN_MARKER 17293            // eruption tick marker (and the script's other helpers: told apart by place / height)
+#define PB_HEIGAN_MARKER_X 2773.0f
+#define PB_HEIGAN_MARKER_Y -3684.0f
+#define PB_HEIGAN_MARKER_MIN_Z 288.0f     // the marker floats at z 292 (floor 273.6)
+#define PB_HEIGAN_CLOUD 29350             // Plague Cloud: his dance aura (45 s)
+#define PB_HEIGAN_FEVER 29998             // Decrepit Fever (disease, 21 s, 20 yd round him)
+#define PB_HEIGAN_STALK 16236             // Eye Stalk (tunnel, only while Loatheb is up)
+#define PB_HEIGAN_PLAT_X 2793.86f         // his spawn = the platform's middle (Teleport Self 30211 target)
+#define PB_HEIGAN_PLAT_Y -3707.38f
+#define PB_HEIGAN_LAND_X 2917.43f         // teleported players land here (tunnel north end)
+#define PB_HEIGAN_LAND_Y -3769.18f
+#define PB_HEIGAN_LAND_YD 20.0f           // a bot this close to the landing point during the fight was teleported
+#define PB_HEIGAN_SEARCH 200.0f
+#define PB_HEIGAN_TICK_MS 100             // the marker lives 1 s
+#define PB_HEIGAN_ERUPT_YD 6.5f           // eruption 6 yd + a body
+#define PB_HEIGAN_CLEAR_YD 7.0f           // a point is safe this far from every point that erupts
+#define PB_HEIGAN_BURN_YD 28.0f           // Mana Burn: any mana user this close to his centre (3D, no body) -> burn all of them
+#define PB_HEIGAN_ON_SPOT 3.0f
+#define PB_HEIGAN_GUARD_MS 2000           // fight phase: off its spot this long before a tick -> back to it
+#define PB_HEIGAN_RUN_YDS 7.0f
+
+static uint8 const s_heiganSeq[6] = { 1, 2, 3, 4, 3, 2 };
+static char const* const s_heiganSectionSpot[5] = { "", "mt", "s2", "s3", "s4" };
+// Fixed extra eruption points of each section (script sect1SafeSpot .. sect4SafeSpot) and the tunnel points of every dance tick.
+static float const s_heiganExtra[][3] = { { 1, 2799.5f, -3691.0f }, { 1, 2810.67f, -3706.06f }, { 1, 2803.51f, -3697.42f },
+    { 2, 2790.51f, -3690.45f }, { 3, 2778.40f, -3702.645f }, { 4, 2777.2f, -3712.41f }, { 4, 2783.06f, -3717.7f }, { 4, 2791.62f, -3726.04f } };
+static float const s_heiganDanceFx[3][2] = { { 2747.0f, -3754.0f }, { 2805.8f, -3695.88f }, { 2812.95f, -3703.52f } };
+
+struct PartyBotHeiganPoints
+{
+    std::vector<std::pair<float, float>> section[5]; // 1..4
+    bool built = false;
+};
+static std::mutex s_heiganPointsMutex;
+static std::map<uint32, PartyBotHeiganPoints> s_heiganPoints; // by instance id
+
+// The section of a trap object (instance_naxxramas OnObjectCreate: entries + moved guids), 0 = no Heigan trap.
+static uint8 GetHeiganTrapSection(GameObject const* pGo)
+{
+    uint32 const e = pGo->GetEntry(), g = pGo->GetDBTableGUIDLow();
+    switch (g)
+    {
+        case 533181: case 533182: case 533183: case 533184: case 533187: case 533188: case 533189: case 533190: case 533191:
+        case 533192: case 533193: case 533194: case 533195: case 533197: case 533199: case 533200:
+            return 4;
+        case 533185: case 533196: case 533198:
+            return 3;
+        default: break;
+    }
+    if ((e >= 181517 && e <= 181524) || e == 181678)
+        return 1;
+    if ((e >= 181510 && e <= 181516) || (e >= 181525 && e <= 181531) || e == 181533 || e == 181676)
+        return 2;
+    if ((e >= 181534 && e <= 181544) || e == 181532 || e == 181677)
+        return 3;
+    if (e >= 181545 && e <= 181552 && g != 533119 && g != 533123)
+        return 4;
+    return 0;
+}
+
+// Eruption points per section (trap objects + the fixed extra points), read once per instance from the room's objects.
+static PartyBotHeiganPoints GetHeiganPoints(WorldObject const* pRef)
+{
+    std::lock_guard<std::mutex> lock(s_heiganPointsMutex);
+    PartyBotHeiganPoints& pts = s_heiganPoints[pRef->GetInstanceId()];
+    if (pts.built)
+        return pts;
+    std::set<ObjectGuid> seen;
+    uint32 count = 0;
+    for (uint32 entry = 181510; entry <= 181678; ++entry)
+    {
+        if (entry > 181552 && entry < 181676)
+            continue;
+        std::list<GameObject*> list;
+        pRef->GetGameObjectListWithEntryInGrid(list, entry, 250.0f);
+        for (GameObject* pGo : list)
+        {
+            uint8 const section = GetHeiganTrapSection(pGo);
+            if (!section || !seen.insert(pGo->GetObjectGuid()).second)
+                continue;
+            pts.section[section].push_back({ pGo->GetPositionX(), pGo->GetPositionY() });
+            ++count;
+        }
+    }
+    if (count < 100) // grid not loaded yet: try again later
+    {
+        PartyBotHeiganPoints partial = pts;
+        pts = PartyBotHeiganPoints();
+        return partial;
+    }
+    for (auto const& extra : s_heiganExtra)
+        pts.section[uint8(extra[0])].push_back({ extra[1], extra[2] });
+    pts.built = true;
+    sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] eruption points: section 1 %u, 2 %u, 3 %u, 4 %u (trap objects %u + fixed points)",
+        uint32(pts.section[1].size()), uint32(pts.section[2].size()), uint32(pts.section[3].size()), uint32(pts.section[4].size()), count);
+    return pts;
+}
+
+// Distance from x y to the nearest point that erupts when <safe> is the safe section (0 = every section erupts; dance adds the
+// tunnel points). section = the nearest erupting point's section (0 = tunnel point).
+static float GetHeiganEruptGap(PartyBotHeiganPoints const& pts, float x, float y, uint8 safe, bool dance, uint8* pSection = nullptr)
+{
+    float best = 1000.0f;
+    for (uint8 s = 1; s <= 4; ++s)
+    {
+        if (s == safe)
+            continue;
+        for (auto const& p : pts.section[s])
+        {
+            float const d = std::hypot(p.first - x, p.second - y);
+            if (d < best)
+            {
+                best = d;
+                if (pSection)
+                    *pSection = s;
+            }
+        }
+    }
+    if (dance)
+        for (auto const& p : s_heiganDanceFx)
+        {
+            float const d = std::hypot(p[0] - x, p[1] - y);
+            if (d < best)
+            {
+                best = d;
+                if (pSection)
+                    *pSection = 0;
+            }
+        }
+    return best;
+}
+
+struct PartyBotHeiganState
+{
+    uint32 tickMs = 0, fightStartMs = 0;
+    bool dance = false;
+    bool fromPull = true;                 // the fight phase that started with the pull (first tick 15 s, else 10 s)
+    uint32 phaseStartMs = 0, phaseTicks = 0, lastTickMs = 0, tickSeq = 0;
+    std::set<ObjectGuid> markers;
+    ObjectGuid victim;
+    uint32 dpsStopUntilMs = 0;
+    char const* dpsStopWhy = nullptr;
+    uint32 burnCheckMs = 0;
+    std::map<ObjectGuid, uint32> ported;  // teleported player -> when
+    uint32 dances = 0, timerTicks = 0, hits = 0, burnRisk = 0, ports = 0, returns = 0, returnSecs = 0, nonTankTurns = 0, offSpot = 0;
+    std::map<std::string, uint32> hitsBy, burnBy;
+};
+static std::mutex s_heiganMutex;
+static std::map<ObjectGuid, PartyBotHeiganState> s_heigan;
+
+struct PartyBotHeiganView
+{
+    bool fighting = false, dance = false;
+    uint8 spotSection = 1;                // the section spot bots stand on now
+    uint8 nextSafe = 1;                   // the safe section of the next tick
+    uint32 tickSeq = 0, lastTickMs = 0, nextTickMs = 0;
+};
+
+static PartyBotHeiganView GetHeiganView(Creature const* pBoss, uint32 offsetMs)
+{
+    PartyBotHeiganView v;
+    if (!pBoss || !pBoss->IsInCombat())
+        return v;
+    std::lock_guard<std::mutex> lock(s_heiganMutex);
+    auto const itr = s_heigan.find(pBoss->GetObjectGuid());
+    if (itr == s_heigan.end() || !itr->second.fightStartMs)
+        return v;
+    PartyBotHeiganState const& st = itr->second;
+    uint32 const now = WorldTimer::getMSTime();
+    v.fighting = true;
+    v.dance = st.dance;
+    v.tickSeq = st.tickSeq;
+    v.lastTickMs = st.lastTickMs;
+    v.nextSafe = s_heiganSeq[st.phaseTicks % 6];
+    bool const justTicked = st.phaseTicks && WorldTimer::getMSTimeDiff(st.lastTickMs, now) < offsetMs;
+    v.spotSection = justTicked ? s_heiganSeq[(st.phaseTicks - 1) % 6] : v.nextSafe;
+    v.nextTickMs = st.phaseTicks ? st.lastTickMs + (st.dance ? 3000 : 10000) : st.phaseStartMs + (st.dance ? 4000 : st.fromPull ? 15000 : 10000);
+    return v;
+}
+
+static char const* GetHeiganDpsStop(Creature const* pBoss, uint32 now)
+{
+    std::lock_guard<std::mutex> lock(s_heiganMutex);
+    auto const itr = s_heigan.find(pBoss->GetObjectGuid());
+    if (itr == s_heigan.end() || !itr->second.dpsStopUntilMs || int32(itr->second.dpsStopUntilMs - now) <= 0)
+        return nullptr;
+    return itr->second.dpsStopWhy;
+}
+
+// The bots that dance in the fight phase (tanks + melee; heiganp1 all: everyone) - the others stand on spot plat.
+static bool IsHeiganDancer(Player const* pMember, PartyBotAI const* pAI, PartyBotPlanExtras const& ex)
+{
+    if (ex.heiganP1 == 1)
+        return true;
+    uint8 const role = pAI ? pAI->GetRole() : ROLE_INVALID;
+    return role == ROLE_TANK || role == ROLE_MELEE_DPS || (!pAI && pMember->GetPowerType() != POWER_MANA);
+}
+
+// Raid-wide state + [Heigan] lines. Caller holds s_heiganMutex.
+static void TickHeiganState(Creature* pBoss, PartyBotHeiganState& st, uint32 now, Player* pTicker, ObjectGuid leaderGuid,
+    PartyBotPlanExtras const& ex)
+{
+    static char const* const p1[] = { "tanks + melee (casters on plat)", "everyone" };
+    if (!st.fightStartMs)
+    {
+        st.fightStartMs = now;
+        st.phaseStartMs = now;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] fight starts: walk %u ms after a tick, phase 1 dancers %s, teleport return %s, "
+            "MT keeps him %u yd from plat, nature potion %s, threat %s", uint32(ex.heiganOffsetMs), p1[ex.heiganP1 ? 1 : 0],
+            ex.heiganReturn ? "via plat" : "mouth + tick", uint32(ex.heiganGapYd), ex.grobbPot == 0 ? "off" : ex.grobbPot == 1 ? "pull" : "pull + again",
+            ex.threatTimer ? "timer" : "auto");
+    }
+    uint32 const fightS = WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS;
+    std::vector<Player*> const players = GetGrobbPlayers(pTicker);
+    PartyBotHeiganPoints const pts = GetHeiganPoints(pBoss);
+
+    // Phase: dance = he is passive (EventStartDance) or carries his Plague Cloud.
+    bool const dance = pBoss->HasReactState(REACT_PASSIVE) || pBoss->HasAura(PB_HEIGAN_CLOUD);
+    if (dance != st.dance)
+    {
+        st.dance = dance;
+        st.fromPull = false;
+        st.phaseStartMs = now;
+        st.phaseTicks = 0;
+        if (dance)
+            ++st.dances;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s (%.1f%%): eruptions start again at section 1 (%s)", fightS,
+            dance ? "DANCE starts, he is on the platform" : "dance over, he fights again", pBoss->GetHealthPercent(),
+            dance ? "first tick 4 s, then every 3 s" : "first tick 10 s, then every 10 s");
+    }
+
+    // Ticks: the script's 1 s marker npc above the room (z 292; one at floor height at that point only counts with no player
+    // beside it: the teleport visual uses the same npc at a player's feet). A tick 1.5 s overdue without a marker counts by the
+    // script's fixed timer (logged).
+    auto const registerTick = [&](uint32 tickAtMs, bool byTimer)
+    {
+        uint8 const safe = s_heiganSeq[st.phaseTicks % 6];
+        uint32 const late = st.phaseTicks ? WorldTimer::getMSTimeDiff(st.lastTickMs, tickAtMs) : WorldTimer::getMSTimeDiff(st.phaseStartMs, tickAtMs);
+        ++st.phaseTicks;
+        ++st.tickSeq;
+        st.lastTickMs = tickAtMs;
+        if (byTimer)
+        {
+            ++st.timerTicks;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: NO TICK MARKER SEEN: tick %u counted by the timer", fightS, st.phaseTicks);
+        }
+        std::string hit;
+        uint32 offSpot = 0;
+        std::vector<PartyBotSpot> const spots = PartyBotAI::GetSpots(leaderGuid, pBoss->GetMapId());
+        PartyBotSpot const* pSafeSpot = FindSpot(spots, s_heiganSectionSpot[safe]);
+        for (Player* pMember : players)
+        {
+            if (std::hypot(pMember->GetPositionX() - PB_HEIGAN_PLAT_X, pMember->GetPositionY() - PB_HEIGAN_PLAT_Y) > 90.0f)
+                continue; // tunnel / outside
+            uint8 section = 0;
+            float const gap = GetHeiganEruptGap(pts, pMember->GetPositionX(), pMember->GetPositionY(), safe, dance, &section);
+            if (gap < PB_HEIGAN_ERUPT_YD)
+            {
+                ++st.hits;
+                ++st.hitsBy[pMember->GetName()];
+                char text[96];
+                snprintf(text, sizeof(text), "%s (%.1f yd, section %u)", pMember->GetName(), gap, uint32(section));
+                hit += (hit.empty() ? "" : ", ") + std::string(text);
+            }
+            PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI());
+            if (pSafeSpot && pAI && (dance || IsHeiganDancer(pMember, pAI, ex)) && pMember->GetDistance2d(pSafeSpot->x, pSafeSpot->y) > 10.0f &&
+                gap >= PB_HEIGAN_ERUPT_YD)
+                ++offSpot; // safe, but not with the raid (platform, walking, tunnel)
+        }
+        st.offSpot += offSpot;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: tick %u of the %s (%u s after the last), safe section %u, next %u: in the "
+            "eruption: %s", fightS, st.phaseTicks, dance ? "dance" : "fight phase", late / IN_MILLISECONDS, uint32(safe),
+            uint32(s_heiganSeq[st.phaseTicks % 6]), hit.empty() ? "nobody" : hit.c_str());
+    };
+    std::list<Creature*> markers;
+    pBoss->GetCreatureListWithEntryInGrid(markers, PB_HEIGAN_MARKER, 120.0f);
+    for (Creature* pMarker : markers)
+    {
+        if (std::hypot(pMarker->GetPositionX() - PB_HEIGAN_MARKER_X, pMarker->GetPositionY() - PB_HEIGAN_MARKER_Y) > 3.0f ||
+            st.markers.count(pMarker->GetObjectGuid()))
+            continue;
+        if (pMarker->GetPositionZ() < PB_HEIGAN_MARKER_MIN_Z)
+        {
+            bool playerBeside = false;
+            for (Player* pMember : players)
+                if (pMember->GetDistance2d(pMarker) <= 4.0f)
+                    playerBeside = true;
+            if (playerBeside)
+                continue;
+        }
+        if (st.markers.size() > 200)
+            st.markers.clear();
+        st.markers.insert(pMarker->GetObjectGuid());
+        registerTick(now, false);
+    }
+    {
+        uint32 const expected = st.phaseTicks ? st.lastTickMs + (dance ? 3000 : 10000) : st.phaseStartMs + (dance ? 4000 : st.fromPull ? 15000 : 10000);
+        if (int32(now - expected) > 1500)
+            registerTick(expected, true);
+    }
+
+    // Mana Burn risk: a mana user within 28 yd of his centre in the fight phase (checked every 1 s).
+    if (!dance && (!st.burnCheckMs || WorldTimer::getMSTimeDiff(st.burnCheckMs, now) >= 1000))
+    {
+        st.burnCheckMs = now;
+        std::string inBurn;
+        for (Player* pMember : players)
+            if (pMember->GetPowerType() == POWER_MANA && pBoss->GetDistance3dToCenter(pMember) < PB_HEIGAN_BURN_YD)
+            {
+                ++st.burnRisk;
+                ++st.burnBy[pMember->GetName()];
+                char text[64];
+                snprintf(text, sizeof(text), "%s %.1f", pMember->GetName(), pBoss->GetDistance3dToCenter(pMember));
+                inBurn += (inBurn.empty() ? "" : ", ") + std::string(text);
+            }
+        if (!inBurn.empty())
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: MANA BURN RANGE (28 yd from his centre): %s", fightS, inBurn.c_str());
+    }
+
+    // Teleports and returns.
+    for (Player* pMember : players)
+    {
+        float const land = std::hypot(pMember->GetPositionX() - PB_HEIGAN_LAND_X, pMember->GetPositionY() - PB_HEIGAN_LAND_Y);
+        auto const itr = st.ported.find(pMember->GetObjectGuid());
+        if (itr == st.ported.end() && land <= PB_HEIGAN_LAND_YD)
+        {
+            st.ported[pMember->GetObjectGuid()] = now;
+            ++st.ports;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s was teleported to the tunnel", fightS, pMember->GetName());
+        }
+        else if (itr != st.ported.end() && std::hypot(pMember->GetPositionX() - PB_HEIGAN_PLAT_X, pMember->GetPositionY() - PB_HEIGAN_PLAT_Y) <= 45.0f &&
+            pMember->GetPositionY() > -3737.0f)
+        {
+            uint32 const secs = WorldTimer::getMSTimeDiff(itr->second, now) / IN_MILLISECONDS;
+            ++st.returns;
+            st.returnSecs += secs;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s is back in the room after %u s", fightS, pMember->GetName(), secs);
+            st.ported.erase(itr);
+        }
+    }
+    for (auto itr = st.ported.begin(); itr != st.ported.end();)
+    {
+        Player const* pPorted = pBoss->GetMap()->GetPlayer(itr->first);
+        if (!pPorted || !pPorted->IsAlive())
+        {
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: teleported %s %s before it was back", fightS, pPorted ? pPorted->GetName() : "?",
+                pPorted ? "DIED" : "left");
+            itr = st.ported.erase(itr);
+        }
+        else
+            ++itr;
+    }
+
+    // He turned to a non-tank (taunt immune: only threat brings him back) -> threat timer: damage dealers stop dpsstop s.
+    Unit* pTarget = pBoss->GetVictim();
+    if (pTarget && pTarget->GetObjectGuid() != st.victim)
+    {
+        PartyBotTankSlotMap slots;
+        if (Group* pGroup = pTicker->GetGroup())
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        bool const isTank = slots.find(pTarget->GetObjectGuid()) != slots.end();
+        if (!st.victim.IsEmpty())
+        {
+            Unit const* pOld = pBoss->GetMap()->GetUnit(st.victim);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: he turns from %s (%s) to %s (%s)", fightS, pOld ? pOld->GetName() : "?",
+                pOld && pOld->IsAlive() ? "alive" : "DEAD", pTarget->GetName(), isTank ? "a tank" : "NOT A TANK");
+        }
+        if (!isTank)
+        {
+            ++st.nonTankTurns;
+            if (ex.threatTimer)
+            {
+                st.dpsStopUntilMs = now + ex.dpsStopS * IN_MILLISECONDS;
+                st.dpsStopWhy = "Heigan on a non-tank";
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: DPS stop %u s (threat timer): he is on non-tank %s", fightS,
+                    uint32(ex.dpsStopS), pTarget->GetName());
+            }
+        }
+        st.victim = pTarget->GetObjectGuid();
+    }
+    else if (pTarget && ex.threatTimer && st.dpsStopUntilMs && st.dpsStopWhy)
+    {
+        PartyBotTankSlotMap slots;
+        if (Group* pGroup = pTicker->GetGroup())
+            PartyBotAI::ResolveTankSlots(pGroup, slots);
+        if (slots.find(pTarget->GetObjectGuid()) == slots.end())
+            st.dpsStopUntilMs = now + ex.dpsStopS * IN_MILLISECONDS;
+    }
+}
+
+bool PartyBotAI::IsHeiganPlan() const
+{
+    if (me->GetMapId() != PB_HEIGAN_MAP || !HasActiveBossProfile(m_leaderGuid))
+        return false;
+    RefreshPlanCache();
+    return m_planCache.heigan;
+}
+
+// 46 Heigan: true = no cast now (see CanTryToCastSpell). Floor bots only (the dance: everyone; fight phase: the dancers).
+bool PartyBotAI::IsHeiganCastBlocked(SpellEntry const* pSpellEntry) const
+{
+    if (!IsHeiganPlan())
+        return false;
+    Creature const* pBoss = me->FindNearestCreature(PB_HEIGAN_ENTRY, PB_HEIGAN_SEARCH, true);
+    PartyBotHeiganView const v = GetHeiganView(pBoss, m_planCache.heiganOffsetMs);
+    if (!v.fighting || m_heiganPort)
+        return false;
+    bool const dancer = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS || m_planCache.heiganP1 == 1;
+    if (!v.dance && !dancer)
+        return false; // spot plat: it never walks in the fight phase
+    if (m_holdPosition && me->GetDistance2d(m_holdX, m_holdY) > PB_HEIGAN_ON_SPOT)
+        return true;  // still walking to its section spot
+    int32 const leftMs = int32(v.nextTickMs + m_planCache.heiganOffsetMs - WorldTimer::getMSTime());
+    if (leftMs < -1500)
+        return false; // no tick seen in time (the timer counts it): never block casts on a stale count
+    int32 const castMs = pSpellEntry->IsChanneledSpell() ? 3000 : int32(pSpellEntry->GetCastTime(me));
+    return castMs + 200 > leftMs;
+}
+
+std::string PartyBotAI::GetHeiganSpotName() const
+{
+    Creature const* pBoss = me->FindNearestCreature(PB_HEIGAN_ENTRY, PB_HEIGAN_SEARCH, true);
+    if (!pBoss)
+        return "";
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    bool const mt = m_role == ROLE_TANK && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT;
+    // Until he fights everyone but the MT stands on spot pre_raid (he aggroes anyone he sees in the room, script MoveInLineOfSight).
+    if (!pBoss->IsInCombat())
+        return !mt && FindSpot(spots, "pre_raid") ? "pre_raid" : "";
+    PartyBotHeiganView const v = GetHeiganView(pBoss, m_planCache.heiganOffsetMs);
+    if (!v.fighting)
+        return "";
+    // Teleported: the tunnel spots tun1, tun2, .. in order, then the mouth (then plat with heiganreturn platform).
+    if (m_heiganPort == 1)
+    {
+        std::string const name = "tun" + std::to_string(m_heiganRouteIdx + 1);
+        if (FindSpot(spots, name.c_str()))
+            return name;
+        if (FindSpot(spots, "mouth"))
+            return "mouth";
+    }
+    if (m_heiganPort == 2 && FindSpot(spots, "mouth"))
+        return "mouth";
+    if (m_heiganPort == 3 && FindSpot(spots, "plat"))
+        return "plat";
+    bool const dancer = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS || m_planCache.heiganP1 == 1;
+    if (!v.dance && !dancer && FindSpot(spots, "plat"))
+        return "plat";
+    char const* const name = s_heiganSectionSpot[v.spotSection];
+    return FindSpot(spots, name) ? name : "";
+}
+
+bool PartyBotAI::UpdateHeigan()
+{
+    if (!IsHeiganPlan())
+    {
+        m_heiganPort = 0;
+        return false;
+    }
+    RefreshPlanCache();
+    PartyBotPlanExtras const& ex = m_planCache;
+    Creature* pBoss = me->FindNearestCreature(PB_HEIGAN_ENTRY, PB_HEIGAN_SEARCH, true);
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+
+    // Shared state: fight over (summary), tick.
+    {
+        std::lock_guard<std::mutex> lock(s_heiganMutex);
+        for (auto itr = s_heigan.begin(); itr != s_heigan.end();)
+        {
+            Creature const* pOld = me->GetMap()->GetCreature(itr->first);
+            if (pOld && pOld->IsAlive() && pOld->IsInCombat())
+            {
+                ++itr;
+                continue;
+            }
+            PartyBotHeiganState const& st = itr->second;
+            if (st.fightStartMs)
+            {
+                uint32 dead = 0, all = 0;
+                for (auto const& bot : GetGrobbBots(me->GetGroup(), m_leaderGuid))
+                {
+                    ++all;
+                    if (!bot.first->IsAlive())
+                        ++dead;
+                }
+                auto const top = [](std::map<std::string, uint32> const& by)
+                {
+                    std::vector<std::pair<uint32, std::string>> worst;
+                    for (auto const& entry : by)
+                        worst.push_back({ entry.second, entry.first });
+                    std::sort(worst.rbegin(), worst.rend());
+                    std::string text;
+                    for (size_t i = 0; i < worst.size() && i < 5; ++i)
+                        text += (text.empty() ? "" : ", ") + worst[i].second + " " + std::to_string(worst[i].first);
+                    return text.empty() ? std::string("nobody") : text;
+                };
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] fight over after %u s: %s (%.1f%%). Dances %u, ticks %u (by timer %u), bots in an eruption %u "
+                    "(%s), Mana Burn range seconds %u (%s), teleported %u (back %u, %u s on average), bot-ticks off the raid's section %u, he "
+                    "turned to a non-tank %u times, dead bots %u of %u", WorldTimer::getMSTimeDiff(st.fightStartMs, now) / IN_MILLISECONDS,
+                    !pOld || !pOld->IsAlive() ? "HEIGAN IS DEAD" : "Heigan reset (wipe / evade)", pOld ? pOld->GetHealthPercent() : 0.0f,
+                    st.dances, st.tickSeq, st.timerTicks, st.hits, top(st.hitsBy).c_str(), st.burnRisk, top(st.burnBy).c_str(), st.ports, st.returns,
+                    st.returns ? st.returnSecs / st.returns : 0, st.offSpot, st.nonTankTurns, dead, all);
+            }
+            itr = s_heigan.erase(itr);
+        }
+        if (pBoss && pBoss->IsInCombat())
+        {
+            PartyBotHeiganState& st = s_heigan[pBoss->GetObjectGuid()];
+            if (!st.tickMs || WorldTimer::getMSTimeDiff(st.tickMs, now) >= PB_HEIGAN_TICK_MS)
+            {
+                st.tickMs = now;
+                TickHeiganState(pBoss, st, now, me, m_leaderGuid, ex);
+            }
+        }
+    }
+    bool const fighting = pBoss && pBoss->IsInCombat() && me->IsInCombat() && me->IsAlive();
+    if (!fighting)
+    {
+        m_heiganPort = 0;
+        m_heiganStepTick = 0;
+        m_heiganGuardTick = 0;
+        return false;
+    }
+
+    // Pets (user rule: pets do not stand where the floor erupts): only an imp (ranged) fights him; the others follow their master.
+    if (Pet* pPet = me->GetPet())
+        if (pPet->IsAlive() && pPet->GetVictim() == pBoss && pPet->GetCreatureInfo() && pPet->GetCreatureInfo()->pet_family != CREATURE_FAMILY_IMP)
+        {
+            pPet->AttackStop();
+            if (CharmInfo* pCharm = pPet->GetCharmInfo())
+            {
+                pCharm->SetIsCommandAttack(false);
+                pCharm->SetCommandState(COMMAND_FOLLOW);
+            }
+            pPet->GetMotionMaster()->MoveFollow(me, PET_FOLLOW_DIST, PET_FOLLOW_ANGLE);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] %s: %s stops attacking him and follows (eruptions)", me->GetName(),
+                GetLogName(pPet).c_str());
+        }
+
+    if (me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || IsPullWaiting() || HasSpotPull() || !m_grabBossGuid.IsEmpty())
+        return false;
+    PartyBotHeiganView const v = GetHeiganView(pBoss, ex.heiganOffsetMs);
+    if (!v.fighting)
+        return false;
+    uint32 const fightS = [&]()
+    {
+        std::lock_guard<std::mutex> lock(s_heiganMutex);
+        auto const itr = s_heigan.find(pBoss->GetObjectGuid());
+        return itr == s_heigan.end() ? 0u : WorldTimer::getMSTimeDiff(itr->second.fightStartMs, now) / IN_MILLISECONDS;
+    }();
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+
+    // Teleported (any player but his top threat lands at the tunnel's north end): walk tun1.. to the mouth.
+    if (!m_heiganPort && std::hypot(me->GetPositionX() - PB_HEIGAN_LAND_X, me->GetPositionY() - PB_HEIGAN_LAND_Y) <= PB_HEIGAN_LAND_YD)
+    {
+        m_heiganPort = 1;
+        m_heiganRouteIdx = 0;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s: teleported, walks back (%s)", fightS, me->GetName(),
+            FindSpot(spots, "mouth") ? "tunnel spots, then the mouth" : "NO SPOT mouth SAVED: straight to its spot");
+        if (!FindSpot(spots, "mouth"))
+            m_heiganPort = 0;
+    }
+    if (m_heiganPort && v.dance)
+    {
+        // The tunnel is deadly in the dance (Plague Waves): straight to the raid's section spot.
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s: still in the tunnel at the dance start, runs straight in", fightS, me->GetName());
+        m_heiganPort = 0;
+    }
+    if (m_heiganPort == 1)
+    {
+        std::string const name = GetRoleSpotName();
+        PartyBotSpot const* pSpot = FindSpot(spots, name.c_str());
+        if (pSpot && me->GetDistance2d(pSpot->x, pSpot->y) <= PB_HEIGAN_ON_SPOT)
+        {
+            if (name == "mouth")
+            {
+                m_heiganPort = 2;
+                m_heiganPortTick = v.tickSeq;
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s: on the tunnel mouth, steps in after the next tick (safe s%u)", fightS,
+                    me->GetName(), uint32(v.nextSafe));
+            }
+            else
+                ++m_heiganRouteIdx;
+        }
+    }
+    else if ((m_heiganPort == 2 || m_heiganPort == 3) && v.tickSeq > m_heiganPortTick &&
+        WorldTimer::getMSTimeDiff(v.lastTickMs, now) >= ex.heiganOffsetMs)
+    {
+        bool const dancer = m_role == ROLE_TANK || m_role == ROLE_MELEE_DPS || ex.heiganP1 == 1;
+        PartyBotSpot const* pPlatSpot = FindSpot(spots, "plat");
+        bool viaPlat = m_heiganPort == 2 && ex.heiganReturn == 1 && pPlatSpot && dancer;
+        // The walk in must end before the next tick (fight phase 10 s minus the offset, 1.5 s spare): a dancer whose section spot is
+        // farther waits for the next tick, or goes via plat (never erupts in the fight phase) when that walk fits.
+        uint8 const nextSection = m_heiganPort == 2 ? v.nextSafe : 0;
+        PartyBotSpot const* pTarget = dancer && nextSection ? FindSpot(spots, s_heiganSectionSpot[nextSection]) : nullptr;
+        float const windowS = 10.0f - ex.heiganOffsetMs / 1000.0f - 1.5f;
+        bool wait = false;
+        if (m_heiganPort == 2 && !viaPlat && pTarget && me->GetDistance2d(pTarget->x, pTarget->y) / PB_HEIGAN_RUN_YDS > windowS)
+        {
+            if (pPlatSpot && me->GetDistance2d(pPlatSpot->x, pPlatSpot->y) / PB_HEIGAN_RUN_YDS <= windowS)
+                viaPlat = true;
+            else
+                wait = true;
+        }
+        m_heiganPortTick = v.tickSeq;
+        if (wait)
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s: section %u is %.0f yd away (more than one tick gap): waits on the mouth",
+                fightS, me->GetName(), uint32(nextSection), me->GetDistance2d(pTarget->x, pTarget->y));
+        else
+        {
+            m_heiganPort = viaPlat ? 3 : 0;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s: tick passed, steps in to %s", fightS, me->GetName(),
+                m_heiganPort == 3 ? "spot plat first" : "its spot");
+        }
+    }
+
+    // Its spot changed (tick + offset, phase change, tunnel step): walk there (the role spot rules hold it there).
+    std::string const want = GetRoleSpotName();
+    if (!want.empty() && want != m_roleSpotName && FindSpot(spots, want.c_str()))
+    {
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s -> spot %s (%s, next safe section %u)", fightS, me->GetName(), want.c_str(),
+            v.dance ? "dance" : "fight phase", uint32(v.nextSafe));
+        GoToRoleSpot();
+        return m_roleSpotName == want; // a camp keeps it (GoToRoleSpot does nothing): no endless retry block
+    }
+    if (m_heiganPort)
+        return false; // tunnel: no eruptions there
+
+    PartyBotHeiganPoints const pts = GetHeiganPoints(me);
+    // Fight phase, shortly before a tick: a bot that stands where the next tick erupts (melee step, fire dodge, a drift) walks back
+    // to its saved spot.
+    int32 const toTick = int32(v.nextTickMs - now);
+    float const myGap = GetHeiganEruptGap(pts, me->GetPositionX(), me->GetPositionY(), v.nextSafe, v.dance);
+    if (!v.dance && toTick > 0 && toTick <= PB_HEIGAN_GUARD_MS && myGap < PB_HEIGAN_CLEAR_YD && m_holdPosition &&
+        GetHeiganEruptGap(pts, m_holdX, m_holdY, v.nextSafe, v.dance) >= PB_HEIGAN_CLEAR_YD)
+    {
+        if (m_heiganGuardTick != v.tickSeq + 1)
+        {
+            m_heiganGuardTick = v.tickSeq + 1;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: %s stands %.1f yd from an eruption point %.1f s before the tick: back to "
+                "spot %s", fightS, me->GetName(), myGap, toTick / 1000.0f, m_roleSpotName.c_str());
+        }
+        if (me->movespline->Finalized())
+            me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, PathMoveFlags(m_holdX, m_holdY, m_holdZ));
+        return true;
+    }
+
+    // The MT in the fight phase, once per section, on its spot with him in reach: (1) he stands nearer spot plat than heigangap
+    // (Mana Burn 28 from his centre) -> it steps 5 yd away from plat; (2) else it steps round him to his platform side (4 yd), so the
+    // healers on plat reach it with Cure / Abolish Disease (Decrepit Fever) and he stays where he is. Only to a point that is safe
+    // for the next tick and in sight.
+    PartyBotSpot const* pPlat = FindSpot(spots, "plat");
+    if (!v.dance && pPlat && m_role == ROLE_TANK && pBoss->GetVictim() == me && m_heiganStepTick != v.tickSeq + 1 && me->movespline->Finalized() &&
+        m_holdPosition && me->GetDistance2d(m_holdX, m_holdY) <= PB_HEIGAN_ON_SPOT && me->CanReachWithMeleeAutoAttack(pBoss) &&
+        pBoss->movespline->Finalized() && toTick > 3000)
+    {
+        m_heiganStepTick = v.tickSeq + 1;
+        float const bx = pBoss->GetPositionX(), by = pBoss->GetPositionY();
+        float const gap3d = pBoss->GetDistance(pPlat->x, pPlat->y, pPlat->z, SizeFactor::None);
+        float tx = 0.0f, ty = 0.0f;
+        char const* why = nullptr;
+        if (gap3d < float(ex.heiganGapYd))
+        {
+            float const dx = me->GetPositionX() - pPlat->x, dy = me->GetPositionY() - pPlat->y, len = std::hypot(dx, dy);
+            if (len > 0.1f)
+            {
+                tx = me->GetPositionX() + dx / len * 5.0f;
+                ty = me->GetPositionY() + dy / len * 5.0f;
+                why = "he is too close to plat (Mana Burn)";
+            }
+        }
+        else if (me->GetDistance2d(pPlat->x, pPlat->y) > std::hypot(bx - pPlat->x, by - pPlat->y) - 2.0f)
+        {
+            float const dx = pPlat->x - bx, dy = pPlat->y - by, len = std::hypot(dx, dy);
+            if (len > 0.1f)
+            {
+                tx = bx + dx / len * 4.0f;
+                ty = by + dy / len * 4.0f;
+                why = "to his platform side (dispel reach)";
+            }
+        }
+        if (why)
+        {
+            float tz = me->GetPositionZ();
+            me->UpdateAllowedPositionZ(tx, ty, tz);
+            float const gapT = GetHeiganEruptGap(pts, tx, ty, v.nextSafe, false);
+            bool const ok = gapT >= PB_HEIGAN_CLEAR_YD && std::fabs(tz - me->GetPositionZ()) <= 3.0f && me->IsWithinLOS(tx, ty, tz);
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Heigan] +%u s: MT %s %s: he is %.1f yd from plat%s", fightS, me->GetName(),
+                ok ? "steps" : "stays (step point not safe / not in sight)", gap3d, (std::string(", ") + why).c_str());
+            if (ok)
+            {
+                m_holdX = tx; m_holdY = ty; m_holdZ = tz; // the spot name stays: the next section walk replaces it
+                me->GetMotionMaster()->MovePoint(0, tx, ty, tz, PathMoveFlags(tx, ty, tz));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Show numbers / Check: groups, the live tick state and the spot checks (eruption gaps, walks, reach).
+std::vector<std::string> PartyBotAI::GetHeiganAssignText(Group* pGroup, ObjectGuid leaderGuid, PartyBotPlanExtras const& ex)
+{
+    std::vector<std::string> lines;
+    std::vector<std::pair<Player*, PartyBotAI*>> const bots = GetGrobbBots(pGroup, leaderGuid);
+    PartyBotTankSlotMap slots;
+    if (pGroup)
+        ResolveTankSlots(pGroup, slots);
+    std::string mt, dancers, plat, cleansers;
+    uint32 nDance = 0, nPlat = 0, nClean = 0;
+    Player* pRef = nullptr;
+    for (auto const& bot : bots)
+    {
+        Player* pMember = bot.first;
+        PartyBotAI* pAI = bot.second;
+        if (pMember->GetMapId() == PB_HEIGAN_MAP && !pRef)
+            pRef = pMember;
+        std::string const name = pAI->GetClassNumberName() + " " + pMember->GetName() + (pMember->IsAlive() ? "" : " (dead)");
+        auto const slot = slots.find(pMember->GetObjectGuid());
+        if (slot != slots.end() && slot->second == PB_TANK_SLOT_MT)
+            mt = name;
+        if (IsHeiganDancer(pMember, pAI, ex))
+            ++nDance, dancers += (dancers.empty() ? "" : ", ") + name;
+        else
+            ++nPlat, plat += (plat.empty() ? "" : ", ") + name;
+        if (pAI->GetRole() == ROLE_HEALER && (pMember->GetClass() == CLASS_PRIEST || pMember->GetClass() == CLASS_SHAMAN))
+            ++nClean, cleansers += (cleansers.empty() ? "" : ", ") + name;
+    }
+    char text[512];
+    snprintf(text, sizeof(text), "MT %s. Walk %u ms after a tick, phase 1 dancers %s, teleport return %s, MT keeps him %u yd from plat",
+        mt.empty() ? "NONE" : mt.c_str(), uint32(ex.heiganOffsetMs), ex.heiganP1 ? "everyone" : "tanks + melee", ex.heiganReturn ? "via plat" :
+        "mouth + tick", uint32(ex.heiganGapYd));
+    lines.push_back(text);
+    lines.push_back("Floor dancers phase 1 (" + std::to_string(nDance) + "): " + (dancers.empty() ? "none" : dancers));
+    lines.push_back("Spot plat phase 1 (" + std::to_string(nPlat) + "; everyone dances in the dance): " + (plat.empty() ? "none" : plat));
+    lines.push_back("Fever cleansers (" + std::to_string(nClean) + "): " + (cleansers.empty() ? "NONE" : cleansers));
+
+    if (Creature const* pBoss = pRef ? pRef->FindNearestCreature(PB_HEIGAN_ENTRY, PB_HEIGAN_SEARCH, true) : nullptr)
+    {
+        PartyBotHeiganView const v = GetHeiganView(pBoss, ex.heiganOffsetMs);
+        if (v.fighting)
+        {
+            snprintf(text, sizeof(text), "Now: %s, %u ticks, bots on section %u, next tick safe section %u in %.1f s", v.dance ? "DANCE" : "fight phase",
+                v.tickSeq, uint32(v.spotSection), uint32(v.nextSafe), std::max(0, int32(v.nextTickMs - WorldTimer::getMSTime())) / 1000.0f);
+            lines.push_back(text);
+        }
+    }
+
+    Player* pLeader = ObjectAccessor::FindPlayer(leaderGuid);
+    if (!pRef && pLeader && pLeader->GetMapId() == PB_HEIGAN_MAP)
+        pRef = pLeader;
+    std::vector<PartyBotSpot> const spots = GetSpots(leaderGuid, PB_HEIGAN_MAP);
+    std::string missing;
+    for (char const* name : { "pre_raid", "pre_mt", "pull", "mt", "s2", "s3", "s4", "plat", "mouth" })
+        if (!FindSpot(spots, name))
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty())
+        lines.push_back("NOT SAVED: " + missing);
+    if (!pRef)
+    {
+        lines.push_back("Eruption checks: go to Heigan's room (Naxxramas) and press again");
+        return lines;
+    }
+    PartyBotHeiganPoints const pts = GetHeiganPoints(pRef);
+    if (!pts.built)
+    {
+        lines.push_back("Eruption checks: the room is not loaded yet (stand in Heigan's room and press again)");
+        return lines;
+    }
+    PartyBotSpot const* pPlat = FindSpot(spots, "plat");
+    std::string sec;
+    for (uint8 s = 1; s <= 4; ++s)
+    {
+        PartyBotSpot const* pSpot = FindSpot(spots, s_heiganSectionSpot[s]);
+        if (!pSpot)
+            continue;
+        uint8 nearSec = 0;
+        float const gap = GetHeiganEruptGap(pts, pSpot->x, pSpot->y, s, false, &nearSec);
+        float const gapD = GetHeiganEruptGap(pts, pSpot->x, pSpot->y, s, true);
+        float const fromPlat = std::hypot(pSpot->x - PB_HEIGAN_PLAT_X, pSpot->y - PB_HEIGAN_PLAT_Y);
+        snprintf(text, sizeof(text), "%s (section %u): %.1f yd from the nearest other eruption point (section %u)%s, dance %.1f%s, %.0f yd from "
+            "his dance place%s%s", s_heiganSectionSpot[s], uint32(s), gap, uint32(nearSec), gap < PB_HEIGAN_CLEAR_YD ? " UNSAFE (7 needed)" : "",
+            gapD, gapD < PB_HEIGAN_CLEAR_YD ? " UNSAFE" : "", fromPlat, fromPlat < 22.0f ? " IN HIS PLAGUE CLOUD (20)" : fromPlat > 38.0f ?
+            " (casters out of reach of him in the dance)" : "", pPlat ? (", " + std::to_string(int32(std::hypot(pSpot->x - pPlat->x,
+            pSpot->y - pPlat->y) + 0.5f)) + " yd from plat").c_str() : "");
+        lines.push_back(text);
+    }
+    std::string legs;
+    for (uint8 s = 1; s < 4; ++s)
+    {
+        PartyBotSpot const* pA = FindSpot(spots, s_heiganSectionSpot[s]);
+        PartyBotSpot const* pB = FindSpot(spots, s_heiganSectionSpot[s + 1]);
+        if (!pA || !pB)
+            continue;
+        float const d = std::hypot(pA->x - pB->x, pA->y - pB->y);
+        snprintf(text, sizeof(text), "%s-%s %.0f yd = %.1f s%s", s_heiganSectionSpot[s], s_heiganSectionSpot[s + 1], d, d / PB_HEIGAN_RUN_YDS,
+            d / PB_HEIGAN_RUN_YDS > 3.0f - ex.heiganOffsetMs / 1000.0f - 0.3f ? " TOO LONG FOR THE DANCE (3 s ticks)" : "");
+        legs += (legs.empty() ? "" : ", ") + std::string(text);
+    }
+    if (!legs.empty())
+        lines.push_back("Dance walks: " + legs);
+    if (pPlat)
+    {
+        float const gap = GetHeiganEruptGap(pts, pPlat->x, pPlat->y, 0, false);
+        float const mid = std::hypot(pPlat->x - PB_HEIGAN_PLAT_X, pPlat->y - PB_HEIGAN_PLAT_Y);
+        snprintf(text, sizeof(text), "plat: %.1f yd from the nearest eruption point%s, %.1f yd from the platform middle", gap,
+            gap < PB_HEIGAN_CLEAR_YD ? " UNSAFE (7 needed: closer to the middle)" : "", mid);
+        lines.push_back(text);
+    }
+    if (PartyBotSpot const* pMouth = FindSpot(spots, "mouth"))
+    {
+        float const gap = GetHeiganEruptGap(pts, pMouth->x, pMouth->y, 0, false);
+        snprintf(text, sizeof(text), "mouth: %.1f yd from the nearest eruption point%s; tunnel spots saved: %s", gap,
+            gap < PB_HEIGAN_CLEAR_YD ? " UNSAFE (7 needed: further into the tunnel)" : "",
+            FindSpot(spots, "tun1") ? (FindSpot(spots, "tun2") ? (FindSpot(spots, "tun3") ? "tun1-tun3" : "tun1-tun2") : "tun1") : "none (direct walk)");
+        lines.push_back(text);
+    }
+    return lines;
 }

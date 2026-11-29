@@ -2571,7 +2571,7 @@ static bool StartGroupSpotPull(Player* pLeader, Unit* pBoss, bool tank, uint32 w
     // 27: a tank pull's waits start when the boss fights (fetching a patrolling boss takes longer than the timer).
     PausePartyBotsForPull(pGroup, pLeader, tank ? pPuller : nullptr, duration, paused, healerCC, tank, pBoss,
         tank ? pBoss->GetObjectGuid() : ObjectGuid(), false, healerDuration, onSpot,
-        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb || profile.extras.grobb || profile.extras.anub))); // 43 Loatheb, 44 Grobbulus, 45 Anub'Rekhan too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
+        leverPull || (hasProfile && (profile.extras.maex || profile.extras.gluth || profile.extras.loatheb || profile.extras.grobb || profile.extras.anub || profile.extras.heigan))); // 43 Loatheb, 44 Grobbulus, 45 Anub'Rekhan too // 41 Maexxna, 42 Gluth: off-tanks wait on pre_raid until the boss is on the MT
     if (pLeverRogue)
         if (PartyBotAI* pAI = dynamic_cast<PartyBotAI*>(pLeverRogue->AI()))
             pAI->StartLeverJob();
@@ -6817,6 +6817,17 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
         num("anubg3", ex.anubGuardOt[2], 1, 4, "ANUB: Extra guard OT");
         PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~ANUB: Nature pot");
     }
+    // 46 Heigan (every tunable value a panel control): own panel page (label prefix "HEIGAN: ").
+    if (ex.heigan)
+    {
+        static char const* const pots[] = { "off", "pull", "cd" };
+        num("heiganoffset", ex.heiganOffsetMs, 0, 1500, "HEIGAN: Walk after tick ms");
+        PlanReply(pLeader, prefix + "heiganp1~choice~" + (ex.heiganP1 ? "all" : "melee") + "~melee,all~~HEIGAN: Phase 1 dancers");
+        PlanReply(pLeader, prefix + "heiganreturn~choice~" + (ex.heiganReturn ? "platform" : "mouth") + "~mouth,platform~~HEIGAN: Teleport return");
+        num("heigangap", ex.heiganGapYd, 28, 36, "HEIGAN: Mana Burn gap yd");
+        if (!ex.grobb && !ex.anub)
+            PlanReply(pLeader, prefix + "naturepot~choice~" + pots[ex.grobbPot < 3 ? ex.grobbPot : 2] + "~off,pull,cd~~HEIGAN: Nature pot");
+    }
     // User 2026-11-27: threat auto (the plan's threat cap) or timer (no cap; damage dealers stop dpsstop s at a mechanic).
     if (plan.threat == PB_THREAT_CAP || ex.threatTimer)
     {
@@ -6870,6 +6881,9 @@ static void SendPlanSettings(Player* pLeader, PartyBotBossProfile const& plan, b
             PlanReply(pLeader, infoPrefix + line);
     if (ex.anub) // 45 Anub'Rekhan: MT, pack hunter, guard tanks, route, spot gaps (Info view)
         for (std::string const& line : PartyBotAI::GetAnubAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
+            PlanReply(pLeader, infoPrefix + line);
+    if (ex.heigan) // 46 Heigan: dancers, platform, cleansers, spot checks (Info view)
+        for (std::string const& line : PartyBotAI::GetHeiganAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
             PlanReply(pLeader, infoPrefix + line);
     if (ex.grobb) // 44 Grobbulus: who hops, follows, camps, cleanses (Info view)
         for (std::string const& line : PartyBotAI::GetGrobbAssignText(pLeader->GetGroup(), pLeader->GetObjectGuid(), ex))
@@ -7706,6 +7720,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
         if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.anub)
             for (std::string const& text : PartyBotAI::GetAnubAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
                 PlanReply(pPlayer, "Anub " + text);
+        // 46 Heigan: dancers, platform, cleansers, tick state, spot checks with the plan on.
+        if (PartyBotAI::GetActiveBossProfile(leaderGuid, activeLoatheb) && activeLoatheb.extras.heigan)
+            for (std::string const& text : PartyBotAI::GetHeiganAssignText(pPlayer->GetGroup(), leaderGuid, activeLoatheb.extras))
+                PlanReply(pPlayer, "Heigan " + text);
         return true;
     }
 
@@ -7808,6 +7826,10 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
             // 45 Anub'Rekhan: the same lines as Show numbers (route length, spot gaps from the route, heal reach).
             if (plan.extras.anub)
                 for (std::string const& text : PartyBotAI::GetAnubAssignText(pGroup, leaderGuid, plan.extras))
+                    PlanReply(pPlayer, "Check " + title + ": " + text);
+            // 46 Heigan: the same lines as Show numbers (eruption gaps of every spot, dance walks, plat, mouth).
+            if (plan.extras.heigan)
+                for (std::string const& text : PartyBotAI::GetHeiganAssignText(pGroup, leaderGuid, plan.extras))
                     PlanReply(pPlayer, "Check " + title + ": " + text);
         }
         std::string prepareSpots;
@@ -8372,7 +8394,20 @@ bool ChatHandler::HandlePartyBotPlanCommand(char* args)
                 p.extras.anubGuardOt[key[5] - '1'] = uint8(number);
                 shown = "OT" + value;
             }
-            else if (key == "naturepot" && (p.extras.grobb || p.extras.anub) && (value == "off" || value == "pull" || value == "cd"))
+            // 46 Heigan (panel page HEIGAN).
+            else if (key == "heiganoffset" && p.extras.heigan && range(0, 1500)) { p.extras.heiganOffsetMs = uint16(number); shown = value + " ms after a tick"; }
+            else if (key == "heigangap" && p.extras.heigan && range(28, 36)) { p.extras.heiganGapYd = uint8(number); shown = value + " yd from plat"; }
+            else if (key == "heiganp1" && p.extras.heigan && (value == "melee" || value == "all"))
+            {
+                p.extras.heiganP1 = value == "all" ? 1 : 0;
+                shown = value == "all" ? std::string("everyone dances (casters in Mana Burn range!)") : std::string("tanks + melee (casters on plat)");
+            }
+            else if (key == "heiganreturn" && p.extras.heigan && (value == "mouth" || value == "platform"))
+            {
+                p.extras.heiganReturn = value == "platform" ? 1 : 0;
+                shown = value == "platform" ? std::string("mouth, then plat, then the raid") : std::string("mouth, step in after a tick");
+            }
+            else if (key == "naturepot" && (p.extras.grobb || p.extras.anub || p.extras.heigan) && (value == "off" || value == "pull" || value == "cd"))
             {
                 p.extras.grobbPot = value == "off" ? 0 : value == "pull" ? 1 : 2;
                 shown = value;
