@@ -1209,6 +1209,7 @@ public:
     bool IsAnubPlan() const;
     static uint8 GetSpotParty(Player const* pMember);    // party for party spots (p<n>, air<n>): see the Anub'Rekhan section
     bool UpdateAnub();                                   // true = tick used (route run, pack run, swarm walk, guard fetch / taunt)
+    bool UpdateAnubWebPause(uint32 fightS);              // damage dealers wait on a guard right after its Web (no target switch)
     bool IsAnubForbidden(Unit const* pTarget) const;     // him during the swarm for everyone but his target
     bool GetAnubMtSpot(float& x, float& y, float& z) const; // side B: spot mtb (false = side A / none)
     uint8 GetAnubGuardJob() const;                       // this tank's guard job: 1, 2, 3 (extra), 0 none
@@ -1542,7 +1543,10 @@ public:
     uint32 m_grobbSideMs = 0;                     // OT1 / melee: last step out of his front cone
     ObjectGuid m_grobbCureGuid;                   // cleanser: the carrier it walks out to cure (m_grobbWalk 3)
     // 45 Anub'Rekhan
-    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm dodge, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard out, 6 guard to spot, 7 scarab gather
+    uint8 m_anubWalk = 0;                         // 0 none, 1 swarm middle, 2 ring run (MT), 3 pack run (hunter), 4 guard fetch, 5 guard turn, 7 scarab gather, 8 Web pause
+    bool m_anubRunning = false;                   // ring run: moving (false = waiting, he is far enough behind)
+    ObjectGuid m_anubPauseGuid;                   // Web pause: the guard it waits on
+    float m_anubTx = 0.0f, m_anubTy = 0.0f, m_anubTz = 0.0f; // guard tank: the point it walks its guard to (guard faces away from the raid)
     uint32 m_anubSeq = 0;                         // the swarm number it last reacted to
     uint8 m_anubRouteIdx = 0;                     // ring run: index of the ring point it runs to
     int8 m_anubDir = 1;                           // ring run: +1 = k1 -> k8, -1 = k8 -> k1
