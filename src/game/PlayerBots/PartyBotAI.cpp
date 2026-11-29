@@ -39466,6 +39466,14 @@ bool PartyBotAI::UpdateAnub()
         m_anubMoveMs = now;
         me->GetMotionMaster()->MovePoint(0, x, y, z, PathMoveFlags(x, y, z));
     };
+    // User test 09:04 ("offtanks GLITCH move forward like they are lagging": a new point every 500 ms only after arriving at the old
+    // one = walk, stop, walk): running to a moving add, a new point as soon as it moved 2 yd from the current destination.
+    auto const runTo = [this, &moveTo](Unit const* pUnit)
+    {
+        G3D::Vector3 const dest = me->movespline->FinalDestination();
+        if (me->movespline->Finalized() || std::hypot(dest.x - pUnit->GetPositionX(), dest.y - pUnit->GetPositionY()) > 2.0f)
+            moveTo(pUnit->GetPositionX(), pUnit->GetPositionY(), pUnit->GetPositionZ());
+    };
 
     // The swarm runner: the tank he hits; he on a non-tank (user test 08:51: at his swarm cast he turned to mage Xu for a moment, the MT
     // took the middle walk, never ran the ring and brought him into the raid): the living MT-slot tank.
@@ -39508,9 +39516,10 @@ bool PartyBotAI::UpdateAnub()
                     ++itr->second.kites;
                 }
             }
-            // User test 22:15 (k1 left out: the run went k2 -> k8 straight past him, gap stuck at 16-24 yd with Pack): per direction the
-            // first ring point farther from him than the MT (+5 yd), then the direction whose first two legs stay farthest from him;
-            // a tie: the long way round to the extra guard's spawn (it appears there at his cast, Web 10 yd).
+            // User test 09:04 (both directions started with k2 behind the MT: it ran south to k2, turned back past him to k1 and lost
+            // ~3 s in the swarm, died at x7): per direction the first ring point AHEAD of the MT round the centre (more than 5 deg on in
+            // that direction), then the direction whose first two legs stay farthest from him; a tie: the long way round to the extra
+            // guard's spawn (it appears there at his cast, Web 10 yd).
             size_t const n = ring.size();
             size_t const nearest = GetAnubNearestRingPoint(ring, me->GetPositionX(), me->GetPositionY());
             size_t const guardPoint = GetAnubNearestRingPoint(ring, s_anubGuardSpawn[2][0], s_anubGuardSpawn[2][1]);
@@ -39524,13 +39533,25 @@ bool PartyBotAI::UpdateAnub()
             };
             size_t startFor[2] = { nearest, nearest };
             float gapFor[2] = { 0.0f, 0.0f };
+            auto const ringAngle = [](float x, float y) { return std::atan2(y - PB_ANUB_HALL_Y, x - PB_ANUB_HALL_X); };
+            auto const angleDiff = [](float a, float b)
+            {
+                float d = a - b;
+                while (d > M_PI_F)
+                    d -= 2.0f * M_PI_F;
+                while (d < -M_PI_F)
+                    d += 2.0f * M_PI_F;
+                return d;
+            };
+            // +1 in ring order turns this way round the centre (k1 -> k2)
+            float const ringTurn = angleDiff(ringAngle(ring[1 % n].x, ring[1 % n].y), ringAngle(ring[0].x, ring[0].y)) >= 0.0f ? 1.0f : -1.0f;
+            float const myAngle = ringAngle(me->GetPositionX(), me->GetPositionY());
             for (int i = 0; i < 2; ++i)
             {
                 int const dir = i ? -1 : 1;
+                float const turn = ringTurn * float(dir);
                 size_t idx = nearest;
-                float const mine = pBoss->GetDistance2d(me);
-                for (size_t step = 0; step < n && (std::hypot(ring[idx].x - bx, ring[idx].y - by) < mine + 5.0f ||
-                    me->GetDistance2d(ring[idx].x, ring[idx].y) <= PB_ANUB_POINT_REACHED * 2.0f); ++step)
+                for (size_t step = 0; step < n && angleDiff(ringAngle(ring[idx].x, ring[idx].y), myAngle) * turn <= 5.0f * M_PI_F / 180.0f; ++step)
                     idx = (idx + n + dir) % n;
                 size_t const next = (idx + n + dir) % n;
                 startFor[i] = idx;
@@ -39687,19 +39708,41 @@ bool PartyBotAI::UpdateAnub()
                             me->GetName(), pMt->GetName(), me->GetDistance(pMt));
             if (refresh)
             {
-                // User test 22:39 (the pack hunter stood 23 yd from him in the swarm and died at x4, Pack gone, the MT died): a point
-                // within PB_ANUB_PACK_FROM_MT of the MT and PB_ANUB_NEAR_MT_BOSS+ from him, kept while it stays good.
-                bool const keep = pBoss->GetDistance2d(m_holdX, m_holdY) >= PB_ANUB_NEAR_MT_BOSS - 2.0f &&
-                    pMt->GetDistance2d(m_holdX, m_holdY) <= PB_ANUB_PACK_FROM_MT + 3.0f;
-                float x = m_holdX, y = m_holdY, z = m_holdZ;
-                if (keep || GetAnubNearMtPoint(me->GetMap(), pBoss, pMt, me, PB_ANUB_PACK_FROM_MT, x, y, z))
+                // User 2026-11-29 ("hunter at max range so Pack works"; test 09:04: no point near the running MT was found (the ring
+                // runs next to the slime), the hunter ran with the MT into the swarm and died at x4): while the MT runs the ring the
+                // hunter runs AHEAD of it on the same circle (r 38, 18-40 deg on in the MT's run direction: <= PB_ANUB_PACK_FROM_MT
+                // from the MT, PB_ANUB_NEAR_MT_BOSS+ from him); else a point near the MT (rings round it); none: the middle (safe, no Pack).
+                float x = 0.0f, y = 0.0f, z = 0.0f;
+                bool found = false;
+                if (pMtAI && pMtAI->m_anubWalk == 2 && !pMtAI->m_anubToEnd)
                 {
-                    m_holdX = x; m_holdY = y; m_holdZ = z;
-                    if (me->GetDistance2d(x, y) > 2.0f)
-                        moveTo(x, y, z);
+                    float const mtAngle = std::atan2(pMt->GetPositionY() - PB_ANUB_HALL_Y, pMt->GetPositionX() - PB_ANUB_HALL_X);
+                    float d = std::atan2(pMtAI->m_holdY - PB_ANUB_HALL_Y, pMtAI->m_holdX - PB_ANUB_HALL_X) - mtAngle;
+                    while (d > M_PI_F)
+                        d -= 2.0f * M_PI_F;
+                    while (d < -M_PI_F)
+                        d += 2.0f * M_PI_F;
+                    float const turn = d >= 0.0f ? 1.0f : -1.0f;
+                    for (float deg : { 32.0f, 26.0f, 38.0f, 20.0f, 40.0f, 18.0f })
+                    {
+                        float const a = mtAngle + turn * deg * M_PI_F / 180.0f;
+                        float const px = PB_ANUB_HALL_X + 38.0f * std::cos(a), py = PB_ANUB_HALL_Y + 38.0f * std::sin(a);
+                        float const pz = me->GetMap()->GetHeight(px, py, pMt->GetPositionZ() + 3.0f);
+                        if (pz <= INVALID_HEIGHT || std::fabs(pz - pMt->GetPositionZ()) > 3.0f || IsAnubSlimeAt(me->GetMap(), px, py, pz) ||
+                            pBoss->GetDistance2d(px, py) < PB_ANUB_NEAR_MT_BOSS || pMt->GetDistance2d(px, py) > PB_ANUB_PACK_FROM_MT)
+                            continue;
+                        x = px; y = py; z = pz;
+                        found = true;
+                        break;
+                    }
                 }
-                else if (me->GetDistance2d(pMt) > 3.0f)
-                    moveTo(pMt->GetPositionX(), pMt->GetPositionY(), pMt->GetPositionZ()); // no point: runs with the MT
+                if (!found)
+                    found = GetAnubNearMtPoint(me->GetMap(), pBoss, pMt, me, PB_ANUB_PACK_FROM_MT, x, y, z);
+                if (!found)
+                    GetAnubMiddleSlot(me->GetMap(), pBoss, me, x, y, z);
+                m_holdX = x; m_holdY = y; m_holdZ = z;
+                if (me->GetDistance2d(x, y) > 2.0f)
+                    moveTo(x, y, z);
             }
             return true;
         }
@@ -39716,7 +39759,10 @@ bool PartyBotAI::UpdateAnub()
     // within 10 yd, mages Arcane Explosion 2+ scarabs within 10 yd (no guard / Anub in it), melee hit the nearest scarab. Over: back
     // to the spread spots.
     bool const gatherTank = gather && me->GetObjectGuid() == scarabTankGuid;
-    if (gather && !swarmPhase && (gatherTank || m_role != ROLE_TANK))
+    // User test 09:04 (the pack hunter was in the scarab gather, 42 yd from the MT, at his swarm cast: no Pack at the start): the pack
+    // hunter keeps its camp spot near the MT (no gather).
+    bool const packHunter = me->GetClass() == CLASS_HUNTER && ex.anubPackYd && mtIsTank && GetAnubPackHunter(pMt) == me;
+    if (gather && !swarmPhase && !packHunter && (gatherTank || m_role != ROLE_TANK))
     {
         float const a = float(me->GetGUIDLow() % 12) * 30.0f * M_PI_F / 180.0f;
         float const r = gatherTank ? 0.0f : 2.0f + float(me->GetGUIDLow() % 3) * 1.5f;
@@ -39839,8 +39885,7 @@ bool PartyBotAI::UpdateAnub()
                     pLoose->GetName(), pLoose->GetVictim()->GetName(), me->GetDistance(pLoose));
                 AttackStart(pLoose);
             }
-            if (refresh)
-                moveTo(pLoose->GetPositionX(), pLoose->GetPositionY(), pLoose->GetPositionZ());
+            runTo(pLoose);
             return true;
         }
     }
@@ -39978,7 +40023,10 @@ bool PartyBotAI::UpdateAnub()
                 m_anubWalk = 0;
                 sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Anub] +%u s: %s has guard %u, tanks it where it is", fightS, me->GetName(), uint32(job));
             }
-            if (!me->CanReachWithMeleeAutoAttack(pGuard) && me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            // On its spot / swarm point the guard comes to it (a chase there pulled it off the spot and back: the stutter of test
+            // 09:04); elsewhere it closes in.
+            if (!pOwn && !swarmPhase && !me->CanReachWithMeleeAutoAttack(pGuard) &&
+                me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
                 me->GetMotionMaster()->MoveChase(pGuard, 1.0f, 0.0f);
             return false;
         }
@@ -40021,8 +40069,7 @@ bool PartyBotAI::UpdateAnub()
                 pGuard->GetVictim() ? pGuard->GetVictim()->GetName() : "nobody", me->GetDistance(pGuard));
         }
         // Try 11:32 (the chase version needed 55 s to reach the guard; the point walk of try 11:09 took 3 s): walk to it.
-        if (refresh)
-            moveTo(pGuard->GetPositionX(), pGuard->GetPositionY(), pGuard->GetPositionZ());
+        runTo(pGuard);
         return true;
     }
 
@@ -40256,6 +40303,21 @@ std::vector<std::string> PartyBotAI::GetAnubAssignText(Group* pGroup, ObjectGuid
     }
     if (!reach.empty())
         lines.push_back("heal reach yd (40 max): " + reach);
+    // User test 09:04 ("locks not in range": the guard spots were 39-41 yd from camp A, Shadow Bolt reaches 30).
+    std::string cast;
+    static char const* const castPairs[][2] = { { "ranged", "ot1" }, { "ranged", "ot2" }, { "ranged_b", "ot1" } };
+    for (auto const& pair : castPairs)
+    {
+        PartyBotSpot const* pA = FindSpot(spots, pair[0]);
+        PartyBotSpot const* pB = FindSpot(spots, pair[1]);
+        if (!pA || !pB)
+            continue;
+        float const d = std::hypot(pA->x - pB->x, pA->y - pB->y);
+        snprintf(text, sizeof(text), "%s-%s %.0f%s", pair[0], pair[1], d, d > 28.0f ? " OUT OF SPELL RANGE (save the guard spot nearer)" : "");
+        cast += (cast.empty() ? "" : ", ") + std::string(text);
+    }
+    if (!cast.empty())
+        lines.push_back("spell reach yd (30 max): " + cast);
     return lines;
 }
 
