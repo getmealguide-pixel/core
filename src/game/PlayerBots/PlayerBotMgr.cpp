@@ -3299,6 +3299,10 @@ bool ChatHandler::HandlePartyBotOrbCommand(char* /*args*/)
         SetSentErrorMessage(true);
         return false;
     }
+    // User 2026-11-30 (Razorgore raid wait): the orb tank leaves its wait spot; its held spot is spot mt again (as before the wait spot),
+    // so it never walks back to the entrance after the orb control. The orb job steers it to the orb first.
+    if (PartyBotAI::GetBossHomeSpots(pLeader->GetObjectGuid()))
+        pAI->GoToRoleSpot();
     pAI->StartOrbJob(pOrb->GetObjectGuid());
 
     // The pull: every other bot except healers attacks the orb guards (Grethok the Controller first: he mind

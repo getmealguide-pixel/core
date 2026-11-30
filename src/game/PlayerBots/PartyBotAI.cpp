@@ -15770,6 +15770,14 @@ std::string PartyBotAI::GetPrepareSpotName() const
     // once), everyone else on pre_raid.
     if (IsFaerPlan() && m_role == ROLE_TANK && FindSpot(spots, "pre_mt"))
         return "pre_mt";
+    // User 2026-11-30 (Razorgore: "I want them to wait at the entrance"): everyone waits on pre_raid, the MT too; Orb pull sends
+    // the MT to the orb, the others to their spots / the orb guards. No pre_raid saved = the old way (fight spots).
+    if (me->GetMapId() == 469 && FindSpot(spots, "pre_raid"))
+    {
+        PartyBotBossProfile profile;
+        if (GetActiveBossProfile(m_leaderGuid, profile) && profile.entry == PB_NPC_RAZORGORE)
+            return "pre_raid";
+    }
     // 49 Razuvious (aggro 33 yd + sight on his patrol): everyone waits on pre_raid, the MT too (B-Go: the pull priest / the MT).
     if (IsRazPlan() && FindSpot(spots, "pre_raid"))
         return "pre_raid";
