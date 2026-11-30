@@ -1287,6 +1287,13 @@ public:
     // healers heal the tanking understudy; hidecast hides casters from Disrupting Shout; [Raz] log lines.
     bool IsRazPlan() const;
     bool UpdateRazuvious();                              // OT / MT jobs, B-Go MT pull, the raid-wide [Raz] state; true = tick used
+    // User 2026-11-30 (Razorgore): corner tanks fetch the adds to their corner (taunt, walk back; mages tanked where they stand).
+    bool UpdateRazorgoreAdds();                          // true = tick used
+    ObjectGuid m_rzgGrabGuid;                            // corner tank: the add it fetches
+    ObjectGuid m_rzgLogGuid;                             // .. fetch log once per add
+    uint32 m_rzgMoveMs = 0;                              // .. last walk order
+    bool m_rzgOn = false;                                // .. Razorgore plan corner tank this tick (no leash for its adds)
+    bool m_rzgBackLogged = false;                        // .. walk-back log once
     bool UpdateRazMcJob();                               // a Mind Control priest (owns the bot like the orb job); true = tick used
     bool IsRazForbidden(Unit const* pTarget) const;      // understudies for everyone; him for tanks unless the MT and he is loose
     bool IsRazTankUnderstudy(Unit const* pUnit) const;   // a group member's controlled understudy (heal it like a tank)

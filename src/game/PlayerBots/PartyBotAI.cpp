@@ -2150,6 +2150,9 @@ void PartyBotAI::UpdateAI(uint32 const diff)
     // 49 Razuvious plan (line razuvious): OT holds of the free understudies, MT backup while he is loose, B-Go MT pull; [Raz] log lines.
     if (UpdateRazuvious())
         return;
+    // User 2026-11-30 (Razorgore plan): corner tanks fetch the adds to their corners; [Razorgore] log lines.
+    if (UpdateRazorgoreAdds())
+        return;
 
     // 28 stage 4: the boss starts a burst spell on his tank: tank cooldowns + potion, shield, pre-heals.
     if (UpdateBurstPrep())
@@ -16213,11 +16216,178 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
     return text;
 }
 
+// User 2026-11-30 (Razorgore test 09:10: the corner tanks shot the adds from their corners - 20 yd leash, "leaves .. more than 20 yd
+// from its spot" - while mages and dragonspawn hit the raid): "tanks should grab the adds to their position so mages don't AoE the
+// raid and the wyrmkin don't cleave the raid". Razorgore plan only: every add (Blackwing Mage, Legionnaire, Death Talon Dragonspawn)
+// that no corner tank (OT1-OT4 on its home spot) holds goes to the nearest corner tank holding fewer than PB_RZG_ADDS_PER_TANK;
+// adds nearest the raid (spot melee) first, the same order on every tank. The tank runs to it, taunts (melee range), then walks back
+// to its corner (melee adds follow) and fights there. A mage (caster, it does not follow) is tanked where it stands, off the raid.
+#define PB_RZG_ADDS_PER_TANK 2
+#define PB_RZG_ADD_SEARCH 80.0f
+#define PB_RZG_MAGE 12420
+bool PartyBotAI::UpdateRazorgoreAdds()
+{
+    m_rzgOn = false;
+    if (m_role != ROLE_TANK || !m_homeSpot || me->GetMapId() != 469)
+        return false;
+    PartyBotBossProfile profile;
+    PartyBotTankSlotMap const& slots = GetTankSlots();
+    uint8 const mySlot = GetSlotOf(slots, me);
+    Group* pGroup = me->GetGroup();
+    if (!me->IsAlive() || !me->IsInCombat() || !pGroup ||
+        me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) || IsOrbJobActive() || mySlot == PB_TANK_SLOT_NONE ||
+        mySlot == PB_TANK_SLOT_MT || !GetActiveBossProfile(m_leaderGuid, profile) || profile.entry != PB_NPC_RAZORGORE)
+    {
+        m_rzgGrabGuid.Clear();
+        m_rzgBackLogged = false;
+        return false;
+    }
+    m_rzgOn = true;
+    std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
+    PartyBotSpot const* pRaid = FindSpot(spots, "melee");
+    if (!pRaid)
+        return false;
+    uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
+
+    struct RzgTank { Player* pPlayer; uint8 slot; uint32 adds; };
+    std::vector<RzgTank> tanks;
+    for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
+        if (Player* pMember = itr->getSource())
+            if (PartyBotAI const* pAI = dynamic_cast<PartyBotAI const*>(pMember->AI()))
+            {
+                uint8 const slot = GetSlotOf(slots, pMember);
+                if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_role == ROLE_TANK && pAI->m_homeSpot && slot != PB_TANK_SLOT_NONE &&
+                    slot != PB_TANK_SLOT_MT && pMember->IsAlive() && pMember->IsInMap(me) && !pAI->IsOrbJobActive() &&
+                    !pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+                    tanks.push_back({ pMember, slot, 0 });
+            }
+    std::vector<Creature*> loose;
+    bool meleeAddOnMe = false;
+    for (uint32 entry : { 12420u, 12416u, 12422u })
+    {
+        std::list<Creature*> found;
+        me->GetCreatureListWithEntryInGrid(found, entry, PB_RZG_ADD_SEARCH);
+        for (Creature* pAdd : found)
+        {
+            if (!pAdd->IsAlive() || !pAdd->IsInCombat() || !pAdd->GetCharmerGuid().IsEmpty() || !IsValidHostileTarget(pAdd))
+                continue;
+            Unit const* pVictim = pAdd->GetVictim();
+            if (pVictim == me && entry != PB_RZG_MAGE)
+                meleeAddOnMe = true;
+            auto const holder = std::find_if(tanks.begin(), tanks.end(), [pVictim](RzgTank const& t) { return t.pPlayer == pVictim; });
+            if (holder != tanks.end())
+                ++holder->adds;
+            else
+                loose.push_back(pAdd);
+        }
+    }
+    std::sort(loose.begin(), loose.end(), [pRaid](Creature const* a, Creature const* b)
+    {
+        float const da = a->GetDistance2d(pRaid->x, pRaid->y), db = b->GetDistance2d(pRaid->x, pRaid->y);
+        return da != db ? da < db : a->GetGUIDLow() < b->GetGUIDLow();
+    });
+    Creature* pMine = nullptr;
+    for (Creature* pAdd : loose)
+    {
+        RzgTank* pBest = nullptr;
+        float bestDist = 0.0f;
+        for (RzgTank& t : tanks)
+        {
+            if (t.adds >= PB_RZG_ADDS_PER_TANK)
+                continue;
+            float const dist = t.pPlayer->GetDistance2d(pAdd);
+            if (!pBest || dist < bestDist || (dist == bestDist && t.slot < pBest->slot))
+            {
+                pBest = &t;
+                bestDist = dist;
+            }
+        }
+        if (!pBest)
+            break;
+        ++pBest->adds;
+        if (pBest->pPlayer == me && !pMine)
+            pMine = pAdd;
+    }
+    // A fetch already running keeps its add while it is still loose (no switching on the way).
+    if (!m_rzgGrabGuid.IsEmpty())
+    {
+        Creature* pGrab = me->GetMap()->GetCreature(m_rzgGrabGuid);
+        if (pGrab && std::find(loose.begin(), loose.end(), pGrab) != loose.end())
+            pMine = pGrab;
+        else
+            m_rzgGrabGuid.Clear();
+    }
+
+    // 1. Fetch: taunt in reach, hit it in reach (taunt on cooldown), else run to it.
+    if (pMine)
+    {
+        m_rzgGrabGuid = pMine->GetObjectGuid();
+        m_rzgBackLogged = false;
+        for (auto const& pSpell : m_spellListTaunt)
+            if (!pSpell->IsAreaOfEffectSpell() && CanTryToCastSpell(pMine, pSpell) && DoCastSpell(pMine, pSpell) == SPELL_CAST_OK)
+            {
+                Unit const* pFrom = pMine->GetVictim();
+                sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Razorgore] %s (%s): %s takes %s off %s (%.1f yd from its corner)", me->GetName(),
+                    GetTankSlotName(mySlot).c_str(), pSpell->SpellName[0].c_str(), GetLogName(pMine).c_str(), pFrom ? pFrom->GetName() : "nobody",
+                    pMine->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+                if (me->GetVictim() != pMine)
+                    me->Attack(pMine, true);
+                return true;
+            }
+        if (me->CanReachWithMeleeAutoAttack(pMine))
+        {
+            if (me->GetVictim() != pMine)
+            {
+                me->AttackStop(true);
+                AttackStart(pMine);
+            }
+            return false; // the rotation builds threat until the taunt is back (no leash for it: IsOutsideTankArea)
+        }
+        if (m_rzgLogGuid != pMine->GetObjectGuid())
+        {
+            m_rzgLogGuid = pMine->GetObjectGuid();
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Razorgore] %s (%s): fetches %s (on %s, %.0f yd away, %.0f yd from its corner)", me->GetName(),
+                GetTankSlotName(mySlot).c_str(), GetLogName(pMine).c_str(), pMine->GetVictim() ? pMine->GetVictim()->GetName() : "nobody",
+                me->GetDistance(pMine), pMine->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None));
+        }
+        G3D::Vector3 const dest = me->movespline->FinalDestination();
+        if (me->movespline->Finalized() || std::hypot(dest.x - pMine->GetPositionX(), dest.y - pMine->GetPositionY()) > 2.0f)
+        {
+            m_rzgMoveMs = now;
+            me->GetMotionMaster()->MovePoint(0, pMine->GetPositionX(), pMine->GetPositionY(), pMine->GetPositionZ(),
+                PathMoveFlags(pMine->GetPositionX(), pMine->GetPositionY(), pMine->GetPositionZ()));
+        }
+        return true;
+    }
+
+    // 2. A melee add on it away from its corner: walk back (they follow), then the normal tank code fights there.
+    if (meleeAddOnMe && m_holdPosition && me->GetDistance2d(m_holdX, m_holdY) > 4.0f)
+    {
+        if (!m_rzgBackLogged)
+        {
+            m_rzgBackLogged = true;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Razorgore] %s (%s): walks its adds back to spot %s (%.1f yd)", me->GetName(),
+                GetTankSlotName(mySlot).c_str(), m_roleSpotName.c_str(), me->GetDistance2d(m_holdX, m_holdY));
+        }
+        if (me->movespline->Finalized() || WorldTimer::getMSTimeDiff(m_rzgMoveMs, now) > 1000)
+        {
+            m_rzgMoveMs = now;
+            me->GetMotionMaster()->MovePoint(0, m_holdX, m_holdY, m_holdZ, PathMoveFlags(m_holdX, m_holdY, m_holdZ));
+        }
+        return true;
+    }
+    m_rzgBackLogged = false;
+    return false;
+}
+
 // 25: a tank holding its home spot (corner) fights only enemies within PB_TANK_LEASH of the spot.
 bool PartyBotAI::IsOutsideTankArea(Unit const* pUnit) const
 {
     // 47 Gothik (user test 13:29: the MT left Gothik 4x "more than 20 yd from its spot", he killed casters): no tank leash on this plan
     // (the walk guard keeps tanks off the other side of the shut gate).
+    // User 2026-11-30 (Razorgore): a corner tank's fetched add and every add on it are fought anywhere (UpdateRazorgoreAdds).
+    if (m_rzgOn && (pUnit->GetObjectGuid() == m_rzgGrabGuid || pUnit->GetVictim() == me))
+        return false;
     return m_role == ROLE_TANK && m_homeSpot && m_holdPosition && pUnit->GetMapId() == m_holdMapId &&
         pUnit->GetDistance(m_holdX, m_holdY, m_holdZ, SizeFactor::None) > PB_TANK_LEASH && !IsGothikPlan();
 }
