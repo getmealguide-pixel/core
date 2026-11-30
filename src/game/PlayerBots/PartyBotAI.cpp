@@ -16219,10 +16219,9 @@ std::string PartyBotAI::GetOwnSpotPoint(PartyBotSpot const& spot, float& x, floa
 // User 2026-11-30 (Razorgore test 09:10: the corner tanks shot the adds from their corners - 20 yd leash, "leaves .. more than 20 yd
 // from its spot" - while mages and dragonspawn hit the raid): "tanks should grab the adds to their position so mages don't AoE the
 // raid and the wyrmkin don't cleave the raid". Razorgore plan only: every add (Blackwing Mage, Legionnaire, Death Talon Dragonspawn)
-// that no corner tank (OT1-OT4 on its home spot) holds goes to the nearest corner tank holding fewer than PB_RZG_ADDS_PER_TANK;
-// adds nearest the raid (spot melee) first, the same order on every tank. The tank runs to it, taunts (melee range), then walks back
+// that no corner tank (OT1-OT4 on its home spot) holds goes to the corner tank of its quarter (nearest corner spot); adds nearest
+// the raid (spot melee) first. The tank runs to it, taunts (melee range), then walks back
 // to its corner (melee adds follow) and fights there. A mage (caster, it does not follow) is tanked where it stands, off the raid.
-#define PB_RZG_ADDS_PER_TANK 2
 #define PB_RZG_ADD_SEARCH 80.0f
 #define PB_RZG_MAGE 12420
 bool PartyBotAI::UpdateRazorgoreAdds()
@@ -16249,7 +16248,7 @@ bool PartyBotAI::UpdateRazorgoreAdds()
         return false;
     uint32 const now = WorldTimer::getMSTime() ? WorldTimer::getMSTime() : 1;
 
-    struct RzgTank { Player* pPlayer; uint8 slot; uint32 adds; };
+    struct RzgTank { Player* pPlayer; uint8 slot; float cornerX; float cornerY; };
     std::vector<RzgTank> tanks;
     for (GroupReference* itr = pGroup->GetFirstMember(); itr != nullptr; itr = itr->next())
         if (Player* pMember = itr->getSource())
@@ -16258,8 +16257,8 @@ bool PartyBotAI::UpdateRazorgoreAdds()
                 uint8 const slot = GetSlotOf(slots, pMember);
                 if (pAI->GetLeaderGuid() == m_leaderGuid && pAI->m_role == ROLE_TANK && pAI->m_homeSpot && slot != PB_TANK_SLOT_NONE &&
                     slot != PB_TANK_SLOT_MT && pMember->IsAlive() && pMember->IsInMap(me) && !pAI->IsOrbJobActive() &&
-                    !pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
-                    tanks.push_back({ pMember, slot, 0 });
+                    !pMember->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL) && pAI->m_holdPosition)
+                    tanks.push_back({ pMember, slot, pAI->m_holdX, pAI->m_holdY });
             }
     std::vector<Creature*> loose;
     bool meleeAddOnMe = false;
@@ -16274,10 +16273,7 @@ bool PartyBotAI::UpdateRazorgoreAdds()
             Unit const* pVictim = pAdd->GetVictim();
             if (pVictim == me && entry != PB_RZG_MAGE)
                 meleeAddOnMe = true;
-            auto const holder = std::find_if(tanks.begin(), tanks.end(), [pVictim](RzgTank const& t) { return t.pPlayer == pVictim; });
-            if (holder != tanks.end())
-                ++holder->adds;
-            else
+            if (std::none_of(tanks.begin(), tanks.end(), [pVictim](RzgTank const& t) { return t.pPlayer == pVictim; }))
                 loose.push_back(pAdd);
         }
     }
@@ -16287,36 +16283,34 @@ bool PartyBotAI::UpdateRazorgoreAdds()
         return da != db ? da < db : a->GetGUIDLow() < b->GetGUIDLow();
     });
     Creature* pMine = nullptr;
+    // User 2026-11-30 09:2x (screenshot: "they only grab their quarter corner and bring them back asap"): an add belongs to the living
+    // corner tank whose corner spot is nearest to it (its quarter of the room), never to the nearest tank.
     for (Creature* pAdd : loose)
     {
-        RzgTank* pBest = nullptr;
+        RzgTank const* pBest = nullptr;
         float bestDist = 0.0f;
-        for (RzgTank& t : tanks)
+        for (RzgTank const& t : tanks)
         {
-            if (t.adds >= PB_RZG_ADDS_PER_TANK)
-                continue;
-            float const dist = t.pPlayer->GetDistance2d(pAdd);
+            float const dist = pAdd->GetDistance2d(t.cornerX, t.cornerY);
             if (!pBest || dist < bestDist || (dist == bestDist && t.slot < pBest->slot))
             {
                 pBest = &t;
                 bestDist = dist;
             }
         }
-        if (!pBest)
-            break;
-        ++pBest->adds;
-        if (pBest->pPlayer == me && !pMine)
+        if (pBest && pBest->pPlayer == me)
+        {
             pMine = pAdd;
+            break;
+        }
     }
-    // A fetch already running keeps its add while it is still loose (no switching on the way).
-    if (!m_rzgGrabGuid.IsEmpty())
-    {
-        Creature* pGrab = me->GetMap()->GetCreature(m_rzgGrabGuid);
-        if (pGrab && std::find(loose.begin(), loose.end(), pGrab) != loose.end())
-            pMine = pGrab;
-        else
-            m_rzgGrabGuid.Clear();
-    }
+    // "Bring them back asap": a tank holding a melee add away from its corner walks back first; another add of its quarter only
+    // when that one is close (it comes along on the way back).
+    bool const away = m_holdPosition && me->GetDistance2d(m_holdX, m_holdY) > 4.0f;
+    if (pMine && meleeAddOnMe && away && me->GetDistance(pMine) > 8.0f)
+        pMine = nullptr;
+    if (!pMine)
+        m_rzgGrabGuid.Clear();
 
     // 1. Fetch: taunt in reach, hit it in reach (taunt on cooldown), else run to it.
     if (pMine)
@@ -16361,7 +16355,7 @@ bool PartyBotAI::UpdateRazorgoreAdds()
     }
 
     // 2. A melee add on it away from its corner: walk back (they follow), then the normal tank code fights there.
-    if (meleeAddOnMe && m_holdPosition && me->GetDistance2d(m_holdX, m_holdY) > 4.0f)
+    if (meleeAddOnMe && away)
     {
         if (!m_rzgBackLogged)
         {
