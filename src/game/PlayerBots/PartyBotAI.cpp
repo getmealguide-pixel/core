@@ -15243,7 +15243,21 @@ void PartyBotAI::ResetBossOrders(char const* why)
     m_cthunStomach = 0;
     m_cthunPhase2 = false;
     m_planCacheMs = 0;
+    // User 2026-11-30 (Vaelastrasz kill 11-29 21:08:33: the bombed warlock left spot bomb when he died, followed into the raid and its
+    // Burning Adrenaline explosion killed 11 at 21:08:39): a bombed bot keeps its place (the bomb spot it walks to, else where it
+    // stands) until the explosion; it follows again only on a later order.
+    bool const bombed = me->IsAlive() && IsDoomedToDie(me);
+    bool const toBomb = m_roleSpotName == PB_BOMB_SPOT && m_holdPosition;
+    float const bombX = toBomb ? m_holdX : me->GetPositionX(), bombY = toBomb ? m_holdY : me->GetPositionY(),
+        bombZ = toBomb ? m_holdZ : me->GetPositionZ();
     OrderFollow(); // pull waits, hostile pull, orb job, role spot, camp, hold, ordered target; follows now
+    if (bombed)
+    {
+        OrderHoldSpot(me->GetMapId(), bombX, bombY, bombZ);
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: boss orders reset (%s); Burning Adrenaline: holds %s until the explosion",
+            me->GetName(), why, toBomb ? "spot bomb" : "where it stands");
+        return;
+    }
     sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Order] %s: boss orders reset (%s), follows", me->GetName(), why);
 }
 
@@ -15520,8 +15534,10 @@ std::vector<std::string> PartyBotAI::GetRoleSpotNames() const
         }
         if (m_planCache.sidesOn && m_planSide >= 0)
             add(m_role == ROLE_TANK ? (m_planSide ? "sideb_tank" : "sidea_tank") : (m_planSide ? "sideb" : "sidea"));
-        // 2026-11-19: the MT's facing fence (UpdateNefFacing).
-        if (m_planCache.fearSpell && GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
+        // 2026-11-19: the MT's facing fence (UpdateNefFacing); 2026-11-30 also on the Vaelastrasz plan.
+        PartyBotBossProfile fenceProfile;
+        if ((m_planCache.fearSpell || (GetActiveBossProfile(m_leaderGuid, fenceProfile) && fenceProfile.entry == PB_VAEL_ENTRY)) &&
+            GetSlotOf(GetTankSlots(), me) == PB_TANK_SLOT_MT)
         {
             add("mtleft");
             add("mtright");
@@ -25761,12 +25777,32 @@ bool PartyBotAI::UpdateBowOff()
 #define PB_NEF_FACE_START (5.0f * M_PI_F / 180.0f)
 #define PB_NEF_FACE_EVERY_MS 3000
 #define PB_NEF_FACE_MIN_STEP 1.0f
+// User 2026-11-30 (Vaelastrasz: "a mage gets aggro and turns the boss, which mispositions him so tail swipes hit the raid; the MT
+// gets room to reposition left or right so his cone faces the throne direction"; logs 11-29 20:49:03 / 20:52:27: he turned to a mage
+// 35 yd away and came back facing 0.4 rad off): the same fence on the Vaelastrasz plan. Facing reference = his spawn point -> the
+// MT's own point on spot mt (the way he faces at the pull).
 bool PartyBotAI::UpdateNefFacing()
 {
-    if (m_role != ROLE_TANK || m_roleSpotName != "mt" || !m_planCache.fearSpell || !m_nefLandMs || m_phase2Guid.IsEmpty() ||
-        !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+    if (m_role != ROLE_TANK || m_roleSpotName != "mt" || !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
         return false;
-    Creature* pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+    Creature* pBoss = nullptr;
+    float refX = 0.0f, refY = 0.0f;
+    if (m_planCache.fearSpell && m_nefLandMs && !m_phase2Guid.IsEmpty())
+    {
+        pBoss = me->GetMap()->GetCreature(m_phase2Guid);
+        refX = m_nefLandX;
+        refY = m_nefLandY;
+    }
+    else if (me->GetMapId() == 469)
+    {
+        PartyBotBossProfile profile;
+        if (GetActiveBossProfile(m_leaderGuid, profile) && profile.entry == PB_VAEL_ENTRY)
+            if ((pBoss = me->FindNearestCreature(PB_VAEL_ENTRY, 60.0f, true)))
+            {
+                float refZ;
+                pBoss->GetRespawnCoord(refX, refY, refZ);
+            }
+    }
     if (!pBoss || !pBoss->IsAlive() || pBoss->GetVictim() != me || pBoss->IsNonMeleeSpellCasted(false))
         return false;
     uint32 const now = WorldTimer::getMSTime();
@@ -25786,7 +25822,7 @@ bool PartyBotAI::UpdateNefFacing()
     m_nefFaceMissingLogged = false;
     float cx = pMt->x, cy = pMt->y, cz = pMt->z;
     GetOwnSpotPoint(*pMt, cx, cy, cz);
-    float const want = std::atan2(cy - m_nefLandY, cx - m_nefLandX);
+    float const want = std::atan2(cy - refY, cx - refX);
     float const err = std::remainder(pBoss->GetOrientation() - want, 2.0f * M_PI_F);
     if (std::fabs(err) < PB_NEF_FACE_START)
         return false;
