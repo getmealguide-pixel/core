@@ -18014,6 +18014,10 @@ bool PartyBotAI::UpdateOffTankThreatHold()
         release = "front tank on Kel'Thuzad";
     else if (IsDoomedToDie(pHolder))
         release = "the holding tank is bombed";
+    // User 2026-11-30 (Vael wipe 09:58:05: the MT died to Burning Adrenaline, OT2/OT4 had held back 40/60 s, DPS held him 10 s; "full
+    // threat"): on the Vaelastrasz plan the off-tanks never hold back (they start after the off-tank wait, otwait 6).
+    else if (pBoss->GetEntry() == PB_VAEL_ENTRY)
+        release = "Vaelastrasz: off-tanks build full threat";
     // 38 Thaddius (try 15:52: OT2 Il held back on Stalagg at 0% of OT1's threat): each add has its own tank (Magnetic Pull swaps them).
     else if (IsThadPlan())
         release = "Thaddius: its own add";
