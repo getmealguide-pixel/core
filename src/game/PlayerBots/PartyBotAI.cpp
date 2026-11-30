@@ -25777,14 +25777,29 @@ bool PartyBotAI::UpdateBowOff()
 #define PB_NEF_FACE_START (5.0f * M_PI_F / 180.0f)
 #define PB_NEF_FACE_EVERY_MS 3000
 #define PB_NEF_FACE_MIN_STEP 1.0f
+#define PB_VAEL_DRAG_START 4.0f   // Vael: yards off his pull place before the tank walks him back
+#define PB_VAEL_DRAG_END 1.5f     // .. back within this: the tank returns to spot mt
 // User 2026-11-30 (Vaelastrasz: "a mage gets aggro and turns the boss, which mispositions him so tail swipes hit the raid; the MT
 // gets room to reposition left or right so his cone faces the throne direction"; logs 11-29 20:49:03 / 20:52:27: he turned to a mage
 // 35 yd away and came back facing 0.4 rad off): the same fence on the Vaelastrasz plan. Facing reference = his spawn point -> the
 // MT's own point on spot mt (the way he faces at the pull).
 bool PartyBotAI::UpdateNefFacing()
 {
+    // A Vael drag that can no longer run (not its spot, dead, he left it): its hold point is spot mt again.
+    auto const endVaelDrag = [this](char const* why)
+    {
+        if (!m_vaelDrag)
+            return;
+        m_vaelDrag = false;
+        sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Face] %s: walk-back ends (%s), back to spot %s", me->GetName(), why, m_roleSpotName.c_str());
+        if (me->IsAlive())
+            GoToRoleSpot();
+    };
     if (m_role != ROLE_TANK || m_roleSpotName != "mt" || !me->IsAlive() || me->HasUnitState(UNIT_STATE_CAN_NOT_REACT_OR_LOST_CONTROL))
+    {
+        endVaelDrag("no longer the tank on spot mt");
         return false;
+    }
     Creature* pBoss = nullptr;
     float refX = 0.0f, refY = 0.0f;
     if (m_planCache.fearSpell && m_nefLandMs && !m_phase2Guid.IsEmpty())
@@ -25803,9 +25818,48 @@ bool PartyBotAI::UpdateNefFacing()
                 pBoss->GetRespawnCoord(refX, refY, refZ);
             }
     }
-    if (!pBoss || !pBoss->IsAlive() || pBoss->GetVictim() != me || pBoss->IsNonMeleeSpellCasted(false))
+    if (!pBoss || !pBoss->IsAlive() || pBoss->GetVictim() != me)
+    {
+        endVaelDrag("he is not on it");
         return false;
+    }
     uint32 const now = WorldTimer::getMSTime();
+    // User 2026-11-30 (Vael 10:13: after each turn to a DPS he stood a few yards toward the raid; the tank taking spot mt was 59-88 deg
+    // off and the fence ran out; "OT gets the MT slot ... whatever makes him move to the MT spot ... and obeys the left/right turn"):
+    // Vael plan, he is more than PB_VAEL_DRAG_START off his pull place (spawn): the tank on spot mt holds a point just out of his reach
+    // beyond that place (on the line from him through it), so he walks back onto it; there (PB_VAEL_DRAG_END) the tank goes back to
+    // spot mt and the fence turns his nose. Never during his casts (Flame Breath stays where it is).
+    if (pBoss->GetEntry() == PB_VAEL_ENTRY)
+    {
+        float const off = pBoss->GetDistance2d(refX, refY);
+        if (!m_vaelDrag && off > PB_VAEL_DRAG_START && !pBoss->IsNonMeleeSpellCasted(false))
+        {
+            m_vaelDrag = true;
+            m_vaelDragMs = 0;
+            sLog.Out(LOG_PLAYERBOTS, LOG_LVL_BASIC, "[Face] %s: he is %.1f yd off his pull place, walks him back", me->GetName(), off);
+        }
+        if (m_vaelDrag)
+        {
+            if (off <= PB_VAEL_DRAG_END)
+            {
+                endVaelDrag("he is on his pull place");
+                return false;
+            }
+            if (m_vaelDragMs && WorldTimer::getMSTimeDiff(m_vaelDragMs, now) < 1000)
+                return false;
+            m_vaelDragMs = now ? now : 1;
+            float const ux = (refX - pBoss->GetPositionX()) / off, uy = (refY - pBoss->GetPositionY()) / off;
+            float const reach = pBoss->GetCombatReach() + me->GetCombatReach() + 4.0f / 3.0f;
+            float qx = refX + ux * (reach + 1.0f), qy = refY + uy * (reach + 1.0f), qz = me->GetPositionZ();
+            me->UpdateAllowedPositionZ(qx, qy, qz);
+            m_holdX = qx;
+            m_holdY = qy;
+            m_holdZ = qz;
+            return false;
+        }
+    }
+    if (pBoss->IsNonMeleeSpellCasted(false))
+        return false;
     if (m_nefFaceMoveMs && WorldTimer::getMSTimeDiff(m_nefFaceMoveMs, now) < PB_NEF_FACE_EVERY_MS)
         return false;
     std::vector<PartyBotSpot> const spots = GetSpots(m_leaderGuid, me->GetMapId());
